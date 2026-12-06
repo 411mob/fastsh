@@ -1,0 +1,22 @@
+# Rust build output
+/target
+/dist
+
+# Binaries, symbols, and backups
+*.exe
+*.pdb
+*.bak
+*.fastsh.bak
+*.old.*
+
+# Secrets, logs, and temporary spill files
+.env
+.env.*
+*.log
+fastsh-out-*.txt
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
