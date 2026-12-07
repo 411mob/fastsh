@@ -1,3 +1,4 @@
+use std::{borrow::Cow, collections::HashMap};
 /// Linear-space Myers diff algorithm for arbitrary-size files without O(M*N) DP memory blowup.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,20 +20,25 @@ pub fn normalize_diff_line(s: &str, ignore_case: bool, ignore_ws: bool) -> Strin
     res
 }
 
+fn intern_lines<'a>(lines: &'a [String], ignore_case: bool, ignore_ws: bool, map: &mut HashMap<Cow<'a, str>, u32>) -> Vec<u32> {
+    let mut out = Vec::with_capacity(lines.len());
+    for line in lines {
+        let key = if ignore_case || ignore_ws { Cow::Owned(normalize_diff_line(line, ignore_case, ignore_ws)) } else { Cow::Borrowed(line.as_str()) };
+        let next = map.len() as u32;
+        out.push(*map.entry(key).or_insert(next));
+    }
+    out
+}
+
 pub fn compute_diff_ops(
     a: &[String],
     b: &[String],
     ignore_case: bool,
     ignore_ws: bool,
 ) -> Vec<DiffOp> {
-    let na: Vec<String> = a
-        .iter()
-        .map(|s| normalize_diff_line(s, ignore_case, ignore_ws))
-        .collect();
-    let nb: Vec<String> = b
-        .iter()
-        .map(|s| normalize_diff_line(s, ignore_case, ignore_ws))
-        .collect();
+    let mut ids: HashMap<Cow<'_, str>, u32> = HashMap::new();
+    let na = intern_lines(a, ignore_case, ignore_ws, &mut ids);
+    let nb = intern_lines(b, ignore_case, ignore_ws, &mut ids);
 
     let mut prefix = 0usize;
     while prefix < na.len() && prefix < nb.len() && na[prefix] == nb[prefix] {
@@ -64,8 +70,8 @@ pub fn compute_diff_ops(
 }
 
 fn myers_hirschberg(
-    a: &[String],
-    b: &[String],
+    a: &[u32],
+    b: &[u32],
     off_a: usize,
     off_b: usize,
     ops: &mut Vec<DiffOp>,
@@ -150,7 +156,7 @@ fn myers_hirschberg(
     }
 }
 
-fn find_middle_snake(a: &[String], b: &[String]) -> Option<(usize, usize, usize, usize)> {
+fn find_middle_snake(a: &[u32], b: &[u32]) -> Option<(usize, usize, usize, usize)> {
     let n = a.len() as isize;
     let m = b.len() as isize;
     let delta = n - m;
