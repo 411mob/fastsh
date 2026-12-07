@@ -231,13 +231,17 @@ pub fn global() -> &'static WorkspaceCache {
     })
 }
 
-fn lru_key(p: &Path) -> String {
+thread_local! { static LRU_KEY_SCRATCH: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) }; }
+fn lru_key_into(p: &Path, buf: &mut String) {
+    buf.clear();
     let s = p.to_string_lossy();
-    if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
-        return format!("\\\\{}", unc.replace('/', "\\").to_ascii_lowercase());
-    }
-    let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
-    stripped.replace('/', "\\").to_ascii_lowercase()
+    let (prefix, raw) = if let Some(unc) = s.strip_prefix(r"\\?\UNC\") { ("\\\\", unc) } else { ("", s.strip_prefix(r"\\?\").unwrap_or(&s)) };
+    buf.push_str(prefix);
+    buf.extend(raw.chars().map(|c| if c == '/' { '\\' } else { c.to_ascii_lowercase() }));
+}
+fn lru_key(p: &Path) -> String { let mut buf = String::new(); lru_key_into(p, &mut buf); buf }
+fn with_lru_key<T>(p: &Path, f: impl FnOnce(&str) -> T) -> T {
+    LRU_KEY_SCRATCH.with(|c| { let mut b = c.borrow_mut(); lru_key_into(p, &mut b); f(&b) })
 }
 
 fn canonical_key(p: &Path) -> PathBuf {
@@ -551,9 +555,7 @@ impl WorkspaceCache {
         if !self.is_enabled() {
             return None;
         }
-        let key = lru_key(path);
-        let lru = self.contents.read();
-        let hit = lru.get_unchecked(&key)?;
+        let hit = with_lru_key(path, |k| self.contents.read().get_unchecked(k))?;
         self.hits.fetch_add(1, Ordering::Relaxed);
         Some(hit)
     }
@@ -564,12 +566,10 @@ impl WorkspaceCache {
             return fs::read(path).map(Arc::new);
         }
         let canon = canonical_key(path);
-        let key = lru_key(&canon);
         let meta = fs::metadata(&canon)?;
         let (size, mtime_ns) = metadata_sig(&meta);
         if size as usize <= MAX_SINGLE_CACHED_FILE_BYTES {
-            let lru = self.contents.read();
-            if let Some(hit) = lru.get_if_matching(&key, size, mtime_ns) {
+            if let Some(hit) = with_lru_key(&canon, |k| self.contents.read().get_if_matching(k, size, mtime_ns)) {
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 return Ok(hit);
             }
@@ -581,7 +581,7 @@ impl WorkspaceCache {
         {
             self.contents
                 .write()
-                .insert(key, size, mtime_ns, bytes.clone());
+                .insert(lru_key(&canon), size, mtime_ns, bytes.clone());
         }
         Ok(bytes)
     }
@@ -591,10 +591,8 @@ impl WorkspaceCache {
         if !self.is_enabled() {
             return fs::read(path).map(Arc::new);
         }
-        let key = lru_key(path);
         {
-            let lru = self.contents.read();
-            if let Some(hit) = lru.get_unchecked(&key) {
+            if let Some(hit) = with_lru_key(path, |k| self.contents.read().get_unchecked(k)) {
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 return Ok(hit);
             }
@@ -611,7 +609,7 @@ impl WorkspaceCache {
         {
             self.contents
                 .write()
-                .insert(key, size, mtime_ns, bytes.clone());
+                .insert(lru_key(path), size, mtime_ns, bytes.clone());
         }
         Ok(bytes)
     }

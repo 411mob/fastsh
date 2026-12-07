@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 
@@ -1375,17 +1376,29 @@ pub(crate) fn run_outline_sync(
             Err(msg) => return (1, String::new(), format!("{msg}\n")),
         };
         if full.is_file() {
-            files.push(full);
+            files.push((full, false));
         } else if full.is_dir() {
-            for e in WalkBuilder::new(&full).require_git(false).threads(4).build().flatten() {
-                if e.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
+            let cache = workspace_cache::global();
+            if let Some(tree) = cache.get_tree(&full, false, false, None) {
+                for e in tree.entries.iter().filter(|e| e.is_file && ctx.root.as_ref().is_none_or(|r| check_path_within_root_access(r, &e.abs_path, PathAccess::Read).is_ok())) {
+                    files.push((e.abs_path.clone(), true));
+                }
+            } else {
+                let ticket = cache.begin_watched_walk(&full);
+                let mut tree_entries = Vec::new();
+                for e in WalkBuilder::new(&full).require_git(false).threads(4).build().flatten() {
+                    let (ft, depth) = (e.file_type(), e.depth());
+                    let (is_f, is_d, is_l) = (ft.is_some_and(|t| t.is_file()), ft.is_some_and(|t| t.is_dir()), ft.is_some_and(|t| t.is_symlink()));
                     let p = e.into_path();
-                    if ctx.root.as_ref().is_none_or(|r| {
-                        check_path_within_root_access(r, &p, PathAccess::Read).is_ok()
-                    }) {
-                        files.push(p);
+                    if ctx.root.as_ref().is_none_or(|r| check_path_within_root_access(r, &p, PathAccess::Read).is_ok()) {
+                        if is_f { files.push((p.clone(), ticket.is_some())); }
+                        if ticket.is_some() && (is_f || (is_d && depth > 0)) {
+                            tree_entries.push(workspace_cache::CachedFileEntry { abs_path: p.clone(), rel_path: format_path_display(&full, &p), file_name: p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string(),
+                                ext_lower: if is_f { p.extension().and_then(|x| x.to_str()).map(|x| x.to_ascii_lowercase()).unwrap_or_default() } else { String::new() }, is_dir: is_d, is_file: is_f, is_symlink: is_l });
+                        }
                     }
                 }
+                if ticket.is_some() { cache.put_tree(&full, false, false, None, tree_entries, 0, ticket); }
             }
         } else {
             return (1, String::new(), format!("outline: {t}: not found\n"));
@@ -1396,7 +1409,8 @@ pub(crate) fn run_outline_sync(
     let mut out = String::new();
     let mut emitted = 0usize;
     let mut truncated = false;
-    'files: for file in files {
+    let cache = workspace_cache::global();
+    'files: for (file, watched) in files {
         if max_lines > 0 && emitted >= max_lines {
             truncated = true;
             break;
@@ -1411,7 +1425,12 @@ pub(crate) fn run_outline_sync(
             .and_then(|e| e.to_str())
             .map(|e| e.to_ascii_lowercase())
             .unwrap_or_default();
-        let Ok(bytes) = workspace_cache::global().read_file_verified(&file) else { continue };
+        let bytes = if watched {
+            cache.get_cached_bytes(&file).or_else(|| cache.read_file_for_watched_walk(&file).ok())
+        } else {
+            cache.read_file_verified(&file).ok()
+        };
+        let Some(bytes) = bytes else { continue };
         if memchr::memchr(0, &bytes[..bytes.len().min(8192)]).is_some() {
             continue;
         }
@@ -1420,7 +1439,7 @@ pub(crate) fn run_outline_sync(
         for (idx, line) in text.lines().enumerate() {
             if is_outline_line(&ext, line) {
                 let sig = line.trim_end().trim_end_matches('{').trim_end();
-                out.push_str(&format!("{disp}:{}: {sig}\n", idx + 1));
+                let _ = writeln!(out, "{disp}:{}: {sig}", idx + 1);
                 emitted += 1;
                 if max_lines > 0 && emitted >= max_lines {
                     truncated = true;
@@ -1430,9 +1449,7 @@ pub(crate) fn run_outline_sync(
         }
     }
     if truncated {
-        out.push_str(&format!(
-            "... [truncated at {max_lines} outline lines — pass --max-lines 0 for all]\n"
-        ));
+        let _ = writeln!(out, "... [truncated at {max_lines} outline lines — pass --max-lines 0 for all]");
     }
     (0, out, String::new())
 }
