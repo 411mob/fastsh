@@ -1415,22 +1415,29 @@ pub(crate) fn run_outline_sync(
             truncated = true;
             break;
         }
-        if let Ok(meta) = std::fs::metadata(&file) {
-            if meta.len() > MAX_OUTLINE_FILE_BYTES {
+        let bytes = if let Some(b) = watched.then(|| cache.get_cached_bytes(&file)).flatten() {
+            if b.len() as u64 > MAX_OUTLINE_FILE_BYTES {
                 continue;
             }
-        }
+            b
+        } else {
+            if std::fs::metadata(&file).is_ok_and(|m| m.len() > MAX_OUTLINE_FILE_BYTES) {
+                continue;
+            }
+            let Ok(b) = (if watched {
+                cache.read_file_for_watched_walk(&file)
+            } else {
+                cache.read_file_verified(&file)
+            }) else {
+                continue;
+            };
+            b
+        };
         let ext = file
             .extension()
             .and_then(|e| e.to_str())
             .map(|e| e.to_ascii_lowercase())
             .unwrap_or_default();
-        let bytes = if watched {
-            cache.get_cached_bytes(&file).or_else(|| cache.read_file_for_watched_walk(&file).ok())
-        } else {
-            cache.read_file_verified(&file).ok()
-        };
-        let Some(bytes) = bytes else { continue };
         if memchr::memchr(0, &bytes[..bytes.len().min(8192)]).is_some() {
             continue;
         }
