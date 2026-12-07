@@ -1633,6 +1633,90 @@ async fn run_command_with_root_and_env(
     run_command_with_root_env_and_files(cmd, cwd, timeout_ms, root, extra_env, Vec::new()).await
 }
 
+fn is_fast_builtin(name: &str) -> bool {
+    matches!(
+        name,
+        "awk" | "basename" | "cat" | "compact" | "cut" | "diff" | "dirname" | "du" | "echo" | "fd"
+            | "fold" | "grep" | "head" | "jq" | "ls" | "nl" | "outline" | "printf" | "pwd"
+            | "realpath" | "rg" | "sed" | "slice" | "sort" | "stat" | "tail" | "tr" | "true"
+            | "false" | ":" | "uniq" | "wc"
+    )
+}
+
+fn literal_argv_word(word: &parser::Word) -> Option<String> {
+    let mut out = String::new();
+    for part in word.parts() {
+        match part {
+            WordPart::Text(t) if !t.bytes().any(|b| matches!(b, b'*' | b'?' | b'[')) => out.push_str(t),
+            WordPart::Quoted(inner) => {
+                for p in inner {
+                    if let WordPart::Text(t) = p { out.push_str(t); } else { return None; }
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+fn literal_simple_command(list: &SequentialList) -> Option<(String, Vec<String>)> {
+    let [item] = list.items.as_slice() else { return None };
+    if item.is_async { return None; }
+    let Sequence::Pipeline(p) = &item.sequence else { return None };
+    if p.negated { return None; }
+    let PipelineInner::Command(c) = &p.inner else { return None };
+    if c.redirect.is_some() { return None; }
+    let CommandInner::Simple(s) = &c.inner else { return None };
+    if !s.env_vars.is_empty() || s.args.is_empty() { return None; }
+    let mut args = Vec::with_capacity(s.args.len());
+    for w in &s.args { args.push(literal_argv_word(w)?); }
+    Some((args.remove(0), args))
+}
+
+fn try_direct_builtin(
+    list: &SequentialList,
+    cwd: &Path,
+    root: Option<&Path>,
+    allowed_read_files: &Arc<Vec<PathBuf>>,
+    start: Instant,
+) -> Option<RunOutput> {
+    let (name, args) = literal_simple_command(list)?;
+    let lower = name.to_ascii_lowercase();
+    // deno looks up echo/pwd/true/false/: case-sensitively. Unknown pwd flags stay there.
+    if !is_fast_builtin(&lower)
+        || (matches!(lower.as_str(), "echo" | "true" | "false" | ":" | "pwd") && name != lower)
+        || (lower == "pwd" && args.iter().any(|a| a.starts_with('-')))
+    {
+        return None;
+    }
+    let stats = Arc::new(ExecStats::default());
+    stats.used_builtin.store(true, Ordering::Relaxed);
+    let ctx = ExecCtx {
+        stats: stats.clone(),
+        root: root.map(|p| p.to_path_buf()),
+        abort_event: None,
+        allowed_read_files: Arc::clone(allowed_read_files),
+    };
+    let (exit_code, stdout, stderr, used_external) =
+        dispatch_subcommand(&lower, &args, cwd, &HashMap::new(), &ctx);
+    if used_external {
+        stats.used_external.store(true, Ordering::Relaxed);
+    }
+    let elapsed = start.elapsed();
+    Some(RunOutput {
+        stdout, stderr, exit_code, used_builtin: true, timed_out: false,
+        elapsed_ms: elapsed.as_millis(), elapsed_us: elapsed.as_micros(),
+        used_external: stats.used_external.load(Ordering::Relaxed),
+        reaped_helpers: stats.reaped_helpers.load(Ordering::Relaxed),
+        web_tag: stats.web_tag.lock().ok().and_then(|g| g.clone()),
+        hint: stats.hint.lock().ok().and_then(|g| g.clone()),
+        source_ref: stats.source_ref.lock().ok().and_then(|g| g.clone()),
+        web_raw_bytes: stats.web_raw_bytes.load(Ordering::Relaxed),
+        web_hits: stats.web_hits.load(Ordering::Relaxed),
+        web_cached_hits: stats.web_cached_hits.load(Ordering::Relaxed),
+    })
+}
+
 async fn run_command_with_root_env_and_files(
     cmd: &str,
     cwd: Option<&str>,
@@ -1680,6 +1764,12 @@ async fn run_command_with_root_env_and_files(
     if let Err(msg) = collect_ast_commands(&list, &resolved_cwd, root_owned.as_deref(), &mut ast_info) {
         return Ok(quick_error_output(start, &msg, 1));
     }
+    let allowed_read_files = Arc::new(allowed_read_files);
+    if timeout_ms.is_none() && extra_env.is_none_or(|env| env.is_empty()) {
+        if let Some(out) = try_direct_builtin(&list, &resolved_cwd, root_owned.as_deref(), &allowed_read_files, start) {
+            return Ok(out);
+        }
+    }
     uppercase_var_names(&mut list);
 
     let stats = Arc::new(ExecStats::default());
@@ -1716,7 +1806,7 @@ async fn run_command_with_root_env_and_files(
         stats: stats_for_thread.clone(),
         root: root_owned,
         abort_event: abort_event.clone(),
-        allowed_read_files: Arc::new(allowed_read_files),
+        allowed_read_files,
     };
 
     let (exit_code, stdout, stderr) = tokio::task::spawn_blocking(move || -> anyhow::Result<(i32, String, String)> {
@@ -2367,6 +2457,7 @@ impl Sink for SearchSink<'_> {
 
 #[allow(clippy::too_many_arguments)]
 fn search_slice_matches(
+    searcher: &mut grep_searcher::Searcher,
     matcher: &grep_regex::RegexMatcher,
     buf: &[u8],
     invert_match: bool,
@@ -2375,20 +2466,8 @@ fn search_slice_matches(
     count_only: bool,
     files_with_matches: bool,
     line_nums: bool,
-    before_ctx: usize,
-    after_ctx: usize,
-    max_count: Option<u64>,
     prefix_name: Option<&str>,
 ) -> Result<(u64, String), String> {
-    let mut searcher = SearcherBuilder::new()
-        .binary_detection(BinaryDetection::quit(b'\x00'))
-        .line_terminator(grep_matcher::LineTerminator::crlf())
-        .line_number(true)
-        .invert_match(invert_match)
-        .before_context(before_ctx)
-        .after_context(after_ctx)
-        .max_matches(max_count)
-        .build();
     let mut out = String::new();
     let mut sink = SearchSink {
         matcher,
@@ -2690,7 +2769,12 @@ fn run_search_sync(
             .pipe_to(&mut buf)
             .map_err(|e| (2, format!("{cmd_name}: stdin read error: {e}")))?;
         let line_nums = show_line_numbers.unwrap_or(false);
+        let mut searcher = SearcherBuilder::new()
+            .binary_detection(BinaryDetection::quit(b'\x00')).line_terminator(grep_matcher::LineTerminator::crlf())
+            .line_number(true).invert_match(invert_match).before_context(before_ctx)
+            .after_context(after_ctx).max_matches(max_count).build();
         let (match_count, mut out) = search_slice_matches(
+            &mut searcher,
             &matcher,
             &buf,
             invert_match,
@@ -2699,9 +2783,6 @@ fn run_search_sync(
             count_only,
             files_with_matches,
             line_nums,
-            before_ctx,
-            after_ctx,
-            max_count,
             None,
         )
         .map_err(|e| (2, format!("{cmd_name}: {e}")))?;
@@ -3086,6 +3167,7 @@ fn search_cached_tree(
                     let prefix_opt = if show_prefix { Some(display.as_str()) } else { None };
                     let count = if let Some(bytes) = cache.get_cached_bytes(&e.abs_path) {
                         let Ok((c, out)) = search_slice_matches(
+                            &mut searcher,
                             matcher,
                             &bytes,
                             invert_match,
@@ -3094,9 +3176,6 @@ fn search_cached_tree(
                             count_only,
                             files_with_matches,
                             line_nums,
-                            before_ctx,
-                            after_ctx,
-                            max_count,
                             prefix_opt,
                         ) else {
                             continue;
@@ -3109,6 +3188,7 @@ fn search_cached_tree(
                                 continue;
                             };
                             let Ok((c, out)) = search_slice_matches(
+                                &mut searcher,
                                 matcher,
                                 &bytes,
                                 invert_match,
@@ -3117,9 +3197,6 @@ fn search_cached_tree(
                                 count_only,
                                 files_with_matches,
                                 line_nums,
-                                before_ctx,
-                                after_ctx,
-                                max_count,
                                 prefix_opt,
                             ) else {
                                 continue;
@@ -5335,7 +5412,37 @@ fn run_wc_sync(
     let mut total = WcCounts::default();
     let mut rows: Vec<(WcCounts, Option<String>)> = Vec::new();
     let mut exit_code = 0;
-
+    let parallel = files.len() > 1 && files.iter().all(|f| f != "-");
+    if parallel {
+        let n = std::thread::available_parallelism().map(|p| p.get()).unwrap_or(4).min(files.len()).max(1);
+        let mut loaded = Vec::new();
+        std::thread::scope(|scope| {
+            let mut jobs = Vec::new();
+            for c in files.chunks(files.len().div_ceil(n)) {
+                jobs.push(scope.spawn(|| {
+                    c.iter().map(|f| -> Result<WcCounts, String> {
+                        let full = ctx.resolve_path(cwd, f, PathAccess::Read)?;
+                        let data = workspace_cache::global().read_file_verified(&full).map_err(|e| format!("wc: {f}: {e}"))?;
+                        Ok(count_wc(&data, show_w, show_m, show_max))
+                    }).collect::<Vec<_>>()
+                }));
+            }
+            for job in jobs {
+                loaded.extend(job.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
+            }
+        });
+        for (f, res) in files.iter().zip(loaded) {
+            match res {
+                Ok(c) => {
+                    total.lines += c.lines; total.words += c.words; total.bytes += c.bytes; total.chars += c.chars;
+                    total.max_line = total.max_line.max(c.max_line);
+                    rows.push((c, Some(f.clone())));
+                }
+                Err(msg) => { let _ = stderr.write_line(&msg); exit_code = 1; }
+            }
+        }
+    }
+    if !parallel {
     for f in &files {
         let mut owned_buf = Vec::new();
         let data_slice: Arc<Vec<u8>> = if f == "-" {
@@ -5370,6 +5477,7 @@ fn run_wc_sync(
         total.chars += counts.chars;
         total.max_line = total.max_line.max(counts.max_line);
         rows.push((counts, if is_stdin_only { None } else { Some(f.clone()) }));
+    }
     }
 
     let multi = rows.len() > 1;
@@ -6067,6 +6175,22 @@ fn sort_key_slice(line: &str, key_col: Option<usize>, field_sep: Option<char>) -
     }
 }
 
+struct SortItem {
+    line: String,
+    key_start: usize,
+    key_end: usize,
+    num: f64,
+}
+
+fn sort_key_span(line: &str, key_col: Option<usize>, field_sep: Option<char>) -> (usize, usize) {
+    if key_col.is_none() {
+        return (0, line.len());
+    }
+    let key = sort_key_slice(line, key_col, field_sep);
+    let start = (key.as_ptr() as usize).wrapping_sub(line.as_ptr() as usize);
+    if start.saturating_add(key.len()) > line.len() { (0, 0) } else { (start, start + key.len()) }
+}
+
 fn parse_sort_key_spec(
     spec: &str,
     key_col: &mut Option<usize>,
@@ -6197,20 +6321,24 @@ fn run_sort_sync(
         i += 1;
     }
 
-    let mut lines = match read_text_inputs(&files, cwd, ctx, &stdin, "sort", stderr) {
+    let lines = match read_text_inputs(&files, cwd, ctx, &stdin, "sort", stderr) {
         Ok(l) => l,
         Err(c) => return c,
     };
+    let mut items: Vec<SortItem> = lines.into_iter().map(|line| {
+        let (key_start, key_end) = sort_key_span(&line, key_col, field_sep);
+        let key = &line[key_start..key_end];
+        let num = if human { parse_human_sort_num(key) } else if numeric { leading_numeric_prefix(key) } else { 0.0 };
+        SortItem { line, key_start, key_end, num }
+    }).collect();
 
-    lines.sort_by(|a, b| {
-        let ka = sort_key_slice(a, key_col, field_sep);
-        let kb = sort_key_slice(b, key_col, field_sep);
+    items.sort_by(|a, b| {
+        let ka = &a.line[a.key_start..a.key_end];
+        let kb = &b.line[b.key_start..b.key_end];
         let ord = if human {
-            parse_human_sort_num(ka).total_cmp(&parse_human_sort_num(kb)).then_with(|| a.cmp(b))
+            a.num.total_cmp(&b.num).then_with(|| a.line.cmp(&b.line))
         } else if numeric {
-            let na = leading_numeric_prefix(ka);
-            let nb = leading_numeric_prefix(kb);
-            na.total_cmp(&nb).then_with(|| {
+            a.num.total_cmp(&b.num).then_with(|| {
                 if ignore_case {
                     ka.to_ascii_lowercase().cmp(&kb.to_ascii_lowercase())
                 } else {
@@ -6226,23 +6354,19 @@ fn run_sort_sync(
     });
 
     if unique {
-        lines.dedup_by(|a, b| {
-            let ka = sort_key_slice(a, key_col, field_sep);
-            let kb = sort_key_slice(b, key_col, field_sep);
-            if human {
-                parse_human_sort_num(ka) == parse_human_sort_num(kb)
-            } else if numeric {
-                leading_numeric_prefix(ka) == leading_numeric_prefix(kb)
+        items.dedup_by(|a, b| {
+            if human || numeric {
+                a.num == b.num
             } else if ignore_case {
-                ka.eq_ignore_ascii_case(kb)
+                a.line[a.key_start..a.key_end].eq_ignore_ascii_case(&b.line[b.key_start..b.key_end])
             } else {
-                ka == kb
+                a.line[a.key_start..a.key_end] == b.line[b.key_start..b.key_end]
             }
         });
     }
 
-    if !lines.is_empty() {
-        let mut out = lines.join("\n");
+    if !items.is_empty() {
+        let mut out = items.iter().map(|item| item.line.as_str()).collect::<Vec<_>>().join("\n");
         out.push('\n');
         let _ = stdout.write_all(out.as_bytes());
     }
