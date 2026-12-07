@@ -49,6 +49,7 @@ struct SessionOutputState {
     exit_code: Option<i32>,
     stdout_eof: bool,
     stderr_eof: bool,
+    generation: u64,
 }
 
 impl SessionOutputState {
@@ -57,6 +58,9 @@ impl SessionOutputState {
     }
 
     fn push_bytes(&mut self, data: &[u8]) {
+        if !data.is_empty() {
+            self.generation = self.generation.wrapping_add(1);
+        }
         for &b in data {
             if self.buf.len() >= MAX_SESSION_BUF_BYTES {
                 self.buf.pop_front();
@@ -181,6 +185,7 @@ impl SessionManager {
                 exit_code: None,
                 stdout_eof: false,
                 stderr_eof: false,
+                generation: 0,
             }),
             Condvar::new(),
         ));
@@ -194,6 +199,7 @@ impl SessionManager {
             let mut guard = lock_unpoisoned(lock);
             guard.exited = true;
             guard.exit_code = Some(code);
+            guard.generation = guard.generation.wrapping_add(1);
             cvar.notify_all();
             drop(guard);
             drop(process_h);
@@ -394,8 +400,9 @@ impl SessionManager {
         };
 
         let pid = sess.pid;
-        drop(lock_unpoisoned(&sess.stdin_write).take());
+        // Terminate the job before taking stdin_write so any blocked WriteFile unblocks with ERROR_BROKEN_PIPE.
         runner_win::terminate_job(&sess.job, 1);
+        drop(lock_unpoisoned(&sess.stdin_write).take());
         drop(sess.job);
 
         // Wait for reader/watcher threads to flush final bytes and exit
@@ -411,10 +418,14 @@ impl SessionManager {
         let ms = t0.elapsed().as_millis();
         let footer = format!("session {id} (pid {pid}) killed\n[{ms}ms · session {id} killed]");
         let max_bytes = output::configured_max_output_bytes(output::DEFAULT_RUN_MAX_OUTPUT_BYTES);
-        let clean_tail = output::cap_mcp_output(
-            tail,
-            max_bytes.saturating_sub(footer.len() + 2).max(256),
-        );
+        let clean_tail = if max_bytes == 0 {
+            tail
+        } else {
+            output::cap_mcp_output(
+                tail,
+                max_bytes.saturating_sub(footer.len() + 2).max(256),
+            )
+        };
 
         let mut out = String::new();
         if !clean_tail.is_empty() {
@@ -546,7 +557,7 @@ fn wait_for_session_condition(
             let mut guard = lock_unpoisoned(lock);
             loop {
                 let snap = guard.snapshot_string();
-                let fully_done = guard.is_fully_finished();
+                let snap_gen = guard.generation;
                 drop(guard);
 
                 let cleaned = output::strip_ansi(&snap);
@@ -557,21 +568,16 @@ fn wait_for_session_condition(
                 }
 
                 guard = lock_unpoisoned(lock);
-                if fully_done && guard.is_fully_finished() {
-                    let snap2 = guard.snapshot_string();
-                    drop(guard);
-                    let cleaned2 = output::strip_ansi(&snap2);
-                    matched = matcher.is_match(cleaned2.as_bytes()).unwrap_or(false);
-                    guard = lock_unpoisoned(lock);
+                if guard.generation != snap_gen {
+                    continue;
+                }
+                if guard.is_fully_finished() {
+                    matched = false;
                     break;
                 }
                 let now = Instant::now();
                 if now >= deadline {
-                    let snap2 = guard.snapshot_string();
-                    drop(guard);
-                    let cleaned2 = output::strip_ansi(&snap2);
-                    matched = matcher.is_match(cleaned2.as_bytes()).unwrap_or(false);
-                    guard = lock_unpoisoned(lock);
+                    matched = false;
                     break;
                 }
                 let wait_step = deadline.saturating_duration_since(now);
@@ -587,8 +593,8 @@ impl Drop for SessionManager {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.sessions.lock() {
             for (_, sess) in guard.drain() {
-                drop(lock_unpoisoned(&sess.stdin_write).take());
                 runner_win::terminate_job(&sess.job, 1);
+                drop(lock_unpoisoned(&sess.stdin_write).take());
             }
         }
     }
@@ -628,6 +634,7 @@ fn spawn_session_reader(
             } else {
                 guard.stderr_eof = true;
             }
+            guard.generation = guard.generation.wrapping_add(1);
             cvar.notify_all();
         }
         drop(handle);
@@ -866,5 +873,43 @@ mod tests {
             .to_string();
         let killed = mgr.kill(&id).unwrap();
         assert!(killed.contains("killed"));
+    }
+
+    #[test]
+    fn kill_unblocks_full_stdin_pipe_writer_without_deadlock() {
+        let mgr = Arc::new(SessionManager::new());
+        let out = mgr
+            .start_with_root_opts(
+                "cmd /c ping -n 4 127.0.0.1 >nul",
+                None,
+                None,
+                None,
+                Some(200),
+            )
+            .unwrap();
+        let id = out
+            .split_whitespace()
+            .nth(1)
+            .expect("session id")
+            .to_string();
+
+        let mgr_writer = mgr.clone();
+        let id_writer = id.clone();
+        let writer_handle = thread::spawn(move || {
+            let big = "x".repeat(128 * 1024);
+            mgr_writer.write(&id_writer, &big)
+        });
+
+        thread::sleep(Duration::from_millis(120));
+        let t0 = Instant::now();
+        let killed = mgr.kill(&id).unwrap();
+        assert!(killed.contains("killed"));
+        assert!(
+            t0.elapsed() < Duration::from_secs(3),
+            "kill took too long ({:?})",
+            t0.elapsed()
+        );
+        let write_res = writer_handle.join().unwrap();
+        assert!(write_res.is_err(), "expected blocked write to fail once killed");
     }
 }

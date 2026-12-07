@@ -80,7 +80,23 @@ pub fn strip_ansi(input: &str) -> String {
                     i = if closed { j } else { i + 2 };
                 }
                 _ => {
-                    i += 2;
+                    let b1 = bytes[i + 1];
+                    if (0x20..=0x2f).contains(&b1) {
+                        // ECMA-48 intermediate bytes (e.g. `ESC ( B` ISO-2022 charset switch) + final byte
+                        let mut j = i + 2;
+                        while j < bytes.len() && (0x20..=0x2f).contains(&bytes[j]) {
+                            j += 1;
+                        }
+                        if j < bytes.len() && (0x30..=0x7e).contains(&bytes[j]) {
+                            j += 1;
+                        }
+                        i = j;
+                    } else if (0x30..=0x7e).contains(&b1) {
+                        i += 2;
+                    } else {
+                        // Do not eat lead byte of a following UTF-8 char or control sequence.
+                        i += 1;
+                    }
                 }
             }
         } else {
@@ -395,6 +411,9 @@ pub fn format_capped_run_measured(out: &RunOutput, max_bytes: usize, compact: bo
 }
 
 fn digest_for_run(out: &RunOutput, body: &str, body_budget: usize) -> String {
+    if body_budget == 0 {
+        return String::new();
+    }
     let rendered = if let Some(ref src) = out.source_ref {
         let hint = JumpHint::Web {
             url: src.url.clone(),
@@ -656,6 +675,8 @@ pub fn format_budgeted_batch_measured(
             .map(|(i, b)| {
                 if alloc[i].is_some() || b.len() <= share {
                     b
+                } else if share == 0 {
+                    String::new()
                 } else if let Some(src) = src_refs[i] {
                     let hint = JumpHint::Web {
                         url: src.url.clone(),
@@ -1060,5 +1081,29 @@ mod tests {
 
         let _ = std::fs::remove_file(&spill_path);
         let _ = std::fs::remove_file(&tmp_txt);
+    }
+
+    #[test]
+    fn strip_ansi_preserves_utf8_and_strips_iso2022_and_zero_share_batch_caps() {
+        assert_eq!(strip_ansi("\x1b(Bhello\x1bé world\x1b[31m!"), "helloé world!");
+
+        let long = "line\n".repeat(400);
+        let jobs: Vec<BatchJob> = (0..10)
+            .map(|i| BatchJob {
+                id: Some(format!("j{i}")),
+                cmd: format!("echo {i}"),
+                cwd: None,
+                timeout_ms: None,
+                after: vec![],
+                after_any: vec![],
+            })
+            .collect();
+        let batch = BatchOutput {
+            results: (0..10).map(|_| Ok(mk_run(&long))).collect(),
+            total_elapsed_ms: 10,
+        };
+        // Very tight budget where remaining share can hit 0: must never emit full untruncated bodies.
+        let rendered = format_budgeted_batch(&batch, &jobs, 160, false);
+        assert!(rendered.len() <= 160, "rendered len {}", rendered.len());
     }
 }

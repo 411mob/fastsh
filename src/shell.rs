@@ -240,6 +240,7 @@ pub(crate) struct ExecCtx {
     pub stats: Arc<ExecStats>,
     pub root: Option<PathBuf>,
     pub abort_event: Option<Arc<OwnedHandle>>,
+    pub allowed_read_files: Arc<Vec<PathBuf>>,
 }
 
 impl ExecCtx {
@@ -251,7 +252,22 @@ impl ExecCtx {
     ) -> Result<PathBuf, String> {
         let candidate = resolve_arg_path(cwd, raw);
         match &self.root {
-            Some(r) => check_path_within_root_access(r, &candidate, access),
+            Some(r) => match check_path_within_root_access(r, &candidate, access) {
+                Ok(p) => Ok(p),
+                Err(err) => {
+                    if access == PathAccess::Read && !self.allowed_read_files.is_empty() {
+                        if let Ok(canon) = canonicalize_clean(&candidate) {
+                            if self.allowed_read_files.iter().any(|allowed| {
+                                path_starts_with_ci(allowed, &canon)
+                                    && path_starts_with_ci(&canon, allowed)
+                            }) {
+                                return Ok(canon);
+                            }
+                        }
+                    }
+                    Err(err)
+                }
+            },
             None => Ok(candidate),
         }
     }
@@ -474,9 +490,13 @@ pub fn preprocess_command(cmd: &str) -> String {
             continue;
         }
 
-        if in_double_quote && ch == '\\' && i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+        if in_double_quote
+            && ch == '\\'
+            && i + 1 < bytes.len()
+            && matches!(bytes[i + 1], b'\\' | b'"')
+        {
             out.push('\\');
-            out.push('"');
+            out.push(bytes[i + 1] as char);
             i += 2;
             continue;
         }
@@ -509,7 +529,13 @@ pub fn preprocess_command(cmd: &str) -> String {
             }
         }
 
-        if at_boundary && ch == '/' && i + 2 < bytes.len() && bytes[i + 1].is_ascii_alphabetic() && bytes[i + 2] == b'/' {
+        if at_boundary
+            && !in_double_quote
+            && ch == '/'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_alphabetic()
+            && bytes[i + 2] == b'/'
+        {
             let drive = (bytes[i + 1] as char).to_ascii_uppercase();
             out.push(drive);
             out.push(':');
@@ -667,6 +693,8 @@ struct AstWalkInfo {
     has_unpiped_fetch: bool,
     is_single_fetch: bool,
     sim_cwd: Option<PathBuf>,
+    subst_depth: usize,
+    extra_env_upper: HashSet<String>,
 }
 
 fn check_redirect_within_root(
@@ -752,6 +780,24 @@ fn collect_sequence(
                     "[blocked by --root: direct PWD assignment is not allowed under --root]"
                         .to_string(),
                 );
+            }
+            if ev.name.bytes().any(|b| b.is_ascii_lowercase()) {
+                if info.subst_depth > 0 {
+                    return Err(format!(
+                        "lowercase assignment `{}=` inside $(...) is not supported: use an UPPERCASE name",
+                        ev.name
+                    ));
+                }
+                let upper = ev.name.to_ascii_uppercase();
+                if upper == "PWD"
+                    || std::env::var_os(&ev.name).is_some()
+                    || info.extra_env_upper.contains(&upper)
+                {
+                    return Err(format!(
+                        "`{}=` collides with an environment variable (names are case-insensitive on Windows): use another name, or `export` to override it",
+                        ev.name
+                    ));
+                }
             }
             info.has_builtin = true;
             collect_word_subcommands(&ev.value, cwd, root, info)?;
@@ -908,11 +954,19 @@ fn collect_word_subcommands(
 ) -> Result<(), String> {
     for part in word.parts() {
         match part {
-            WordPart::Command(sub) => collect_ast_commands(sub, cwd, root, info)?,
+            WordPart::Command(sub) => {
+                info.subst_depth += 1;
+                let res = collect_ast_commands(sub, cwd, root, info);
+                info.subst_depth -= 1;
+                res?;
+            }
             WordPart::Quoted(inner) => {
                 for p in inner {
                     if let WordPart::Command(sub) = p {
-                        collect_ast_commands(sub, cwd, root, info)?;
+                        info.subst_depth += 1;
+                        let res = collect_ast_commands(sub, cwd, root, info);
+                        info.subst_depth -= 1;
+                        res?;
                     }
                 }
             }
@@ -925,6 +979,42 @@ fn collect_word_subcommands(
         }
     }
     Ok(())
+}
+
+/// `deno_task_shell` uppercases variable names on read (`get_var`) and `export`,
+/// whereas `Sequence::ShellVar` stores them verbatim. Uppercasing assignment names
+/// keeps `$name` expansion consistent on Windows.
+fn uppercase_var_names(list: &mut SequentialList) {
+    for item in &mut list.items {
+        uppercase_sequence(&mut item.sequence);
+    }
+}
+
+fn uppercase_sequence(seq: &mut Sequence) {
+    match seq {
+        Sequence::ShellVar(ev) => ev.name.make_ascii_uppercase(),
+        Sequence::Pipeline(p) => uppercase_pipeline(&mut p.inner),
+        Sequence::BooleanList(b) => {
+            uppercase_sequence(&mut b.current);
+            uppercase_sequence(&mut b.next);
+        }
+    }
+}
+
+fn uppercase_pipeline(inner: &mut PipelineInner) {
+    match inner {
+        PipelineInner::Command(c) => {
+            if let CommandInner::Subshell(sub) = &mut c.inner {
+                uppercase_var_names(sub);
+            }
+        }
+        PipelineInner::PipeSequence(ps) => {
+            if let CommandInner::Subshell(sub) = &mut ps.current.inner {
+                uppercase_var_names(sub);
+            }
+            uppercase_pipeline(&mut ps.next);
+        }
+    }
 }
 
 fn literal_word_text(word: &parser::Word) -> Option<String> {
@@ -1001,6 +1091,7 @@ fn build_custom_commands(
     map.insert("rm".to_string(), Rc::new(GuardedRmCommand { ctx: ctx.clone() }));
     map.insert("cp".to_string(), Rc::new(GuardedCpCommand { ctx: ctx.clone() }));
     map.insert("mv".to_string(), Rc::new(GuardedMvCommand { ctx: ctx.clone() }));
+    map.insert("unset".to_string(), Rc::new(WindowsUnsetCommand { stats: ctx.stats.clone() }));
     if let Some(ref root_dir) = ctx.root {
         map.insert("cd".to_string(), Rc::new(GuardedCdCommand { stats: ctx.stats.clone(), root: root_dir.clone() }));
     }
@@ -1023,6 +1114,51 @@ fn build_custom_commands(
         }
     }
     map
+}
+
+struct WindowsUnsetCommand {
+    stats: Arc<ExecStats>,
+}
+
+impl ShellCommand for WindowsUnsetCommand {
+    fn execute(&self, mut context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.stats.used_builtin.store(true, Ordering::Relaxed);
+        let mut after_dashdash = false;
+        let mut names = Vec::new();
+        for arg in arg_strings(&context.args) {
+            if !after_dashdash && arg == "--" {
+                after_dashdash = true;
+                continue;
+            }
+            if !after_dashdash && arg.starts_with('-') && arg.len() > 1 {
+                for ch in arg[1..].chars() {
+                    if ch != 'v' {
+                        let _ = context.stderr.write_line(&format!("unset: unsupported flag: -{ch}"));
+                        return Box::pin(futures::future::ready(ExecuteResult::Continue(
+                            1,
+                            Vec::new(),
+                            Vec::new(),
+                        )));
+                    }
+                }
+                continue;
+            }
+            names.push(arg);
+        }
+        let mut changes = Vec::new();
+        for name in names {
+            let upper = name.to_ascii_uppercase();
+            changes.push(EnvChange::UnsetVar(OsString::from(&upper)));
+            if upper != name {
+                changes.push(EnvChange::UnsetVar(OsString::from(&name)));
+            }
+        }
+        Box::pin(futures::future::ready(ExecuteResult::Continue(
+            0,
+            changes,
+            Vec::new(),
+        )))
+    }
 }
 
 async fn write_pipes_async(
@@ -1494,6 +1630,17 @@ async fn run_command_with_root_and_env(
     root: Option<&Path>,
     extra_env: Option<&HashMap<OsString, OsString>>,
 ) -> anyhow::Result<RunOutput> {
+    run_command_with_root_env_and_files(cmd, cwd, timeout_ms, root, extra_env, Vec::new()).await
+}
+
+async fn run_command_with_root_env_and_files(
+    cmd: &str,
+    cwd: Option<&str>,
+    timeout_ms: Option<u64>,
+    root: Option<&Path>,
+    extra_env: Option<&HashMap<OsString, OsString>>,
+    allowed_read_files: Vec<PathBuf>,
+) -> anyhow::Result<RunOutput> {
     let start = Instant::now();
     let root_owned = root
         .map(|r| canonicalize_clean(r).map_err(|_| blocked_root_err()))
@@ -1520,13 +1667,20 @@ async fn run_command_with_root_and_env(
     }
 
     let normalized_cmd = preprocess_command(cmd);
-    let list = parser::parse(&normalized_cmd)
+    let mut list = parser::parse(&normalized_cmd)
         .map_err(|e| anyhow::anyhow!("shell parse error: {e}"))?;
 
     let mut ast_info = AstWalkInfo::default();
+    if let Some(extra) = extra_env {
+        ast_info.extra_env_upper = extra
+            .keys()
+            .map(|k| k.to_string_lossy().to_ascii_uppercase())
+            .collect();
+    }
     if let Err(msg) = collect_ast_commands(&list, &resolved_cwd, root_owned.as_deref(), &mut ast_info) {
         return Ok(quick_error_output(start, &msg, 1));
     }
+    uppercase_var_names(&mut list);
 
     let stats = Arc::new(ExecStats::default());
     if ast_info.has_builtin {
@@ -1562,6 +1716,7 @@ async fn run_command_with_root_and_env(
         stats: stats_for_thread.clone(),
         root: root_owned,
         abort_event: abort_event.clone(),
+        allowed_read_files: Arc::new(allowed_read_files),
     };
 
     let (exit_code, stdout, stderr) = tokio::task::spawn_blocking(move || -> anyhow::Result<(i32, String, String)> {
@@ -1673,7 +1828,18 @@ pub async fn run_batch_with_root(
 struct JobDone {
     ok: bool,
     out_val: String,
-    file_val: Option<String>,
+    file_val: Option<PathBuf>,
+}
+
+struct BatchTempCleaner(Arc<parking_lot::Mutex<Vec<PathBuf>>>);
+
+impl Drop for BatchTempCleaner {
+    fn drop(&mut self) {
+        let paths = std::mem::take(&mut *self.0.lock());
+        for p in paths {
+            let _ = fs::remove_file(p);
+        }
+    }
 }
 
 fn validate_batch_dag(jobs: &[BatchJob]) -> Result<(), String> {
@@ -1787,6 +1953,14 @@ pub async fn run_batch_with_opts(
             .filter_map(|(i, j)| j.id.as_ref().map(|id| (id.clone(), i)))
             .collect(),
     );
+    let referenced_ids: Arc<HashSet<usize>> = Arc::new(
+        jobs.iter()
+            .flat_map(|j| j.after.iter().chain(j.after_any.iter()))
+            .filter_map(|dep| id_map.get(dep).copied())
+            .collect(),
+    );
+    let temp_files = Arc::new(parking_lot::Mutex::new(Vec::<PathBuf>::new()));
+    let _temp_cleaner = BatchTempCleaner(temp_files.clone());
     let done_states: Arc<parking_lot::Mutex<Vec<Option<JobDone>>>> =
         Arc::new(parking_lot::Mutex::new(vec![None; n]));
 
@@ -1795,6 +1969,8 @@ pub async fn run_batch_with_opts(
         let notify = notify.clone();
         let aborted = aborted.clone();
         let id_map = id_map.clone();
+        let referenced_ids = referenced_ids.clone();
+        let temp_files = temp_files.clone();
         let done_states = done_states.clone();
         let my_idx = job
             .id
@@ -1803,6 +1979,7 @@ pub async fn run_batch_with_opts(
 
         async move {
             let mut dep_env: HashMap<OsString, OsString> = HashMap::new();
+            let mut dep_allowed_files: Vec<PathBuf> = Vec::new();
             let mut skip_reason: Option<String> = None;
             let has_after_any = !job.after_any.is_empty();
 
@@ -1826,7 +2003,11 @@ pub async fn run_batch_with_opts(
                                 Some(st) => {
                                     dep_env.insert(OsString::from(format!("OUT_{dep_id}")), OsString::from(&st.out_val));
                                     if let Some(ref fp) = st.file_val {
-                                        dep_env.insert(OsString::from(format!("FILE_{dep_id}")), OsString::from(fp));
+                                        dep_env.insert(
+                                            OsString::from(format!("FILE_{dep_id}")),
+                                            fp.as_os_str().to_os_string(),
+                                        );
+                                        dep_allowed_files.push(fp.clone());
                                     }
                                 }
                             }
@@ -1841,7 +2022,11 @@ pub async fn run_batch_with_opts(
                                     Some(st) => {
                                         dep_env.insert(OsString::from(format!("OUT_{dep_id}")), OsString::from(&st.out_val));
                                         if let Some(ref fp) = st.file_val {
-                                            dep_env.insert(OsString::from(format!("FILE_{dep_id}")), OsString::from(fp));
+                                            dep_env.insert(
+                                                OsString::from(format!("FILE_{dep_id}")),
+                                                fp.as_os_str().to_os_string(),
+                                            );
+                                            dep_allowed_files.push(fp.clone());
                                         }
                                     }
                                 }
@@ -1871,12 +2056,13 @@ pub async fn run_batch_with_opts(
                 if fail_fast && !has_after_any && aborted.load(Ordering::Relaxed) {
                     Err("skipped: fail_fast aborted batch".to_string())
                 } else {
-                    run_command_with_root_and_env(
+                    run_command_with_root_env_and_files(
                         &job.cmd,
                         job.cwd.as_deref(),
                         job.timeout_ms,
                         root,
                         if dep_env.is_empty() { None } else { Some(&dep_env) },
+                        dep_allowed_files,
                     )
                     .await
                     .map_err(|e| e.to_string())
@@ -1895,10 +2081,12 @@ pub async fn run_batch_with_opts(
                 let (out_val, file_val) = match &res {
                     Ok(r) => {
                         let trimmed = r.stdout.trim_end().to_string();
-                        let file_opt = if trimmed.len() > 4096 {
-                            crate::output::save_overflow_file(&r.stdout)
-                                .ok()
-                                .map(|p| p.to_string_lossy().into_owned())
+                        let file_opt = if referenced_ids.contains(&idx) || trimmed.len() > 4096 {
+                            crate::output::save_overflow_file(&r.stdout).ok().map(|p| {
+                                let canon = canonicalize_clean(&p).unwrap_or(p);
+                                temp_files.lock().push(canon.clone());
+                                canon
+                            })
                         } else {
                             None
                         };
@@ -2031,10 +2219,10 @@ fn root_has_gitignore(roots: &[PathBuf]) -> bool {
     })
 }
 
-fn emit_skipped_hint(stats: &ExecStats, skipped: usize) {
+fn emit_skipped_hint(stats: &ExecStats, skipped: usize, flag_hint: &str) {
     if skipped > 0 {
         if let Ok(mut h) = stats.hint.lock() {
-            *h = Some(format!("{skipped} hidden/ignored skipped (pass -HI for all)"));
+            *h = Some(format!("{skipped} hidden/ignored skipped (pass {flag_hint} for all)"));
         }
     }
 }
@@ -2480,6 +2668,8 @@ fn run_search_sync(
     let mut builder = RegexMatcherBuilder::new();
     builder.fixed_strings(fixed_strings);
     builder.crlf(true);
+    // Enable `(?m)` so `^` and `$` match every line boundary rather than whole-buffer ends.
+    builder.multi_line(true);
     if ignore_case {
         builder.case_insensitive(true);
     } else if smart_case {
@@ -3020,14 +3210,30 @@ fn run_rg_counts(
     stdin: &mut ShellPipeReader,
 ) -> Result<(i32, String, String), (i32, String)> {
     let mut counts = vec![0usize; patterns.len()];
-    let use_ac = fixed_strings && !word_regexp;
+    let all_lower = !patterns.iter().any(|p| p.chars().any(|c| c.is_uppercase()));
+    let all_has_upper = patterns.iter().all(|p| p.chars().any(|c| c.is_uppercase()));
+    let ac_ci = if ignore_case {
+        Some(true)
+    } else if smart_case {
+        if all_lower {
+            Some(true)
+        } else if all_has_upper {
+            Some(false)
+        } else {
+            None
+        }
+    } else {
+        Some(false)
+    };
+    let use_ac = fixed_strings && !word_regexp && ac_ci.is_some();
     let ac = if use_ac {
-        let norm_pats: Vec<String> = if ignore_case {
+        let ci = ac_ci.unwrap();
+        let norm_pats: Vec<String> = if ci {
             patterns.iter().map(|p| p.to_ascii_lowercase()).collect()
         } else {
             patterns.to_vec()
         };
-        Some((AhoCorasick::new(&norm_pats).map_err(|e| (2, format!("rg: {e}")))?, ignore_case))
+        Some((AhoCorasick::new(&norm_pats).map_err(|e| (2, format!("rg: {e}")))?, ci))
     } else {
         None
     };
@@ -3362,7 +3568,7 @@ fn run_rg_files(
                 .map(|e| format_path_display(cwd, &e.abs_path))
                 .collect();
             list.sort();
-            emit_skipped_hint(stats, tree.skipped_ignored);
+            emit_skipped_hint(stats, tree.skipped_ignored, "--hidden --no-ignore");
             let code = if list.is_empty() { 1 } else { 0 };
             let mut out = list.join("\n");
             if !out.is_empty() {
@@ -3801,7 +4007,7 @@ fn run_fd_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> Result<(i32, Strin
                 })
                 .collect();
             list.sort();
-            emit_skipped_hint(stats, tree.skipped_ignored);
+            emit_skipped_hint(stats, tree.skipped_ignored, "-HI");
             let mut out = if null_sep { list.join("\0") } else { list.join("\n") };
             if !out.is_empty() {
                 out.push(if null_sep { '\0' } else { '\n' });
@@ -3964,7 +4170,7 @@ fn run_fd_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> Result<(i32, Strin
         let t = std::mem::take(&mut *tree_entries.lock().unwrap_or_else(|e| e.into_inner()));
         cache.put_tree(&roots[0], hidden, no_ignore, max_depth, t, skipped_note, Some(ticket));
     }
-    emit_skipped_hint(stats, skipped_note);
+    emit_skipped_hint(stats, skipped_note, "-HI");
 
     let mut list = out_paths.lock().map_err(|_| "lock poisoned".to_string())?;
     list.sort();
@@ -5399,6 +5605,7 @@ struct GuardedRmCommand {
 fn run_rm_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, String, String) {
     let mut recursive = false;
     let mut force = false;
+    let mut remove_empty_dirs = false;
     let mut paths = Vec::new();
     let mut after_dashdash = false;
     for a in args {
@@ -5411,7 +5618,7 @@ fn run_rm_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, String, Stri
                 match c {
                     'r' | 'R' => recursive = true,
                     'f' => force = true,
-                    'd' => {}
+                    'd' => remove_empty_dirs = true,
                     other => {
                         return (1, String::new(), format!("rm: unsupported flag '-{other}'\n"));
                     }
@@ -5463,8 +5670,12 @@ fn run_rm_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, String, Stri
         } else if meta.is_dir() {
             if recursive {
                 fs::remove_dir_all(&clean)
-            } else {
+            } else if remove_empty_dirs {
                 fs::remove_dir(&clean)
+            } else {
+                err.push_str(&format!("rm: {raw}: is a directory\n"));
+                code = 1;
+                continue;
             }
         } else {
             fs::remove_file(&clean)
@@ -5856,6 +6067,42 @@ fn sort_key_slice(line: &str, key_col: Option<usize>, field_sep: Option<char>) -
     }
 }
 
+fn parse_sort_key_spec(
+    spec: &str,
+    key_col: &mut Option<usize>,
+    numeric: &mut bool,
+    reverse: &mut bool,
+    human: &mut bool,
+    ignore_case: &mut bool,
+) -> Result<(), String> {
+    let mut parts = spec.split(',');
+    let start = parts.next().unwrap_or("");
+    let digits_end = start
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(start.len());
+    let col = start[..digits_end]
+        .parse::<usize>()
+        .ok()
+        .filter(|&n| n > 0)
+        .ok_or_else(|| format!("sort: invalid key specification '{spec}'"))?;
+    *key_col = Some(col);
+    for part in std::iter::once(&start[digits_end..]).chain(parts) {
+        for ch in part.chars() {
+            match ch {
+                '0'..='9' | '.' | 'b' => {}
+                'n' => *numeric = true,
+                'r' => *reverse = true,
+                'h' => *human = true,
+                'f' => *ignore_case = true,
+                other => {
+                    return Err(format!("sort: unsupported key modifier '-{other}' in '{spec}'"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn run_sort_sync(
     args: &[String],
     cwd: &Path,
@@ -5884,9 +6131,20 @@ fn run_sort_sync(
         }
         if !after_dashdash && arg == "-k" {
             i += 1;
-            if let Some(v) = args.get(i) {
-                let col_str = v.split([',', '.']).next().unwrap_or(v);
-                key_col = col_str.parse::<usize>().ok().filter(|&n| n > 0);
+            let Some(v) = args.get(i) else {
+                let _ = stderr.write_line("sort: option '-k' requires an argument");
+                return 2;
+            };
+            if let Err(msg) = parse_sort_key_spec(
+                v,
+                &mut key_col,
+                &mut numeric,
+                &mut reverse,
+                &mut human,
+                &mut ignore_case,
+            ) {
+                let _ = stderr.write_line(&msg);
+                return 2;
             }
             i += 1;
             continue;
@@ -5900,8 +6158,17 @@ fn run_sort_sync(
             continue;
         }
         if !after_dashdash && arg.starts_with("-k") && arg.len() > 2 {
-            let col_str = arg[2..].split([',', '.']).next().unwrap_or(&arg[2..]);
-            key_col = col_str.parse::<usize>().ok().filter(|&n| n > 0);
+            if let Err(msg) = parse_sort_key_spec(
+                &arg[2..],
+                &mut key_col,
+                &mut numeric,
+                &mut reverse,
+                &mut human,
+                &mut ignore_case,
+            ) {
+                let _ = stderr.write_line(&msg);
+                return 2;
+            }
             i += 1;
             continue;
         }
@@ -7923,6 +8190,188 @@ mod tests {
             }
         }
         let _ = fs::remove_dir_all(&root_dir);
+    }
+
+    #[tokio::test]
+    async fn rm_empty_dir_preprocess_sort_k_rg_smart_case_and_dag_file_under_root() {
+        let base = std::env::temp_dir().join(format!("fastsh_issue6_suite_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("empty_d")).unwrap();
+        fs::create_dir_all(base.join("keep_d")).unwrap();
+        fs::write(base.join("data.txt"), "b 10\na 2\nc 20\n").unwrap();
+        fs::write(base.join("src_text.txt"), "foo\nFoo\nBAR\n").unwrap();
+        fs::write(base.join(".gitignore"), "ignored.log\n").unwrap();
+        fs::write(base.join("ignored.log"), "secret\n").unwrap();
+        let cwd = base.to_string_lossy().into_owned();
+
+        // 1. rm rejects empty directory without -r/-d, succeeds with -d
+        let rm_err = run_command("rm empty_d", Some(&cwd), None).await.unwrap();
+        assert_ne!(rm_err.exit_code, 0);
+        assert!(rm_err.stderr.to_ascii_lowercase().contains("is a directory"));
+        assert!(base.join("empty_d").is_dir());
+
+        let rm_d = run_command("rm -d keep_d", Some(&cwd), None).await.unwrap();
+        assert_eq!(rm_d.exit_code, 0, "stderr: {}", rm_d.stderr);
+        assert!(!base.join("keep_d").exists());
+
+        // 2. preprocess_command preserves double-quoted regexes and trailing \\"
+        assert_eq!(preprocess_command(r#"sed "/a/d" file.txt"#), r#"sed "/a/d" file.txt"#);
+        assert_eq!(preprocess_command(r#"awk "/a/ {print}" file.txt"#), r#"awk "/a/ {print}" file.txt"#);
+        assert_eq!(preprocess_command(r#"echo "foo\\" > /dev/null"#), r#"echo "foo\\" > NUL"#);
+        assert_eq!(preprocess_command(r#"echo "foo\\"; ls /f/bar"#), r#"echo "foo\\"; ls F:/bar"#);
+        let sed_out = run_command(r#"sed "/a/d" data.txt"#, Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(sed_out.exit_code, 0, "stderr: {}", sed_out.stderr);
+        assert_eq!(sed_out.stdout.replace("\r\n", "\n"), "b 10\nc 20\n");
+
+        // 3. sort -k 2n and -k 2,2nr
+        let s_asc = run_command("sort -k 2n data.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(s_asc.exit_code, 0);
+        assert_eq!(s_asc.stdout.replace("\r\n", "\n"), "a 2\nb 10\nc 20\n");
+        let s_desc = run_command("sort -k 2,2nr data.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(s_desc.stdout.replace("\r\n", "\n"), "c 20\nb 10\na 2\n");
+
+        // 4. rg --files hint & rg --counts -F -S smart-case
+        let fd_res = run_command("fd", Some(&cwd), None).await.unwrap();
+        assert!(
+            fd_res.hint.as_deref().unwrap_or("").contains("-HI"),
+            "fd hint: {:?}",
+            fd_res.hint
+        );
+        let rg_files = run_command("rg --files", Some(&cwd), None).await.unwrap();
+        assert!(
+            rg_files.hint.as_deref().unwrap_or("").contains("--hidden --no-ignore"),
+            "hint: {:?}",
+            rg_files.hint
+        );
+        let rg_cnt_lc = run_command("rg --counts -F -S -e foo src_text.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert!(rg_cnt_lc.stdout.contains("foo\t2"), "out: {}", rg_cnt_lc.stdout);
+        let rg_cnt_mix = run_command("rg --counts -F -S -e foo -e BAR src_text.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert!(rg_cnt_mix.stdout.contains("foo\t2"), "out: {}", rg_cnt_mix.stdout);
+        assert!(rg_cnt_mix.stdout.contains("BAR\t1"), "out: {}", rg_cnt_mix.stdout);
+
+        // 5. run_batch $FILE_<id> works for small (<=4KB) output under --root and cleans temp file afterwards
+        let jobs = vec![
+            BatchJob {
+                id: Some("a".into()),
+                cmd: "echo tiny_payload".into(),
+                cwd: Some(cwd.clone()),
+                timeout_ms: None,
+                after: vec![],
+                after_any: vec![],
+            },
+            BatchJob {
+                id: Some("b".into()),
+                cmd: r#"echo PATH="$FILE_a"; cat "$FILE_a""#.into(),
+                cwd: Some(cwd.clone()),
+                timeout_ms: None,
+                after: vec!["a".into()],
+                after_any: vec![],
+            },
+        ];
+        let batch_res = run_batch_with_root(jobs, Some(2), Some(&base)).await;
+        let b_out = batch_res.results[1].as_ref().unwrap();
+        assert_eq!(b_out.exit_code, 0, "stderr: {}", b_out.stderr);
+        assert!(b_out.stdout.contains("tiny_payload"), "stdout: {}", b_out.stdout);
+        let file_line = b_out.stdout.lines().find(|l| l.starts_with("PATH=")).unwrap();
+        let leaked_path = PathBuf::from(&file_line["PATH=".len()..]);
+        assert!(
+            !leaked_path.exists(),
+            "batch temp file {} should have been cleaned up",
+            leaked_path.display()
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn search_line_anchors_match_every_line_lf_and_crlf() {
+        let base = std::env::temp_dir().join(format!("fastsh_anchor_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("lf.txt"), "x total\nkeep\n").unwrap();
+        fs::write(base.join("crlf.txt"), "x total\r\nkeep\r\n").unwrap();
+        let cwd = base.to_string_lossy().into_owned();
+        for file in ["lf.txt", "crlf.txt"] {
+            for (cmd, want) in [
+                ("grep 'total$'", "x total"),
+                ("grep -v ' total$'", "keep"),
+                ("grep '^keep'", "keep"),
+                ("rg -N 'total$'", "x total"),
+                ("cat FILE | grep -v ' total$'", "keep"),
+            ] {
+                let full_cmd = if cmd.contains("FILE") {
+                    cmd.replace("FILE", file)
+                } else {
+                    format!("{cmd} {file}")
+                };
+                let out = run_command(&full_cmd, Some(&cwd), None).await.unwrap();
+                assert_eq!(out.exit_code, 0, "{full_cmd}: {}", out.stderr);
+                assert_eq!(out.stdout.trim_end(), want, "{full_cmd}: {}", out.stderr);
+            }
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn lowercase_shell_vars_and_unset_work_on_windows() {
+        for (cmd, want) in [
+            ("d=build; echo rm -rf $d/x", "rm -rf build/x"),
+            ("x=$(echo hi); echo $x", "hi"),
+            ("a=1 && b=$a || b=2; echo $b", "1"),
+            ("(n=sub; echo $n)", "sub"),
+            ("v=1; unset v; echo [$v]", "[]"),
+            ("v=1; unset -v v; echo [$v]", "[]"),
+            ("k=v; v=1; unset $k; echo [$v]", "[]"),
+            ("v=1; UNSET v; echo [$v]", "[]"),
+            ("v=1; echo $(unset v; echo [$v])", "[]"),
+        ] {
+            let out = run_command(cmd, None, None).await.unwrap();
+            assert_eq!(out.exit_code, 0, "{cmd}: {}", out.stderr);
+            assert_eq!(out.stdout.trim_end(), want, "{cmd}: {}", out.stderr);
+        }
+
+        for cmd in ["path=src; echo $path", "pwd=C:/Windows; pwd"] {
+            let out = run_command(cmd, None, None).await.unwrap();
+            assert_eq!(out.exit_code, 1, "{cmd}: {}", out.stdout);
+            assert!(out.stderr.contains("collides with"), "{cmd}: {}", out.stderr);
+        }
+
+        let sub = run_command("echo $(q=1; echo $q)", None, None).await.unwrap();
+        assert_eq!(sub.exit_code, 1);
+        assert!(sub.stderr.contains("inside $(...)"), "{}", sub.stderr);
+
+        // Collision check also protects run_batch-injected $OUT_<id>
+        let batch = run_batch(
+            vec![
+                BatchJob {
+                    id: Some("a".into()),
+                    cmd: "echo ok".into(),
+                    cwd: None,
+                    timeout_ms: None,
+                    after: vec![],
+                    after_any: vec![],
+                },
+                BatchJob {
+                    id: Some("b".into()),
+                    cmd: "out_a=bad; echo $out_a".into(),
+                    cwd: None,
+                    timeout_ms: None,
+                    after: vec!["a".into()],
+                    after_any: vec![],
+                },
+            ],
+            Some(2),
+        )
+        .await;
+        let b_res = batch.results[1].as_ref().unwrap();
+        assert_eq!(b_res.exit_code, 1);
+        assert!(b_res.stderr.contains("collides with"), "{}", b_res.stderr);
     }
 }
 

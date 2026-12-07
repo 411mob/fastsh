@@ -554,6 +554,8 @@ fn handle_connection(stream: &mut TcpStream, state: &UiServerState) {
         ("POST", "/api/stop") => {
             state.stop.store(true, Ordering::SeqCst);
             write_response(stream, 200, "OK", "application/json", br#"{"stopped":true}"#);
+            let addr = SocketAddr::from(([127, 0, 0, 1], state.bound_port));
+            let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(200));
         }
         _ => {
             write_response(
@@ -904,6 +906,32 @@ mod tests {
         assert_eq!(srv.goodbye_ms.load(Ordering::Relaxed), 0);
 
         srv.stop_and_join();
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn stop_endpoint_wakes_accept_loop_and_exits_promptly() {
+        let tmp = std::env::temp_dir().join(format!("fastsh-ui-stop-{}.jsonl", std::process::id()));
+        let _ = fs::remove_file(&tmp);
+        let mut srv = start_ui_server_background(0, Some(tmp.clone())).unwrap();
+        let port = srv.addr.port();
+        let tok = srv.token.clone();
+
+        let (code, body) = send_raw_http(
+            srv.addr,
+            &format!("POST /api/stop HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Fastsh-Token: {tok}\r\nContent-Length: 0\r\n\r\n"),
+        );
+        assert_eq!(code, 200);
+        assert!(body.contains("stopped"));
+
+        let t0 = std::time::Instant::now();
+        let j = srv.join.take().expect("server join handle");
+        j.join().unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "server join stalled after /api/stop ({:?})",
+            t0.elapsed()
+        );
         let _ = fs::remove_file(&tmp);
     }
 }

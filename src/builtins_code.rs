@@ -975,7 +975,7 @@ fn eval_jq_depth(expr: &JqExpr, input: &Value, depth: usize) -> Result<Vec<Value
                         if ib == 0 {
                             return Err("jq: modulo by zero".into());
                         }
-                        Value::Number(Number::from(ia % ib))
+                        Value::Number(Number::from(ia.wrapping_rem(ib)))
                     }
                     _ => Value::Null,
                 },
@@ -1236,6 +1236,20 @@ impl ShellCommand for OutlineCommand {
     }
 }
 
+fn strip_rust_visibility(s: &str) -> &str {
+    if let Some(after) = s.strip_prefix("pub(") {
+        if let Some(close) = after.find(')') {
+            return after[close + 1..].trim_start();
+        }
+    }
+    if let Some(after) = s.strip_prefix("pub") {
+        if after.starts_with(char::is_whitespace) {
+            return after.trim_start();
+        }
+    }
+    s
+}
+
 pub(crate) fn is_outline_line(ext: &str, line: &str) -> bool {
     let trimmed = line.trim_start();
     if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with('#') || trimmed.starts_with("--") {
@@ -1244,20 +1258,31 @@ pub(crate) fn is_outline_line(ext: &str, line: &str) -> bool {
     let indent = line.len() - trimmed.len();
     match ext {
         "rs" => {
-            indent <= 4
-                && (trimmed.starts_with("pub ")
-                    || trimmed.starts_with("fn ")
-                    || trimmed.starts_with("async fn ")
-                    || trimmed.starts_with("struct ")
-                    || trimmed.starts_with("enum ")
-                    || trimmed.starts_with("trait ")
-                    || trimmed.starts_with("impl ")
-                    || trimmed.starts_with("impl<")
-                    || trimmed.starts_with("mod ")
-                    || trimmed.starts_with("const ")
-                    || trimmed.starts_with("static ")
-                    || trimmed.starts_with("type "))
-                && !trimmed.starts_with("pub use ")
+            if indent > 4 {
+                return false;
+            }
+            let after_vis = strip_rust_visibility(trimmed);
+            !after_vis.starts_with("use ")
+                && (after_vis.starts_with("fn ")
+                    || after_vis.starts_with("async fn ")
+                    || after_vis.starts_with("unsafe fn ")
+                    || after_vis.starts_with("const fn ")
+                    || after_vis.starts_with("async unsafe fn ")
+                    || after_vis.starts_with("const unsafe fn ")
+                    || after_vis.starts_with("extern ")
+                    || after_vis.starts_with("struct ")
+                    || after_vis.starts_with("enum ")
+                    || after_vis.starts_with("trait ")
+                    || after_vis.starts_with("unsafe trait ")
+                    || after_vis.starts_with("impl ")
+                    || after_vis.starts_with("impl<")
+                    || after_vis.starts_with("unsafe impl ")
+                    || after_vis.starts_with("unsafe impl<")
+                    || after_vis.starts_with("mod ")
+                    || after_vis.starts_with("const ")
+                    || after_vis.starts_with("static ")
+                    || after_vis.starts_with("type ")
+                    || after_vis.starts_with("macro_rules! "))
         }
         "py" | "pyi" => {
             indent <= 4
@@ -1623,6 +1648,7 @@ mod tests {
             stats: Arc::new(crate::shell::ExecStats::default()),
             root: None,
             abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
         };
         let (c, out, err) = run_outline_sync(
             &["--max-lines".into(), "0".into(), "m.rs".into()],
@@ -1637,6 +1663,17 @@ mod tests {
         let (sc, sout, serr) = run_slice_sync(&["m.rs:10-20".into()], &base, &ctx);
         assert_eq!(sc, 0, "err: {serr}");
         assert!(sout.contains("past EOF"));
+
+        // jq i64::MIN % -1 must not panic
+        let mod_expr = parse_jq_expr("-9223372036854775808 % -1").unwrap();
+        assert_eq!(eval_jq(&mod_expr, &serde_json::Value::Null).unwrap(), vec![serde_json::json!(0)]);
+
+        // outline includes Rust pub(crate), pub(super), unsafe fn, const fn, but still excludes pub use
+        assert!(is_outline_line("rs", "pub(crate) fn helper() {}"));
+        assert!(is_outline_line("rs", "pub(super) struct Inner;"));
+        assert!(is_outline_line("rs", "unsafe fn danger() {}"));
+        assert!(is_outline_line("rs", "const fn cval() -> usize { 1 }"));
+        assert!(!is_outline_line("rs", "pub(crate) use foo::bar;"));
 
         let _ = fs::remove_dir_all(&base);
     }

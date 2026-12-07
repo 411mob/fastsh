@@ -1345,7 +1345,7 @@ fn format_printf_arg_padded(rendered: String, left_align: bool, zero_pad: bool, 
 fn format_printf_inner(fmt: &str, args: &[String], unescape_fmt: bool) -> String {
     let mut out = String::new();
     let mut arg_idx = 0usize;
-    for _pass in 0..1024 {
+    loop {
         let start_arg_idx = arg_idx;
         let mut chars = fmt.chars().peekable();
         while let Some(ch) = chars.next() {
@@ -2356,9 +2356,33 @@ impl AwkVm {
                     Some(AwkTok::Ident(n)) => n.clone(),
                     _ => return "0".to_string(),
                 };
-                let sep = args.get(2).map(|a| self.eval_tokens(a)).unwrap_or_else(|| self.fs.clone());
-                let parts: Vec<String> = if sep == " " {
+                let (sep, force_regex) = match args.get(2).map(|v| v.as_slice()) {
+                    Some([AwkTok::Regex(r)]) => (r.clone(), true),
+                    Some(toks) => (self.eval_tokens(toks), false),
+                    None => (self.fs.clone(), false),
+                };
+                let parts: Vec<String> = if s.is_empty() {
+                    Vec::new()
+                } else if !force_regex && sep == " " {
                     s.split_whitespace().map(|x| x.to_string()).collect()
+                } else if !force_regex && sep.chars().count() == 1 {
+                    let delim = sep.chars().next().unwrap();
+                    s.split(delim).map(|x| x.to_string()).collect()
+                } else if let Ok(rm) = RegexMatcherBuilder::new().build(&sep) {
+                    let mut list = Vec::new();
+                    let mut last = 0usize;
+                    let _ = rm.find_iter(s.as_bytes(), |m| {
+                        if m.start() >= last && m.end() > m.start() {
+                            if let Some(seg) = s.get(last..m.start()) {
+                                list.push(seg.to_string());
+                                last = m.end();
+                                return true;
+                            }
+                        }
+                        false
+                    });
+                    list.push(s.get(last..).unwrap_or("").to_string());
+                    list
                 } else {
                     s.split(&sep).map(|x| x.to_string()).collect()
                 };
@@ -3363,20 +3387,32 @@ pub(crate) fn run_awk_sync(
                         return 2;
                     };
                     vm.fs = v.clone();
+                    vm.vars.insert("FS".to_string(), v.clone());
                 }
                 "-v" => {
                     i += 1;
                     if let Some(v) = args.get(i) {
                         if let Some((k, val)) = v.split_once('=') {
+                            if k == "FS" {
+                                vm.fs = val.to_string();
+                            } else if k == "OFS" {
+                                vm.ofs = val.to_string();
+                            }
                             vm.vars.insert(k.to_string(), val.to_string());
                         }
                     }
                 }
                 s if s.starts_with("-F") && s.len() > 2 => {
                     vm.fs = s[2..].to_string();
+                    vm.vars.insert("FS".to_string(), vm.fs.clone());
                 }
                 s if s.starts_with("-v") && s.len() > 2 => {
                     if let Some((k, val)) = s[2..].split_once('=') {
+                        if k == "FS" {
+                            vm.fs = val.to_string();
+                        } else if k == "OFS" {
+                            vm.ofs = val.to_string();
+                        }
                         vm.vars.insert(k.to_string(), val.to_string());
                     }
                 }
@@ -3524,5 +3560,23 @@ mod tests {
         let mut utf = String::new();
         wrap_fold_line("αβγδεζ", 3, false, false, &mut utf);
         assert_eq!(utf, "αβγ\nδεζ\n");
+    }
+
+    #[tokio::test]
+    async fn printf_handles_over_1024_reuse_passes_and_awk_fs_split_regex() {
+        let many: Vec<String> = (1..=1500).map(|i| i.to_string()).collect();
+        let out = format_printf("%s\n", &many);
+        assert_eq!(out.lines().count(), 1500);
+        assert!(out.ends_with("1500\n"));
+
+        let res = crate::shell::run_command(
+            r#"printf '%s\n' 'a:b12c:d' | awk -v FS=: -v OFS='|' '{ n = split($2, arr, /[0-9]+/); print $1, arr[1], arr[2], n }'"#,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.exit_code, 0, "stderr: {}", res.stderr);
+        assert_eq!(res.stdout.trim(), "a|b|c|2");
     }
 }

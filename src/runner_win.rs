@@ -891,22 +891,10 @@ pub fn run_external<R: Read + Send + 'static>(
 
     // Wait for primary PID exit, deadline, or abort event with zero polling.
     let mut timed_out = false;
-    let wait_ms = match deadline {
-        None => INFINITE,
-        Some(dl) => {
-            let rem = dl.saturating_duration_since(Instant::now()).as_millis();
-            if rem == 0 {
-                0
-            } else {
-                rem.min((u32::MAX - 1) as u128) as u32
-            }
-        }
-    };
+    let wait_ms = compute_wait_ms(deadline, Instant::now());
 
     if wait_ms == 0 || abort_flag.load(Ordering::Relaxed) {
-        if abort_flag.load(Ordering::Relaxed) || deadline.map(|dl| Instant::now() >= dl).unwrap_or(false) {
-            timed_out = true;
-        }
+        timed_out = true;
     } else if let Some(ev) = abort_event.filter(|h| h.is_valid()) {
         let handles = [spawned.process.raw(), ev.raw()];
         let status = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, wait_ms) };
@@ -1049,6 +1037,20 @@ pub fn wait_process_exit(process: &OwnedHandle) -> i32 {
     }
 }
 
+fn compute_wait_ms(deadline: Option<Instant>, now: Instant) -> u32 {
+    match deadline {
+        None => INFINITE,
+        Some(dl) => {
+            if now >= dl {
+                0
+            } else {
+                let rem = dl.duration_since(now).as_millis();
+                rem.max(1).min((u32::MAX - 1) as u128) as u32
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1101,5 +1103,14 @@ mod tests {
             "tool.cmd"
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sub_millisecond_deadline_clamps_wait_to_at_least_one_ms() {
+        let now = Instant::now();
+        let sub_ms = now + Duration::from_micros(250);
+        assert_eq!(compute_wait_ms(Some(sub_ms), now), 1);
+        assert_eq!(compute_wait_ms(Some(now), now), 0);
+        assert_eq!(compute_wait_ms(None, now), INFINITE);
     }
 }

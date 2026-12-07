@@ -264,14 +264,36 @@ pub(crate) fn read_cached_display_body(
     Some(strip_doc_links_for_display(&body, base.as_ref(), hub, keep_links))
 }
 
-fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
+fn ensure_parent_dir(path: &Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    Ok(())
+}
+
+fn temp_sibling_path(path: &Path, fallback_tag: &str) -> PathBuf {
     let seq = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_name = format!(
         "{}.tmp.{}.{seq}",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("cache"),
+        path.file_name().and_then(|n| n.to_str()).unwrap_or(fallback_tag),
         std::process::id()
     );
-    let tmp_path = path.with_file_name(tmp_name);
+    path.with_file_name(tmp_name)
+}
+
+fn replace_file_from_temp(tmp_path: &Path, path: &Path) -> Result<(), std::io::Error> {
+    if fs::rename(tmp_path, path).is_err() {
+        let _ = fs::remove_file(path);
+        if let Err(e) = fs::rename(tmp_path, path) {
+            let _ = fs::remove_file(tmp_path);
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
+    let tmp_path = temp_sibling_path(path, "cache");
     let write_res = File::create(&tmp_path).and_then(|mut f| {
         f.write_all(bytes)?;
         f.flush()
@@ -280,14 +302,7 @@ fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
         let _ = fs::remove_file(&tmp_path);
         return Err(e);
     }
-    if fs::rename(&tmp_path, path).is_err() {
-        let _ = fs::remove_file(path);
-        if let Err(e) = fs::rename(&tmp_path, path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(e);
-        }
-    }
-    Ok(())
+    replace_file_from_temp(&tmp_path, path)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -634,7 +649,7 @@ async fn fetch_url_internal(
                 );
             }
         };
-        if r.status().is_redirection() {
+        if r.status().is_redirection() && r.status() != StatusCode::NOT_MODIFIED {
             hops += 1;
             if hops > 5 {
                 return fail_fetch(
@@ -763,10 +778,16 @@ async fn fetch_url_internal(
 
     if is_binary_mime(&mime) {
         if let Some(out_path) = opts.out_file {
-            if let Some(parent) = out_path.parent() {
-                let _ = fs::create_dir_all(parent);
+            if let Err(e) = ensure_parent_dir(&out_path) {
+                return fail_fetch(
+                    start,
+                    format!("fetch: failed to create parent for '{}': {e}", out_path.display()),
+                    1,
+                    "web · error",
+                );
             }
-            let mut file = match File::create(&out_path) {
+            let tmp_path = temp_sibling_path(&out_path, "fetch");
+            let mut file = match File::create(&tmp_path) {
                 Ok(f) => f,
                 Err(e) => {
                     return fail_fetch(
@@ -782,6 +803,8 @@ async fn fetch_url_internal(
                 match resp.chunk().await {
                     Ok(Some(chunk)) => {
                         if total_written + chunk.len() > MAX_BINARY_SAVE_BYTES {
+                            drop(file);
+                            let _ = fs::remove_file(&tmp_path);
                             return fail_fetch(
                                 start,
                                 format!("fetch: binary download exceeded {} limit", format_bytes(MAX_BINARY_SAVE_BYTES)),
@@ -790,13 +813,33 @@ async fn fetch_url_internal(
                             );
                         }
                         if let Err(e) = file.write_all(&chunk) {
+                            drop(file);
+                            let _ = fs::remove_file(&tmp_path);
                             return fail_fetch(start, format!("fetch: write error: {e}"), 1, "web · error");
                         }
                         total_written += chunk.len();
                     }
                     Ok(None) => break,
-                    Err(e) => return fail_fetch(start, format!("fetch: stream error: {e}"), 1, "web · error"),
+                    Err(e) => {
+                        drop(file);
+                        let _ = fs::remove_file(&tmp_path);
+                        return fail_fetch(start, format!("fetch: stream error: {e}"), 1, "web · error");
+                    }
                 }
+            }
+            if let Err(e) = file.flush() {
+                drop(file);
+                let _ = fs::remove_file(&tmp_path);
+                return fail_fetch(start, format!("fetch: flush error: {e}"), 1, "web · error");
+            }
+            drop(file);
+            if let Err(e) = replace_file_from_temp(&tmp_path, &out_path) {
+                return fail_fetch(
+                    start,
+                    format!("fetch: failed to finalize '{}': {e}", out_path.display()),
+                    1,
+                    "web · error",
+                );
             }
             let sz = format_bytes(total_written);
             return FetchResult {
@@ -862,17 +905,15 @@ async fn fetch_url_internal(
     // Catch mislabeled binary responses via NUL byte scan in the first 8 KB.
     if !opts.raw && memchr::memchr(0, &raw_bytes[..raw_bytes.len().min(8192)]).is_some() {
         if let Some(ref out_path) = opts.out_file {
-            if let Some(parent) = out_path.parent() {
-                if let Err(e) = fs::create_dir_all(parent) {
-                    return fail_fetch(
-                        start,
-                        format!("fetch: failed to create parent for '{}': {e}", out_path.display()),
-                        1,
-                        "web · error",
-                    );
-                }
+            if let Err(e) = ensure_parent_dir(out_path) {
+                return fail_fetch(
+                    start,
+                    format!("fetch: failed to create parent for '{}': {e}", out_path.display()),
+                    1,
+                    "web · error",
+                );
             }
-            if let Err(e) = fs::write(out_path, &raw_bytes) {
+            if let Err(e) = atomic_write_file(out_path, &raw_bytes) {
                 return fail_fetch(
                     start,
                     format!("fetch: failed to write '{}': {e}", out_path.display()),
@@ -972,17 +1013,15 @@ async fn fetch_url_internal(
                 let hub = is_link_hub(&final_url_str, &canonical_md);
 
                 if let Some(ref out_path) = opts.out_file {
-                    if let Some(parent) = out_path.parent() {
-                        if let Err(e) = fs::create_dir_all(parent) {
-                            return fail_fetch(
-                                start,
-                                format!("fetch: failed to create parent for '{}': {e}", out_path.display()),
-                                1,
-                                "web · error",
-                            );
-                        }
+                    if let Err(e) = ensure_parent_dir(out_path) {
+                        return fail_fetch(
+                            start,
+                            format!("fetch: failed to create parent for '{}': {e}", out_path.display()),
+                            1,
+                            "web · error",
+                        );
                     }
-                    if let Err(e) = fs::write(out_path, canonical_md.as_bytes()) {
+                    if let Err(e) = atomic_write_file(out_path, canonical_md.as_bytes()) {
                         return fail_fetch(
                             start,
                             format!("fetch: failed to write '{}': {e}", out_path.display()),
@@ -1068,17 +1107,15 @@ async fn fetch_url_internal(
         let hub = is_md && is_link_hub(&final_url_str, &text);
 
         if let Some(ref out_path) = opts.out_file {
-            if let Some(parent) = out_path.parent() {
-                if let Err(e) = fs::create_dir_all(parent) {
-                    return fail_fetch(
-                        start,
-                        format!("fetch: failed to create parent for '{}': {e}", out_path.display()),
-                        1,
-                        "web · error",
-                    );
-                }
+            if let Err(e) = ensure_parent_dir(out_path) {
+                return fail_fetch(
+                    start,
+                    format!("fetch: failed to create parent for '{}': {e}", out_path.display()),
+                    1,
+                    "web · error",
+                );
             }
-            if let Err(e) = fs::write(out_path, text.as_bytes()) {
+            if let Err(e) = atomic_write_file(out_path, text.as_bytes()) {
                 return fail_fetch(
                     start,
                     format!("fetch: failed to write '{}': {e}", out_path.display()),
@@ -2639,5 +2676,123 @@ mod tests {
         let kept = strip_doc_links_for_display(&canonical, Some(&base), false, true);
         assert!(kept.contains("https://doc.rust-lang.org/std/vec/struct.Vec.html"));
         assert!(kept.contains("play.rust-lang.org"));
+    }
+
+    #[tokio::test]
+    async fn out_bare_parent_304_with_location_and_binary_atomic_cleanup() {
+        ensure_parent_dir(Path::new("bare_filename.md")).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut req_buf = [0u8; 2048];
+                let n = sock.read(&mut req_buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                if path == "/doc304" {
+                    let resp = format!(
+                        "HTTP/1.1 304 Not Modified\r\nLocation: http://{}/wrong-redirect\r\nETag: \"v2\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        addr
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if path == "/binfail" {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 50000\r\nConnection: close\r\n\r\npartial_bytes")
+                        .await;
+                    // Drop socket before Content-Length completes to trigger stream error
+                } else {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/markdown\r\nContent-Length: 16\r\nConnection: close\r\n\r\n# Redirect Wrong")
+                        .await;
+                }
+            }
+        });
+
+        let rt = web_runtime().unwrap();
+        let url_304 = format!("http://{addr}/doc304");
+        let cached_txt = write_cache(
+            rt,
+            &url_304,
+            &url_304,
+            false,
+            200,
+            64,
+            "md",
+            Some("\"v1\"".into()),
+            None,
+            false,
+            "# Cached Original Body\n",
+        );
+        // Backdate cached_at_secs to 1 so conditional If-None-Match triggers 304
+        rt.mem_cache.lock().unwrap().clear();
+        let meta_path = cached_txt.with_file_name(format!(
+            "{}.meta.json",
+            cached_txt.file_stem().unwrap().to_str().unwrap()
+        ));
+        let mut meta_v: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&meta_path).unwrap()).unwrap();
+        meta_v["cached_at_secs"] = serde_json::json!(1u64);
+        fs::write(&meta_path, serde_json::to_string(&meta_v).unwrap()).unwrap();
+
+        let res_304 = fetch_url(FetchOptions {
+            url: url_304.clone(),
+            raw: false,
+            fresh: false,
+            keep_links: false,
+            max_chars: 0,
+            lines: None,
+            find: None,
+            section: None,
+            query: None,
+            timeout_ms: Some(5_000),
+            out_file: None,
+        })
+        .await;
+        assert_eq!(res_304.exit_code, 0, "stderr: {}", res_304.stderr);
+        assert!(
+            res_304.stdout.contains("Cached Original Body"),
+            "304 followed Location instead of serving cache: {}",
+            res_304.stdout
+        );
+
+        let bin_dir = std::env::temp_dir().join(format!("fastsh_web_bin_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&bin_dir);
+        fs::create_dir_all(&bin_dir).unwrap();
+        let bin_out = bin_dir.join("artifact.bin");
+        let res_bin = fetch_url(FetchOptions {
+            url: format!("http://{addr}/binfail"),
+            raw: false,
+            fresh: true,
+            keep_links: false,
+            max_chars: 0,
+            lines: None,
+            find: None,
+            section: None,
+            query: None,
+            timeout_ms: Some(5_000),
+            out_file: Some(bin_out.clone()),
+        })
+        .await;
+        assert_ne!(res_bin.exit_code, 0);
+        assert!(!bin_out.exists(), "partial binary output must not be committed on error");
+        let leftover: Vec<_> = fs::read_dir(&bin_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert!(leftover.is_empty(), "leftover temp files in {:?}", leftover);
+
+        srv.abort();
+        let _ = fs::remove_file(&cached_txt);
+        let _ = fs::remove_file(&meta_path);
+        let _ = fs::remove_dir_all(&bin_dir);
     }
 }

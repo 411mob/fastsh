@@ -64,7 +64,10 @@ impl FenceTracker {
 }
 
 pub(crate) fn truncate_utf8_fence_safe(text: &str, max_bytes: usize) -> String {
-    if max_bytes == 0 || text.len() <= max_bytes {
+    if max_bytes == 0 {
+        return String::new();
+    }
+    if text.len() <= max_bytes {
         return text.to_string();
     }
     let mut limit = max_bytes;
@@ -985,13 +988,16 @@ pub(crate) fn extract_query_chunks(
     if sub_chunks.is_empty() || terms.is_empty() {
         let mut res = format!("[no searchable query terms for '{query}']\n");
         if budget_bytes > 0 {
-            res.push_str(&smart_digest(
-                text,
-                budget_bytes.saturating_sub(res.len()),
-                kind_hint,
-                line_offset,
-                jump_hint,
-            ));
+            let rem = budget_bytes.saturating_sub(res.len());
+            if rem > 0 {
+                res.push_str(&smart_digest(
+                    text,
+                    rem,
+                    kind_hint,
+                    line_offset,
+                    jump_hint,
+                ));
+            }
             return truncate_utf8_fence_safe(&res, budget_bytes);
         }
         return res;
@@ -1123,11 +1129,14 @@ pub(crate) fn extract_query_chunks(
         } else {
             format!("[in: {} (L{s}-{e})]\n", c.breadcrumb)
         };
-        out.push_str(&tag);
         let raw_slice = text[c.byte_start..c.byte_end].trim();
         let avail = eff_budget
-            .saturating_sub(out.len() + jump_str.len() + 32)
+            .saturating_sub(out.len() + tag.len() + jump_str.len() + 32)
             .min(per_hit_fallback_cap);
+        if avail == 0 {
+            break;
+        }
+        out.push_str(&tag);
         let snippet = if raw_slice.len() <= avail {
             let mut ft = FenceTracker::default();
             for l in raw_slice.lines() {
@@ -1295,10 +1304,15 @@ fn digest_json(text: &str, budget_bytes: usize, jump_hint: &JumpHint) -> String 
         } else {
             truncate_utf8_fence_safe(&pretty, max_body)
         };
-        return if jump.is_empty() {
+        let combined = if jump.is_empty() {
             format!("{hdr}{body}")
         } else {
             format!("{hdr}{body}\n{jump}")
+        };
+        return if budget_bytes > 0 && combined.len() > budget_bytes {
+            truncate_utf8_fence_safe(&combined, budget_bytes)
+        } else {
+            combined
         };
     }
 
@@ -1317,10 +1331,15 @@ fn digest_json(text: &str, budget_bytes: usize, jump_hint: &JumpHint) -> String 
             }
             let max_body = budget_bytes.saturating_sub(jump.len() + 2);
             let capped = truncate_utf8_fence_safe(&body, max_body);
-            return if jump.is_empty() {
+            let combined = if jump.is_empty() {
                 capped
             } else {
                 format!("{capped}\n{jump}")
+            };
+            return if budget_bytes > 0 && combined.len() > budget_bytes {
+                truncate_utf8_fence_safe(&combined, budget_bytes)
+            } else {
+                combined
             };
         }
     }
@@ -1329,10 +1348,15 @@ fn digest_json(text: &str, budget_bytes: usize, jump_hint: &JumpHint) -> String 
     let hdr = format!("[json preview · {total_bytes}B (incomplete or invalid JSON)]\n");
     let avail = budget_bytes.saturating_sub(hdr.len() + jump.len() + 2);
     let preview = truncate_utf8_fence_safe(trimmed, avail);
-    if jump.is_empty() {
+    let combined = if jump.is_empty() {
         format!("{hdr}{preview}")
     } else {
         format!("{hdr}{preview}\n{jump}")
+    };
+    if budget_bytes > 0 && combined.len() > budget_bytes {
+        truncate_utf8_fence_safe(&combined, budget_bytes)
+    } else {
+        combined
     }
 }
 
@@ -2332,5 +2356,14 @@ mod tests {
             assert!(!line.contains('§'), "anchor glyph leaked into breadcrumb: {line}");
             assert!(line.len() < 180, "breadcrumb too long ({}B): {line}", line.len());
         }
+    }
+
+    #[test]
+    fn zero_budget_truncate_returns_empty_and_tight_json_never_overflows() {
+        assert_eq!(truncate_utf8_fence_safe("hello world", 0), "");
+
+        let json_doc = r#"{"alpha": "very long payload string", "beta": [1, 2, 3, 4, 5]}"#;
+        let d = smart_digest(json_doc, 24, Some("json"), 0, &JumpHint::None);
+        assert!(d.len() <= 24, "tiny json digest exceeded 24B: {} ({d:?})", d.len());
     }
 }

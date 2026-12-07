@@ -1,9 +1,46 @@
-use std::fs;
-use std::io::Read;
+use std::fs::{self, File};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use serde_json::{json, Map, Value};
+
+static INSTALL_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn ensure_parent_dir(path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
+    }
+    Ok(())
+}
+
+fn atomic_write_text(path: &Path, content: &str) -> Result<(), String> {
+    ensure_parent_dir(path)?;
+    let seq = INSTALL_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(
+        "{}.tmp.{}.{seq}",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("config"),
+        std::process::id()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    let write_res = File::create(&tmp_path).and_then(|mut f| {
+        f.write_all(content.as_bytes())?;
+        f.flush()
+    });
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("write error: {e}"));
+    }
+    if fs::rename(&tmp_path, path).is_err() {
+        let _ = fs::remove_file(path);
+        if let Err(e) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("write error: {e}"));
+        }
+    }
+    Ok(())
+}
 
 fn strip_bom(s: &str) -> &str {
     s.strip_prefix('\u{FEFF}').unwrap_or(s)
@@ -59,7 +96,7 @@ fn detect_targets(homes: &HomePaths) -> Vec<AgentTarget> {
     let agy_ide_dir = homes.user_profile.join(".gemini").join("antigravity");
     let agy_ide_file = agy_ide_dir.join("mcp_config.json");
 
-    if agy_cfg_file.is_file() || agy_cfg_dir.is_dir() {
+    if agy_cfg_file.is_file() || (agy_cfg_dir.is_dir() && !agy_ide_dir.is_dir()) {
         targets.push(AgentTarget {
             name: "Antigravity",
             config_path: agy_cfg_file,
@@ -520,10 +557,11 @@ pub fn run_install_with_opts(
         if claude_detected {
             if dry_run {
                 out.push_str(&format!("  ✔ would write {}\n", claude_rule.display()));
-            } else if fs::create_dir_all(&claude_rules_dir).is_ok()
-                && fs::write(&claude_rule, AGENT_RULE_CONTENT).is_ok()
-            {
-                out.push_str(&format!("  ✔ wrote {}\n", claude_rule.display()));
+            } else {
+                match atomic_write_text(&claude_rule, AGENT_RULE_CONTENT) {
+                    Ok(()) => out.push_str(&format!("  ✔ wrote {}\n", claude_rule.display())),
+                    Err(e) => out.push_str(&format!("  ✗ failed {}: {e}\n", claude_rule.display())),
+                }
             }
         }
         let gemini_rules_dir = gemini_dir.join("config").join("rules");
@@ -531,10 +569,11 @@ pub fn run_install_with_opts(
         if gemini_detected {
             if dry_run {
                 out.push_str(&format!("  ✔ would write {}\n", gemini_rule.display()));
-            } else if fs::create_dir_all(&gemini_rules_dir).is_ok()
-                && fs::write(&gemini_rule, AGY_ALWAYS_ON_RULE_CONTENT).is_ok()
-            {
-                out.push_str(&format!("  ✔ wrote {}\n", gemini_rule.display()));
+            } else {
+                match atomic_write_text(&gemini_rule, AGY_ALWAYS_ON_RULE_CONTENT) {
+                    Ok(()) => out.push_str(&format!("  ✔ wrote {}\n", gemini_rule.display())),
+                    Err(e) => out.push_str(&format!("  ✗ failed {}: {e}\n", gemini_rule.display())),
+                }
             }
         }
         let agy_legacy_rules_dir = agy_ide_dir.join("global_workflows");
@@ -542,10 +581,11 @@ pub fn run_install_with_opts(
         if agy_ide_dir.is_dir() {
             if dry_run {
                 out.push_str(&format!("  ✔ would write {}\n", agy_legacy_rule.display()));
-            } else if fs::create_dir_all(&agy_legacy_rules_dir).is_ok()
-                && fs::write(&agy_legacy_rule, AGENT_RULE_CONTENT).is_ok()
-            {
-                out.push_str(&format!("  ✔ wrote {}\n", agy_legacy_rule.display()));
+            } else {
+                match atomic_write_text(&agy_legacy_rule, AGENT_RULE_CONTENT) {
+                    Ok(()) => out.push_str(&format!("  ✔ wrote {}\n", agy_legacy_rule.display())),
+                    Err(e) => out.push_str(&format!("  ✗ failed {}: {e}\n", agy_legacy_rule.display())),
+                }
             }
         }
 
@@ -1099,12 +1139,9 @@ fn upsert_json_config(path: &Path, command: &Path, args: &[String]) -> Result<bo
     servers_obj.insert("fastsh".to_string(), Value::Object(entry));
 
     let backed_up = ensure_backup(path)?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
-    }
     let formatted = serde_json::to_string_pretty(&root_val)
         .map_err(|e| format!("JSON serialize error: {e}"))?;
-    fs::write(path, format!("{formatted}\n")).map_err(|e| format!("write error: {e}"))?;
+    atomic_write_text(path, &format!("{formatted}\n"))?;
     Ok(backed_up)
 }
 
@@ -1128,7 +1165,7 @@ fn remove_json_config(path: &Path) -> Result<bool, String> {
     let _ = ensure_backup(path)?;
     let formatted = serde_json::to_string_pretty(&root_val)
         .map_err(|e| format!("JSON serialize error: {e}"))?;
-    fs::write(path, format!("{formatted}\n")).map_err(|e| format!("write error: {e}"))?;
+    atomic_write_text(path, &format!("{formatted}\n"))?;
     Ok(true)
 }
 
@@ -1146,12 +1183,9 @@ fn read_json_object_or_empty(path: &Path) -> Result<Value, String> {
 
 fn write_json_pretty(path: &Path, val: &Value) -> Result<bool, String> {
     let backed_up = ensure_backup(path)?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
-    }
     let formatted =
         serde_json::to_string_pretty(val).map_err(|e| format!("JSON serialize error: {e}"))?;
-    fs::write(path, format!("{formatted}\n")).map_err(|e| format!("write error: {e}"))?;
+    atomic_write_text(path, &format!("{formatted}\n"))?;
     Ok(backed_up)
 }
 
@@ -1213,17 +1247,17 @@ fn remove_antigravity_hook(path: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
+fn is_claude_fastsh_hook_item(h: &Value) -> bool {
+    h.get("command")
+        .and_then(|c| c.as_str())
+        .is_some_and(|s| s.contains("fastsh") && s.contains("hook claude-code"))
+}
+
 fn is_claude_fastsh_hook_entry(entry: &Value) -> bool {
     entry
         .get("hooks")
         .and_then(|v| v.as_array())
-        .is_some_and(|arr| {
-            arr.iter().any(|h| {
-                h.get("command")
-                    .and_then(|c| c.as_str())
-                    .is_some_and(|s| s.contains("fastsh") && s.contains("hook claude-code"))
-            })
-        })
+        .is_some_and(|arr| arr.iter().any(is_claude_fastsh_hook_item))
 }
 
 fn claude_settings_has_fastsh(path: &Path) -> bool {
@@ -1252,20 +1286,33 @@ fn upsert_claude_code_hook(path: &Path, target_exe: &Path) -> Result<bool, Strin
         .as_array_mut()
         .ok_or_else(|| "`hooks.PreToolUse` must be a JSON array".to_string())?;
 
-    let entry = json!({
-        "matcher": "Bash",
-        "hooks": [
-            {
-                "type": "command",
-                "command": claude_code_hook_command(target_exe),
-                "timeout": 5
-            }
-        ]
+    let hook_item = json!({
+        "type": "command",
+        "command": claude_code_hook_command(target_exe),
+        "timeout": 5
     });
     if let Some(existing) = pre_arr.iter_mut().find(|e| is_claude_fastsh_hook_entry(e)) {
-        *existing = entry;
+        if let Some(hooks) = existing.get_mut("hooks").and_then(|v| v.as_array_mut()) {
+            let mut updated_first = false;
+            hooks.retain_mut(|item| {
+                if is_claude_fastsh_hook_item(item) {
+                    if !updated_first {
+                        *item = hook_item.clone();
+                        updated_first = true;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    true
+                }
+            });
+        }
     } else {
-        pre_arr.push(entry);
+        pre_arr.push(json!({
+            "matcher": "Bash",
+            "hooks": [hook_item]
+        }));
     }
     write_json_pretty(path, &root_val)
 }
@@ -1284,9 +1331,21 @@ fn remove_claude_code_hook(path: &Path) -> Result<bool, String> {
     let Some(pre_arr) = hooks_obj.get_mut("PreToolUse").and_then(|v| v.as_array_mut()) else {
         return Ok(false);
     };
-    let before = pre_arr.len();
-    pre_arr.retain(|e| !is_claude_fastsh_hook_entry(e));
-    if pre_arr.len() == before {
+    let mut changed = false;
+    pre_arr.retain_mut(|entry| {
+        let Some(hooks) = entry.get_mut("hooks").and_then(|v| v.as_array_mut()) else {
+            return true;
+        };
+        let before_hooks = hooks.len();
+        hooks.retain(|h| !is_claude_fastsh_hook_item(h));
+        if hooks.len() == before_hooks {
+            true
+        } else {
+            changed = true;
+            !hooks.is_empty()
+        }
+    });
+    if !changed {
         return Ok(false);
     }
     let _ = write_json_pretty(path, &root_val)?;
@@ -1295,6 +1354,7 @@ fn remove_claude_code_hook(path: &Path) -> Result<bool, String> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CodexSection {
+    Root,
     Other,
     McpServers,
     FastshMain,
@@ -1478,44 +1538,52 @@ fn parse_toml_section_header(line: &str) -> Option<CodexSection> {
     }
 }
 
-fn toml_key_name(line: &str) -> Option<String> {
+fn toml_key_segments(line: &str) -> Option<Vec<String>> {
     let trimmed = line.trim_start();
     if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('[') {
         return None;
     }
     let mut quote: Option<char> = None;
     let mut esc = false;
-    let mut key = String::new();
-    for ch in trimmed.chars() {
+    let mut eq_idx = None;
+    for (idx, ch) in trimmed.char_indices() {
         if let Some(q) = quote {
             if q == '"' && esc {
-                key.push(ch);
                 esc = false;
             } else if q == '"' && ch == '\\' {
                 esc = true;
             } else if ch == q {
                 quote = None;
-            } else {
-                key.push(ch);
             }
         } else if ch == '=' {
-            let k = key.trim().to_string();
-            return (!k.is_empty()).then_some(k);
+            eq_idx = Some(idx);
+            break;
         } else if ch == '"' || ch == '\'' {
             quote = Some(ch);
         } else if ch == '#' {
             return None;
-        } else {
-            key.push(ch);
         }
     }
-    None
+    let lhs = trimmed[..eq_idx?].trim();
+    if lhs.is_empty() {
+        return None;
+    }
+    let segs = parse_toml_header_segments(lhs);
+    (!segs.is_empty()).then_some(segs)
+}
+
+fn is_codex_fastsh_key(section: CodexSection, segs: &[String]) -> bool {
+    match section {
+        CodexSection::McpServers => segs.first().map(String::as_str) == Some("fastsh"),
+        CodexSection::Root => segs.len() >= 2 && segs[0] == "mcp_servers" && segs[1] == "fastsh",
+        _ => false,
+    }
 }
 
 fn has_codex_fastsh_section(toml: &str) -> bool {
     let clean = strip_bom(toml);
     let mut scan = TomlScanState::default();
-    let mut section = CodexSection::Other;
+    let mut section = CodexSection::Root;
     for line in clean.lines() {
         if scan.multiline == MultilineDelim::None && scan.bracket_depth == 0 {
             if let Some(sec) = parse_toml_section_header(line) {
@@ -1523,7 +1591,7 @@ fn has_codex_fastsh_section(toml: &str) -> bool {
                 if matches!(sec, CodexSection::FastshMain | CodexSection::FastshSubtable) {
                     return true;
                 }
-            } else if section == CodexSection::McpServers && toml_key_name(line).as_deref() == Some("fastsh") {
+            } else if toml_key_segments(line).is_some_and(|segs| is_codex_fastsh_key(section, &segs)) {
                 return true;
             }
         }
@@ -1535,7 +1603,7 @@ fn has_codex_fastsh_section(toml: &str) -> bool {
 fn strip_codex_fastsh_section(toml: &str) -> (String, bool) {
     let clean = strip_bom(toml);
     let mut kept = Vec::new();
-    let mut section = CodexSection::Other;
+    let mut section = CodexSection::Root;
     let mut scan = TomlScanState::default();
     let mut skipping_stmt = false;
     let mut removed = false;
@@ -1555,9 +1623,7 @@ fn strip_codex_fastsh_section(toml: &str) -> (String, bool) {
                     removed = true;
                     continue;
                 }
-            } else if section == CodexSection::McpServers
-                && toml_key_name(line).as_deref() == Some("fastsh")
-            {
+            } else if toml_key_segments(line).is_some_and(|segs| is_codex_fastsh_key(section, &segs)) {
                 removed = true;
                 update_toml_scan_state(line, &mut scan);
                 if scan.multiline != MultilineDelim::None || scan.bracket_depth > 0 {
@@ -1623,7 +1689,7 @@ fn upsert_codex_toml_config(path: &Path, command: &Path, args: &[String]) -> Res
     let args_line = format!("args = [{args_str}]");
 
     let mut out_lines: Vec<String> = Vec::new();
-    let mut section = CodexSection::Other;
+    let mut section = CodexSection::Root;
     let mut scan = TomlScanState::default();
     let mut skipping_stmt = false;
     let mut found_main = false;
@@ -1650,21 +1716,24 @@ fn upsert_codex_toml_config(path: &Path, command: &Path, args: &[String]) -> Res
                 update_toml_scan_state(line, &mut scan);
                 continue;
             }
-            if section == CodexSection::McpServers && toml_key_name(line).as_deref() == Some("fastsh") {
-                update_toml_scan_state(line, &mut scan);
-                if scan.multiline != MultilineDelim::None || scan.bracket_depth > 0 {
-                    skipping_stmt = true;
+            if let Some(segs) = toml_key_segments(line) {
+                if is_codex_fastsh_key(section, &segs) {
+                    update_toml_scan_state(line, &mut scan);
+                    if scan.multiline != MultilineDelim::None || scan.bracket_depth > 0 {
+                        skipping_stmt = true;
+                    }
+                    continue;
                 }
-                continue;
-            }
-            if section == CodexSection::FastshMain
-                && matches!(toml_key_name(line).as_deref(), Some("command") | Some("args"))
-            {
-                update_toml_scan_state(line, &mut scan);
-                if scan.multiline != MultilineDelim::None || scan.bracket_depth > 0 {
-                    skipping_stmt = true;
+                if section == CodexSection::FastshMain
+                    && segs.len() == 1
+                    && matches!(segs[0].as_str(), "command" | "args")
+                {
+                    update_toml_scan_state(line, &mut scan);
+                    if scan.multiline != MultilineDelim::None || scan.bracket_depth > 0 {
+                        skipping_stmt = true;
+                    }
+                    continue;
                 }
-                continue;
             }
         }
         out_lines.push(line.to_string());
@@ -1688,10 +1757,7 @@ fn upsert_codex_toml_config(path: &Path, command: &Path, args: &[String]) -> Res
         final_txt.push('\n');
     }
 
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
-    }
-    fs::write(path, final_txt).map_err(|e| format!("write error: {e}"))?;
+    atomic_write_text(path, &final_txt)?;
     Ok(backed_up)
 }
 
@@ -1702,7 +1768,7 @@ fn remove_codex_toml_config(path: &Path) -> Result<bool, String> {
         return Ok(false);
     }
     let _ = ensure_backup(path)?;
-    fs::write(path, cleaned).map_err(|e| format!("write error: {e}"))?;
+    atomic_write_text(path, &cleaned)?;
     Ok(true)
 }
 
@@ -2051,6 +2117,69 @@ mod tests {
         assert!(un.contains("Start Menu:"));
         assert!(un.contains("removed"));
         assert!(!lnk.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn codex_dotted_keys_claude_shared_matcher_and_no_phantom_agy_config() {
+        let (base, homes) = temp_homes("dotted_and_hooks");
+        let codex_dir = homes.user_profile.join(".codex");
+        fs::create_dir_all(&codex_dir).unwrap();
+        let codex_cfg = codex_dir.join("config.toml");
+        fs::write(
+            &codex_cfg,
+            "mcp_servers.fastsh.command = 'root-old.exe'\n\n[mcp_servers]\nfastsh.command = 'table-old.exe'\nfastsh.args = ['mcp']\nother = { command = 'keep' }\n",
+        )
+        .unwrap();
+
+        let claude_dir = homes.user_profile.join(".claude");
+        fs::create_dir_all(&claude_dir).unwrap();
+        fs::write(homes.user_profile.join(".claude.json"), "{}").unwrap();
+        let cc_settings = claude_dir.join("settings.json");
+        fs::write(
+            &cc_settings,
+            r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"my-custom-guard.sh"},{"type":"command","command":"\"C:/old/fastsh.exe\" hook claude-code"}]}]}}"#,
+        )
+        .unwrap();
+
+        // Antigravity IDE-only machine (no ~/.gemini/config/mcp_config.json)
+        let agy_ide_dir = homes.user_profile.join(".gemini").join("antigravity");
+        fs::create_dir_all(&agy_ide_dir).unwrap();
+        fs::write(agy_ide_dir.join("mcp_config.json"), "{}").unwrap();
+
+        let src_exe = std::env::current_exe().unwrap();
+        run_install_with_opts(&homes, &src_exe, false, None, true, false).unwrap();
+        // Second install after --with-rules created ~/.gemini/config/{rules,hooks.json}
+        run_install_with_opts(&homes, &src_exe, false, None, true, false).unwrap();
+
+        assert!(
+            !homes.user_profile.join(".gemini").join("config").join("mcp_config.json").exists(),
+            "IDE-only install must not create phantom ~/.gemini/config/mcp_config.json"
+        );
+
+        let codex_after_inst = fs::read_to_string(&codex_cfg).unwrap();
+        assert!(!codex_after_inst.contains("root-old.exe"));
+        assert!(!codex_after_inst.contains("table-old.exe"));
+        assert!(codex_after_inst.contains("other = { command = 'keep' }"));
+        assert_eq!(codex_after_inst.matches("[mcp_servers.fastsh]").count(), 1);
+
+        let cc_val: Value = serde_json::from_str(&fs::read_to_string(&cc_settings).unwrap()).unwrap();
+        let hooks_arr = cc_val["hooks"]["PreToolUse"][0]["hooks"].as_array().unwrap();
+        assert_eq!(hooks_arr.len(), 2, "custom sibling hook must stay preserved");
+        assert!(hooks_arr.iter().any(|h| h["command"] == "my-custom-guard.sh"));
+        assert!(hooks_arr.iter().any(|h| h["command"].as_str().unwrap_or("").contains("hook claude-code")));
+
+        run_uninstall_with_paths(&homes, false).unwrap();
+        let codex_after_un = fs::read_to_string(&codex_cfg).unwrap();
+        assert!(!codex_after_un.contains("fastsh"));
+        assert!(codex_after_un.contains("other = { command = 'keep' }"));
+
+        let cc_after_un: Value = serde_json::from_str(&fs::read_to_string(&cc_settings).unwrap()).unwrap();
+        let pre_after_un = cc_after_un["hooks"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(pre_after_un.len(), 1);
+        assert_eq!(pre_after_un[0]["hooks"].as_array().unwrap().len(), 1);
+        assert_eq!(pre_after_un[0]["hooks"][0]["command"], "my-custom-guard.sh");
 
         let _ = fs::remove_dir_all(&base);
     }

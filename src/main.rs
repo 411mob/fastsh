@@ -600,6 +600,25 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 &measured,
             ));
             println!("{formatted_text}");
+            let mut exit_code = 0i32;
+            for r in &batch_out.results {
+                match r {
+                    Ok(run) if run.timed_out => {
+                        exit_code = 124;
+                        break;
+                    }
+                    Ok(run) if run.exit_code != 0 && exit_code == 0 => {
+                        exit_code = run.exit_code;
+                    }
+                    Err(_) if exit_code == 0 => {
+                        exit_code = 1;
+                    }
+                    _ => {}
+                }
+            }
+            if exit_code != 0 {
+                std::process::exit(exit_code);
+            }
         }
         Commands::Doctor => {
             println!("{}", session::run_doctor().await);

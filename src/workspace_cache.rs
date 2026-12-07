@@ -799,7 +799,12 @@ fn spawn_dir_watcher(root: PathBuf) -> Arc<DirWatcher> {
                 }
                 let rel = OsString::from_wide(&wide_name);
                 let full_changed = root_t.join(&rel);
-                global().contents.write().remove(&lru_key(&full_changed));
+                let changed_key = lru_key(&full_changed);
+                if action == FILE_ACTION_MODIFIED {
+                    global().contents.write().remove(&changed_key);
+                } else {
+                    global().contents.write().remove_under(&changed_key);
+                }
                 content_ep_t.fetch_add(1, Ordering::AcqRel);
 
                 let rel_lower = rel.to_string_lossy().to_ascii_lowercase();
@@ -824,6 +829,9 @@ fn spawn_dir_watcher(root: PathBuf) -> Arc<DirWatcher> {
             }
         }
 
+        global().contents.write().remove_under(&lru_key(&root_t));
+        content_ep_t.fetch_add(1, Ordering::AcqRel);
+        tree_ep_t.fetch_add(1, Ordering::AcqRel);
         active_t.store(false, Ordering::Release);
     });
 
@@ -912,6 +920,38 @@ mod tests {
             Some(ticket),
         );
         assert!(cache.get_tree(&base, false, false, None).is_none());
+
+        cache.unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn directory_delete_and_rename_evict_cached_children() {
+        let base = std::env::temp_dir().join(format!("fastsh_wcache_dir_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let sub = base.join("nested");
+        fs::create_dir_all(&sub).unwrap();
+        let child = sub.join("leaf.txt");
+        fs::write(&child, "cached_payload\n").unwrap();
+
+        let cache = global();
+        let _ = cache.begin_watched_walk(&base);
+        let d1 = cache.read_file_verified(&child).unwrap();
+        assert_eq!(&*d1, b"cached_payload\n");
+
+        // Remove child directory directly and wait briefly for ReadDirectoryChangesW event
+        fs::remove_dir_all(&sub).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if cache.contents.read().get_unchecked(&lru_key(&child)).is_none() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            cache.contents.read().get_unchecked(&lru_key(&child)).is_none(),
+            "stale child remained in content LRU after directory deletion"
+        );
 
         cache.unwatch_root(&base);
         let _ = fs::remove_dir_all(&base);
