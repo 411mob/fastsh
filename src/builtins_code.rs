@@ -1389,9 +1389,14 @@ pub(crate) fn run_outline_sync(
                     None
                 };
                 let mut tree_entries = Vec::new();
+                let mut walk_failed = false;
                 let roots = [full.clone()];
                 let apply_default_noise = !crate::shell::root_has_gitignore(&roots);
-                for e in crate::shell::build_walk(&roots, true, false, false, None, apply_default_noise, 4).build().flatten() {
+                for entry in crate::shell::build_walk(&roots, true, false, false, None, apply_default_noise, 4).build() {
+                    let Ok(e) = entry else {
+                        walk_failed = true;
+                        continue;
+                    };
                     let (ft, depth) = (e.file_type(), e.depth());
                     let (is_f, is_d, is_l) = (ft.is_some_and(|t| t.is_file()), ft.is_some_and(|t| t.is_dir()), ft.is_some_and(|t| t.is_symlink()));
                     let p = e.into_path();
@@ -1403,7 +1408,7 @@ pub(crate) fn run_outline_sync(
                         }
                     }
                 }
-                if ticket.is_some() { cache.put_tree(&full, false, false, None, tree_entries, 0, ticket); }
+                if !walk_failed && ticket.is_some() { cache.put_tree(&full, false, false, None, tree_entries, 0, ticket); }
             }
         } else {
             return (1, String::new(), format!("outline: {t}: not found\n"));

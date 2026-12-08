@@ -2554,6 +2554,14 @@ fn build_searcher(
     b.build()
 }
 
+fn search_exit_code(found: bool, quiet: bool, had_error: bool) -> i32 {
+    if had_error && !(quiet && found) {
+        2
+    } else {
+        i32::from(!found)
+    }
+}
+
 fn run_search_sync(
     is_rg: bool,
     args: &[String],
@@ -2789,15 +2797,19 @@ fn run_search_sync(
     }
     let path_args: Vec<String> = pos_iter.collect();
 
+    let path_error_code = if is_rg { 2 } else { 1 };
     if files_mode {
         let roots: Vec<PathBuf> = if path_args.is_empty() {
             vec![ctx
                 .resolve_path(cwd, ".", PathAccess::Read)
-                .map_err(|m| (1, m))?]
+                .map_err(|m| (path_error_code, m))?]
         } else {
             path_args
                 .iter()
-                .map(|p| ctx.resolve_path(cwd, p, PathAccess::Read).map_err(|m| (1, m)))
+                .map(|p| {
+                    ctx.resolve_path(cwd, p, PathAccess::Read)
+                        .map_err(|m| (path_error_code, m))
+                })
                 .collect::<Result<Vec<_>, _>>()?
         };
         return run_rg_files(&roots, cwd, hidden, no_ignore, max_depth, &globs, &types, stats);
@@ -2808,11 +2820,14 @@ fn run_search_sync(
     } else if path_args.is_empty() {
         vec![ctx
             .resolve_path(cwd, ".", PathAccess::Read)
-            .map_err(|m| (1, m))?]
+            .map_err(|m| (path_error_code, m))?]
     } else {
         path_args
             .iter()
-            .map(|p| ctx.resolve_path(cwd, p, PathAccess::Read).map_err(|m| (1, m)))
+            .map(|p| {
+                ctx.resolve_path(cwd, p, PathAccess::Read)
+                    .map_err(|m| (path_error_code, m))
+            })
             .collect::<Result<Vec<_>, _>>()?
     };
 
@@ -2824,6 +2839,7 @@ fn run_search_sync(
 
     if per_pattern_counts {
         return run_rg_counts(
+            cwd,
             &roots,
             &patterns,
             fixed_strings,
@@ -2942,6 +2958,7 @@ fn run_search_sync(
     if roots.len() == 1 && roots[0].is_dir() {
         if let Some(tree) = workspace_cache::global().get_tree(&roots[0], hidden, no_ignore, max_depth) {
             return search_cached_tree(
+                is_rg,
                 &tree.entries,
                 cwd,
                 &matcher,
@@ -3246,7 +3263,15 @@ fn run_search_sync(
         })
     });
 
-    if let Some(ticket) = walk_ticket {
+    let err_out = errors.lock().map_err(|_| (2, "lock poisoned".to_string()))?.concat();
+    let code = search_exit_code(
+        found_any.load(Ordering::Relaxed),
+        quiet,
+        is_rg && !err_out.is_empty(),
+    );
+
+    // A failed walk may have omitted a directory from the snapshot.
+    if let Some(ticket) = walk_ticket.filter(|_| err_out.is_empty()) {
         let tree_vec = std::mem::take(&mut *collected_tree.lock().unwrap_or_else(|e| e.into_inner()));
         cache.put_tree(
             &roots[0],
@@ -3262,11 +3287,8 @@ fn run_search_sync(
     }
 
     if quiet {
-        return Ok((
-            if found_any.load(Ordering::Relaxed) { 0 } else { 1 },
-            String::new(),
-            String::new(),
-        ));
+        let err_out = if is_rg { err_out } else { String::new() };
+        return Ok((code, String::new(), err_out));
     }
 
     let mut collected = results.lock().map_err(|_| (2, "lock poisoned".to_string()))?;
@@ -3276,8 +3298,6 @@ fn run_search_sync(
         out.push_str(chunk);
     }
 
-    let err_out = errors.lock().map(|g| g.join("")).unwrap_or_default();
-    let code = if found_any.load(Ordering::Relaxed) { 0 } else { 1 };
     Ok((code, out, err_out))
 }
 
@@ -3318,8 +3338,21 @@ pub(crate) fn build_walk(
     wb
 }
 
+fn cached_search_bytes(path: &Path, text_mode: bool) -> io::Result<Option<Arc<Vec<u8>>>> {
+    let cache = workspace_cache::global();
+    if let Some(bytes) = cache.get_cached_bytes(path) {
+        return Ok(Some(bytes));
+    }
+    let meta = fs::metadata(path)?;
+    if !text_mode && meta.len() <= workspace_cache::MAX_SINGLE_CACHED_FILE_BYTES as u64 {
+        return cache.read_file_for_watched_walk(path).map(Some);
+    }
+    Ok(None)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn search_cached_tree(
+    is_rg: bool,
     entries: &[CachedFileEntry],
     cwd: &Path,
     matcher: &grep_regex::RegexMatcher,
@@ -3339,7 +3372,6 @@ fn search_cached_tree(
     after_ctx: usize,
     max_count: Option<u64>,
 ) -> Result<(i32, String, String), (i32, String)> {
-    let cache = workspace_cache::global();
     if entries.is_empty() {
         return Ok((1, String::new(), String::new()));
     }
@@ -3353,12 +3385,14 @@ fn search_cached_tree(
         EncodingMode::Auto | EncodingMode::None => None,
     };
     let bom_sniffing = encoding_mode.bom_sniffing();
+    let errors = Mutex::new(Vec::<String>::new());
 
     std::thread::scope(|s| {
         for chunk in entries.chunks(chunk_sz) {
             let found_any_ref = &found_any;
             let shard_results_ref = &shard_results;
             let explicit_grep_enc_worker = explicit_grep_enc.clone();
+            let errors = &errors;
             s.spawn(move || {
                 let mut local = Vec::new();
                 let bin_det = if text_mode {
@@ -3395,42 +3429,22 @@ fn search_cached_tree(
                     }
                     let mut file_out = String::new();
                     let prefix_opt = if show_prefix { Some(display.as_str()) } else { None };
-                    let count = if let Some(bytes) = cache.get_cached_bytes(&e.abs_path) {
-                        let use_fb = encoding_mode == EncodingMode::Auto
-                            && fallback_enc.is_some_and(|fb| {
-                                probe_needs_fallback(
-                                    &bytes[..bytes.len().min(FALLBACK_PROBE_BYTES)],
-                                    bytes.len() <= FALLBACK_PROBE_BYTES,
-                                    fb,
-                                    text_mode,
-                                )
-                            });
-                        let active = if use_fb {
-                            fallback_searcher.as_mut().unwrap_or(&mut searcher)
-                        } else {
-                            &mut searcher
-                        };
-                        let Ok((c, out, _)) = search_slice_matches(
-                            active,
-                            matcher,
-                            &bytes,
-                            invert_match,
-                            only_matching,
-                            quiet,
-                            count_only,
-                            files_with_matches,
-                            line_nums,
-                            prefix_opt,
-                        ) else {
-                            continue;
-                        };
-                        file_out = out;
-                        c
-                    } else if let Ok(meta) = fs::metadata(&e.abs_path) {
-                        if !text_mode && meta.len() <= workspace_cache::MAX_SINGLE_CACHED_FILE_BYTES as u64 {
-                            let Ok(bytes) = cache.read_file_for_watched_walk(&e.abs_path) else {
-                                continue;
-                            };
+                    let mut sink = SearchSink {
+                        matcher,
+                        prefix_name: prefix_opt,
+                        invert_match,
+                        only_matching,
+                        quiet,
+                        count_only,
+                        files_with_matches,
+                        line_nums,
+                        out: &mut file_out,
+                        count: 0,
+                        found_any: Some(found_any_ref),
+                        binary_offset: None,
+                    };
+                    let result = match cached_search_bytes(&e.abs_path, text_mode) {
+                        Ok(Some(bytes)) => {
                             let use_fb = encoding_mode == EncodingMode::Auto
                                 && fallback_enc.is_some_and(|fb| {
                                     probe_needs_fallback(
@@ -3445,23 +3459,9 @@ fn search_cached_tree(
                             } else {
                                 &mut searcher
                             };
-                            let Ok((c, out, _)) = search_slice_matches(
-                                active,
-                                matcher,
-                                &bytes,
-                                invert_match,
-                                only_matching,
-                                quiet,
-                                count_only,
-                                files_with_matches,
-                                line_nums,
-                                prefix_opt,
-                            ) else {
-                                continue;
-                            };
-                            file_out = out;
-                            c
-                        } else {
+                            active.search_slice(matcher, &bytes, &mut sink)
+                        }
+                        Ok(None) => {
                             let use_fb = encoding_mode == EncodingMode::Auto
                                 && fallback_enc
                                     .is_some_and(|fb| file_needs_fallback(&e.abs_path, fb, text_mode));
@@ -3470,31 +3470,21 @@ fn search_cached_tree(
                             } else {
                                 &mut searcher
                             };
-                            let mut sink = SearchSink {
-                                matcher,
-                                prefix_name: prefix_opt,
-                                invert_match,
-                                only_matching,
-                                quiet,
-                                count_only,
-                                files_with_matches,
-                                line_nums,
-                                out: &mut file_out,
-                                count: 0,
-                                found_any: Some(found_any_ref),
-                                binary_offset: None,
-                            };
-                            if active.search_path(matcher, &e.abs_path, &mut sink).is_err() {
-                                continue;
-                            }
-                            sink.count
+                            active.search_path(matcher, &e.abs_path, &mut sink)
                         }
-                    } else {
-                        continue;
+                        Err(err) => Err(err),
                     };
+                    if let Err(err) = result {
+                        if is_rg {
+                            if let Ok(mut errors) = errors.lock() {
+                                errors.push(format!("rg: {display}: {err}\n"));
+                            }
+                        }
+                        continue;
+                    }
 
+                    let count = sink.count;
                     if count > 0 {
-                        found_any_ref.store(true, Ordering::Relaxed);
                         if quiet {
                             break;
                         }
@@ -3521,12 +3511,10 @@ fn search_cached_tree(
         }
     });
 
+    let err_out = errors.into_inner().map_err(|_| (2, "lock poisoned".to_string()))?.concat();
+    let code = search_exit_code(found_any.load(Ordering::Relaxed), quiet, !err_out.is_empty());
     if quiet {
-        return Ok((
-            if found_any.load(Ordering::Relaxed) { 0 } else { 1 },
-            String::new(),
-            String::new(),
-        ));
+        return Ok((code, String::new(), err_out));
     }
     let mut matched_pairs = shard_results.into_inner().unwrap_or_default();
     matched_pairs.sort_by(|a, b| a.0.cmp(&b.0));
@@ -3534,11 +3522,12 @@ fn search_cached_tree(
     for (_, chunk) in matched_pairs {
         out.push_str(&chunk);
     }
-    Ok((if found_any.load(Ordering::Relaxed) { 0 } else { 1 }, out, String::new()))
+    Ok((code, out, err_out))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run_rg_counts(
+    cwd: &Path,
     roots: &[PathBuf],
     patterns: &[String],
     fixed_strings: bool,
@@ -3632,6 +3621,13 @@ fn run_rg_counts(
         }
     };
 
+    let cache = workspace_cache::global();
+    let tree = if roots.len() == 1 && roots[0].is_dir() {
+        cache.get_tree(&roots[0], hidden, no_ignore, max_depth)
+    } else {
+        None
+    };
+    let errors = Mutex::new(Vec::new());
     if roots.is_empty() && has_stdin {
         let mut seen = vec![false; patterns.len()];
         for_each_decoded_line(
@@ -3642,14 +3638,7 @@ fn run_rg_counts(
             |line| count_line(line, &mut counts, &mut seen),
         )
         .map_err(|e| (2, format!("rg: {e}")))?;
-    } else if roots.len() == 1
-        && roots[0].is_dir()
-        && workspace_cache::global()
-            .get_tree(&roots[0], hidden, no_ignore, max_depth)
-            .is_some()
-    {
-        let cache = workspace_cache::global();
-        let tree = cache.get_tree(&roots[0], hidden, no_ignore, max_depth).unwrap();
+    } else if let Some(tree) = tree {
         let entries = &tree.entries;
         if !entries.is_empty() {
             let permit = WalkPermit::acquire();
@@ -3661,6 +3650,7 @@ fn run_rg_counts(
                 for chunk in entries.chunks(chunk_sz) {
                     let count_line_ref = &count_line;
                     let total_acc_ref = &total_acc;
+                    let errors = &errors;
                     s.spawn(move || {
                         let mut local = vec![0usize; n_pats];
                         let mut seen = vec![false; n_pats];
@@ -3668,19 +3658,8 @@ fn run_rg_counts(
                             if !e.is_file || !matches_type_and_glob(&e.abs_path, &e.rel_path, types, globs) {
                                 continue;
                             }
-                            if let Some(bytes) = cache.get_cached_bytes(&e.abs_path) {
-                                for_each_decoded_slice_line(
-                                    &bytes,
-                                    encoding_mode,
-                                    fallback_enc,
-                                    text_mode,
-                                    |line| count_line_ref(line, &mut local, &mut seen),
-                                );
-                            } else if let Ok(meta) = fs::metadata(&e.abs_path) {
-                                if !text_mode && meta.len() <= workspace_cache::MAX_SINGLE_CACHED_FILE_BYTES as u64 {
-                                    let Ok(bytes) = cache.read_file_for_watched_walk(&e.abs_path) else {
-                                        continue;
-                                    };
+                            let result = match cached_search_bytes(&e.abs_path, text_mode) {
+                                Ok(Some(bytes)) => {
                                     for_each_decoded_slice_line(
                                         &bytes,
                                         encoding_mode,
@@ -3688,14 +3667,23 @@ fn run_rg_counts(
                                         text_mode,
                                         |line| count_line_ref(line, &mut local, &mut seen),
                                     );
-                                } else if let Ok(f) = File::open(&e.abs_path) {
-                                    let _ = for_each_decoded_line(
-                                        f,
+                                    Ok(())
+                                }
+                                Ok(None) => File::open(&e.abs_path).and_then(|file| {
+                                    for_each_decoded_line(
+                                        file,
                                         encoding_mode,
                                         fallback_enc,
                                         text_mode,
                                         |line| count_line_ref(line, &mut local, &mut seen),
-                                    );
+                                    )
+                                }),
+                                Err(err) => Err(err),
+                            };
+                            if let Err(err) = result {
+                                if let Ok(mut errors) = errors.lock() {
+                                    let display = format_path_display(cwd, &e.abs_path);
+                                    errors.push(format!("rg: {display}: {err}\n"));
                                 }
                             }
                         }
@@ -3711,7 +3699,6 @@ fn run_rg_counts(
         }
     } else if !roots.is_empty() {
         let permit = WalkPermit::acquire();
-        let cache = workspace_cache::global();
         let walk_ticket = if roots.len() == 1 && roots[0].is_dir() && cache.is_enabled() {
             cache.begin_watched_walk(&roots[0])
         } else {
@@ -3767,6 +3754,7 @@ fn run_rg_counts(
             let ac = ac.clone();
             let matchers = matchers.clone();
             let base_root = base_root.clone();
+            let errors = &errors;
             let mut flush = FlushCounts {
                 local: vec![0usize; n_pats],
                 local_tree: Vec::new(),
@@ -3778,7 +3766,15 @@ fn run_rg_counts(
             };
             let mut seen = vec![false; n_pats];
             Box::new(move |entry| {
-                let Ok(e) = entry else { return WalkState::Continue };
+                let e = match entry {
+                    Ok(e) => e,
+                    Err(err) => {
+                        if let Ok(mut errors) = errors.lock() {
+                            errors.push(format!("rg: {err}\n"));
+                        }
+                        return WalkState::Continue;
+                    }
+                };
                 let ft = e.file_type();
                 let is_f = ft.map(|t| t.is_file()).unwrap_or(false);
                 let is_d = ft.map(|t| t.is_dir()).unwrap_or(false);
@@ -3803,9 +3799,6 @@ fn run_rg_counts(
                 if !is_f || !matches_type_and_glob(p, &rel, &types, &globs) {
                     return WalkState::Continue;
                 }
-                let Ok(mut f) = File::open(p) else { return WalkState::Continue };
-                let Ok(meta) = f.metadata() else { return WalkState::Continue };
-                let (sz, mt) = workspace_cache::metadata_sig(&meta);
                 let count_slice_fn = |line_raw: &[u8], acc: &mut [usize], seen_buf: &mut [bool]| {
                     let line = trim_crlf_bytes(line_raw);
                     if line.is_empty() {
@@ -3835,37 +3828,47 @@ fn run_rg_counts(
                         }
                     }
                 };
-                if sz <= workspace_cache::MAX_SINGLE_CACHED_FILE_BYTES as u64 {
-                    let mut bytes = Vec::with_capacity(sz as usize);
-                    if f.read_to_end(&mut bytes).is_err() {
-                        return WalkState::Continue;
+                let result = (|| -> io::Result<()> {
+                    let mut file = File::open(p)?;
+                    let (sz, mt) = workspace_cache::metadata_sig(&file.metadata()?);
+                    if sz <= workspace_cache::MAX_SINGLE_CACHED_FILE_BYTES as u64 {
+                        let mut bytes = Vec::with_capacity(sz as usize);
+                        file.read_to_end(&mut bytes)?;
+                        for_each_decoded_slice_line(
+                            &bytes,
+                            encoding_mode,
+                            fallback_enc,
+                            text_mode,
+                            |line| count_slice_fn(line, &mut flush.local, &mut seen),
+                        );
+                        let is_bin = memchr::memchr(0, &bytes[..bytes.len().min(8192)]).is_some();
+                        if record_tree && !is_bin && flush.local_bytes_total < 8 * 1024 * 1024 {
+                            flush.local_bytes_total += bytes.len();
+                            flush.local_bytes.push((p.to_path_buf(), sz, mt, Arc::new(bytes)));
+                        }
+                    } else {
+                        for_each_decoded_line(
+                            file,
+                            encoding_mode,
+                            fallback_enc,
+                            text_mode,
+                            |line| count_slice_fn(line, &mut flush.local, &mut seen),
+                        )?;
                     }
-                    for_each_decoded_slice_line(
-                        &bytes,
-                        encoding_mode,
-                        fallback_enc,
-                        text_mode,
-                        |line| count_slice_fn(line, &mut flush.local, &mut seen),
-                    );
-                    let is_bin = memchr::memchr(0, &bytes[..bytes.len().min(8192)]).is_some();
-                    if record_tree && !is_bin && flush.local_bytes_total < 8 * 1024 * 1024 {
-                        flush.local_bytes_total += bytes.len();
-                        flush.local_bytes.push((p.to_path_buf(), sz, mt, Arc::new(bytes)));
+                    Ok(())
+                })();
+                if let Err(err) = result {
+                    if let Ok(mut errors) = errors.lock() {
+                        let display = format_path_display(cwd, p);
+                        errors.push(format!("rg: {display}: {err}\n"));
                     }
-                } else {
-                    let _ = for_each_decoded_line(
-                        f,
-                        encoding_mode,
-                        fallback_enc,
-                        text_mode,
-                        |line| count_slice_fn(line, &mut flush.local, &mut seen),
-                    );
                 }
                 WalkState::Continue
             })
         });
 
-        if let Some(ticket) = walk_ticket {
+        let had_errors = !errors.lock().map_err(|_| (2, "lock poisoned".to_string()))?.is_empty();
+        if let Some(ticket) = walk_ticket.filter(|_| !had_errors) {
             let t = std::mem::take(&mut *tree_entries.lock().unwrap_or_else(|e| e.into_inner()));
             cache.put_tree(&roots[0], hidden, no_ignore, max_depth, t, 0, Some(ticket));
             let b = std::mem::take(&mut *bytes_shared.lock().unwrap_or_else(|e| e.into_inner()));
@@ -3879,7 +3882,8 @@ fn run_rg_counts(
     for (pat, c) in patterns.iter().zip(counts.iter()) {
         out.push_str(&format!("{pat}\t{c}\n"));
     }
-    Ok((if any { 0 } else { 1 }, out, String::new()))
+    let err_out = errors.into_inner().map_err(|_| (2, "lock poisoned".to_string()))?.concat();
+    Ok((search_exit_code(any, false, !err_out.is_empty()), out, err_out))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3932,6 +3936,7 @@ fn run_rg_files(
 
     let files = Arc::new(Mutex::new(Vec::<String>::new()));
     let tree_entries = Arc::new(Mutex::new(Vec::<CachedFileEntry>::new()));
+    let errors = Arc::new(Mutex::new(Vec::<String>::new()));
     let globs = Arc::new(globs.to_vec());
     let types = Arc::new(types.to_vec());
     let cwd_owned = cwd.to_path_buf();
@@ -3961,6 +3966,7 @@ fn run_rg_files(
     wb.build_parallel().run(|| {
         let files = files.clone();
         let tree_entries = tree_entries.clone();
+        let errors = errors.clone();
         let globs = globs.clone();
         let types = types.clone();
         let cwd_owned = cwd_owned.clone();
@@ -3972,30 +3978,37 @@ fn run_rg_files(
             shared_tree: tree_entries,
         };
         Box::new(move |entry| {
-            if let Ok(e) = entry {
-                let ft = e.file_type();
-                let is_f = ft.map(|t| t.is_file()).unwrap_or(false);
-                let is_d = ft.map(|t| t.is_dir()).unwrap_or(false);
-                let is_l = ft.map(|t| t.is_symlink()).unwrap_or(false);
-                if record_tree && (is_f || (is_d && e.depth() > 0)) {
-                    flush.local_tree.push(CachedFileEntry {
-                        abs_path: e.path().to_path_buf(),
-                        rel_path: format_path_display(&base_root, e.path()),
-                        file_name: e.file_name().to_string_lossy().into_owned(),
-                        ext_lower: if is_f {
-                            e.path().extension().and_then(|x| x.to_str()).map(|x| x.to_ascii_lowercase()).unwrap_or_default()
-                        } else {
-                            String::new()
-                        },
-                        is_dir: is_d,
-                        is_file: is_f,
-                        is_symlink: is_l,
-                    });
+            match entry {
+                Ok(e) => {
+                    let ft = e.file_type();
+                    let is_f = ft.map(|t| t.is_file()).unwrap_or(false);
+                    let is_d = ft.map(|t| t.is_dir()).unwrap_or(false);
+                    let is_l = ft.map(|t| t.is_symlink()).unwrap_or(false);
+                    if record_tree && (is_f || (is_d && e.depth() > 0)) {
+                        flush.local_tree.push(CachedFileEntry {
+                            abs_path: e.path().to_path_buf(),
+                            rel_path: format_path_display(&base_root, e.path()),
+                            file_name: e.file_name().to_string_lossy().into_owned(),
+                            ext_lower: if is_f {
+                                e.path().extension().and_then(|x| x.to_str()).map(|x| x.to_ascii_lowercase()).unwrap_or_default()
+                            } else {
+                                String::new()
+                            },
+                            is_dir: is_d,
+                            is_file: is_f,
+                            is_symlink: is_l,
+                        });
+                    }
+                    if is_f {
+                        let display = format_path_display(&cwd_owned, e.path());
+                        if matches_type_and_glob(e.path(), &display, &types, &globs) {
+                            flush.local.push(display);
+                        }
+                    }
                 }
-                if is_f {
-                    let display = format_path_display(&cwd_owned, e.path());
-                    if matches_type_and_glob(e.path(), &display, &types, &globs) {
-                        flush.local.push(display);
+                Err(err) => {
+                    if let Ok(mut errs) = errors.lock() {
+                        errs.push(format!("rg: {err}\n"));
                     }
                 }
             }
@@ -4003,19 +4016,20 @@ fn run_rg_files(
         })
     });
 
-    if let Some(ticket) = walk_ticket {
+    let err_out = errors.lock().map_err(|_| (2, "lock poisoned".to_string()))?.concat();
+    if let Some(ticket) = walk_ticket.filter(|_| err_out.is_empty()) {
         let t = std::mem::take(&mut *tree_entries.lock().unwrap_or_else(|e| e.into_inner()));
         cache.put_tree(&roots[0], hidden, no_ignore, max_depth, t, 0, Some(ticket));
     }
 
     let mut list = files.lock().map_err(|_| (2, "lock poisoned".to_string()))?;
     list.sort();
-    let code = if list.is_empty() { 1 } else { 0 };
+    let code = search_exit_code(!list.is_empty(), false, !err_out.is_empty());
     let mut out = list.join("\n");
     if !out.is_empty() {
         out.push('\n');
     }
-    Ok((code, out, String::new()))
+    Ok((code, out, err_out))
 }
 
 fn push_glob(globs: &mut Vec<(bool, Pattern)>, raw: &str) -> Result<(), (i32, String)> {
@@ -4363,6 +4377,7 @@ fn run_fd_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> Result<(i32, Strin
 
     let out_paths = Arc::new(Mutex::new(Vec::<String>::new()));
     let tree_entries = Arc::new(Mutex::new(Vec::<CachedFileEntry>::new()));
+    let walk_failed = AtomicBool::new(false);
     let exts = Arc::new(exts);
     let types = Arc::new(types);
     let excludes = Arc::new(excludes);
@@ -4393,6 +4408,7 @@ fn run_fd_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> Result<(i32, Strin
     wb.build_parallel().run(|| {
         let out_paths = out_paths.clone();
         let tree_entries = tree_entries.clone();
+        let walk_failed = &walk_failed;
         let exts = exts.clone();
         let types = types.clone();
         let excludes = excludes.clone();
@@ -4410,7 +4426,10 @@ fn run_fd_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> Result<(i32, Strin
         Box::new(move |entry| {
             let e = match entry {
                 Ok(e) => e,
-                Err(_) => return WalkState::Continue,
+                Err(_) => {
+                    walk_failed.store(true, Ordering::Relaxed);
+                    return WalkState::Continue;
+                }
             };
             if e.depth() == 0 {
                 return WalkState::Continue;
@@ -4500,7 +4519,7 @@ fn run_fd_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> Result<(i32, Strin
         0
     };
 
-    if let Some(ticket) = walk_ticket {
+    if let Some(ticket) = walk_ticket.filter(|_| !walk_failed.load(Ordering::Relaxed)) {
         let t = std::mem::take(&mut *tree_entries.lock().unwrap_or_else(|e| e.into_inner()));
         cache.put_tree(&roots[0], hidden, no_ignore, max_depth, t, skipped_note, Some(ticket));
     }
@@ -8198,6 +8217,93 @@ mod tests {
 
         workspace_cache::global().unwatch_root(&base);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn rg_distinguishes_read_errors_from_no_matches() {
+        let base = std::env::temp_dir().join(format!("fastsh_rg_status_{}", std::process::id()));
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("match.txt"), "needle\n").unwrap();
+        let cwd = base.to_string_lossy();
+
+        for (cmd, code, has_match, has_error) in [
+            ("rg needle match.txt", 0, true, false),
+            ("rg absent match.txt", 1, false, false),
+            ("rg needle missing.txt", 2, false, true),
+            ("rg --files missing.txt", 2, false, true),
+            ("rg needle missing.txt match.txt", 2, true, true),
+            ("rg -q absent match.txt", 1, false, false),
+            ("rg -q needle missing.txt", 2, false, true),
+        ] {
+            let result = run_command(cmd, Some(&cwd), None).await.unwrap();
+            assert_eq!(result.exit_code, code, "{cmd}: {}", result.stderr);
+            assert_eq!(result.stdout.contains("needle"), has_match, "{cmd}");
+            assert_eq!(result.stderr.contains("missing.txt"), has_error, "{cmd}");
+        }
+
+        let quiet_match = run_command("rg -q needle missing.txt match.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(quiet_match.exit_code, 0);
+        assert!(quiet_match.stdout.is_empty());
+
+        let counts = run_command("rg --counts -F needle missing.txt match.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(counts.exit_code, 2);
+        assert_eq!(counts.stdout, "needle\t1\n");
+        assert!(counts.stderr.contains("missing.txt"));
+
+        fs::remove_file(base.join("match.txt")).unwrap();
+        fs::remove_dir(&base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn rg_reports_unreadable_files_by_name() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let base = std::env::temp_dir().join(format!("fastsh_rg_locked_{}", std::process::id()));
+        fs::create_dir_all(&base).unwrap();
+        let path = base.join("locked.txt");
+        fs::write(&path, "needle\n").unwrap();
+        let locked = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+
+        let entries = [CachedFileEntry {
+            abs_path: path.clone(),
+            rel_path: "locked.txt".into(),
+            file_name: "locked.txt".into(),
+            ext_lower: "txt".into(),
+            is_dir: false,
+            is_file: true,
+            is_symlink: false,
+        }];
+        let matcher = RegexMatcherBuilder::new().build("needle").unwrap();
+        for quiet in [false, true] {
+            let (code, stdout, stderr) = search_cached_tree(
+                true, &entries, &base, &matcher, &[], &[], false, false, quiet, false, false,
+                true, true, false, EncodingMode::Auto, None, 0, 0, None,
+            )
+            .unwrap();
+            assert_eq!(code, 2, "quiet={quiet}: {stderr}");
+            assert!(stdout.is_empty());
+            assert!(stderr.contains("locked.txt"), "quiet={quiet}: {stderr}");
+        }
+
+        let cwd = base.to_string_lossy();
+        let counts = run_command("rg --counts -F needle locked.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(counts.exit_code, 2);
+        assert_eq!(counts.stdout, "needle\t0\n");
+        assert!(counts.stderr.contains("rg: locked.txt:"), "{}", counts.stderr);
+
+        drop(locked);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(&base).unwrap();
     }
 
     #[tokio::test]
