@@ -15,6 +15,7 @@ pub enum HomeBase {
     XdgConfig,
     HermesHome,
     PiAgentHome,
+    OmpAgentHome,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,8 +143,8 @@ pub struct AgentSpec {
 const MCP_SERVERS_PATH: &[&str] = &["mcpServers"];
 const MCP_NESTED_SERVERS_PATH: &[&str] = &["mcp", "servers"];
 
-/// Canonical registry of all 13 supported coding agents.
-/// Ordering matters: `claude-code` MUST precede `claude-desktop`.
+/// Canonical registry of all 14 supported coding agents.
+/// Ordering matters: `claude-code` MUST precede `claude-desktop`, and `oh-my-pi` MUST precede `pi`.
 pub const AGENTS: &[AgentSpec] = &[
     // 1. Antigravity
     AgentSpec {
@@ -534,7 +535,46 @@ pub const AGENTS: &[AgentSpec] = &[
         rules: &[],
         hook: None,
     },
-    // 13. Pi
+    // 13. Oh-My-Pi (ordered before pi)
+    AgentSpec {
+        id: "oh-my-pi",
+        display_name: "Oh-My-Pi",
+        default_preset: None,
+        client_matchers: &[
+            ClientMatcher::Exact("omp"),
+            ClientMatcher::Prefix("omp-"),
+            ClientMatcher::Prefix("omp_"),
+            ClientMatcher::Contains("oh-my-pi"),
+            ClientMatcher::Contains("oh my pi"),
+        ],
+        runtime_env_rules: &[RuntimeEnvRule::RuntimePrefix("OMP_")],
+        config: AgentConfigSpec {
+            label: "Oh-My-Pi",
+            base: HomeBase::OmpAgentHome,
+            rel_dir: &[],
+            detect_rel_dir: None,
+            file_name: "mcp.json",
+            preferred_alt_file_name: None,
+            detect_mode: DetectMode::FileOrDir,
+            kind: ConfigKindSpec::JsonServers {
+                path: MCP_SERVERS_PATH,
+                shape: JsonServerShape::Standard,
+                ensure_schema_version: None,
+            },
+        },
+        rules: &[AgentRuleSpec {
+            base: HomeBase::OmpAgentHome,
+            rel_path: &["AGENTS.md"],
+            format: RuleFormat::MarkedBlock { mcp_prefixed: true },
+            requires_dir: None,
+        }],
+        hook: Some(AgentHookSpec {
+            kind: AgentHookKind::PiGuardTs,
+            base: HomeBase::OmpAgentHome,
+            rel_path: &["extensions", "fastsh-guard.ts"],
+        }),
+    },
+    // 14. Pi
     AgentSpec {
         id: "pi",
         display_name: "Pi",
@@ -706,8 +746,8 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn registry_has_13_unique_agents_in_canonical_order() {
-        assert_eq!(AGENTS.len(), 13);
+    fn registry_has_14_unique_agents_in_canonical_order() {
+        assert_eq!(AGENTS.len(), 14);
         let ids: Vec<&str> = AGENTS.iter().map(|a| a.id).collect();
         assert_eq!(
             ids,
@@ -724,15 +764,16 @@ mod tests {
                 "hermes",
                 "opencode",
                 "muse",
+                "oh-my-pi",
                 "pi",
             ]
         );
 
         let unique_ids: HashSet<&str> = ids.iter().copied().collect();
-        assert_eq!(unique_ids.len(), 13);
+        assert_eq!(unique_ids.len(), 14);
 
         let unique_names: HashSet<&str> = AGENTS.iter().map(|a| a.display_name).collect();
-        assert_eq!(unique_names.len(), 13);
+        assert_eq!(unique_names.len(), 14);
     }
 
     #[test]
@@ -799,6 +840,24 @@ mod tests {
             ),
             "pi"
         );
+        // OpenMP runtime vars (`OMP_NUM_THREADS`) must NOT trigger Oh-My-Pi attribution; runtime session vars DO.
+        assert_eq!(
+            resolve_mcp_client_with_env(
+                "",
+                vec![
+                    ("OMP_NUM_THREADS".to_string(), "8".to_string()),
+                    ("OMP_PROC_BIND".to_string(), "true".to_string()),
+                ],
+            ),
+            "other"
+        );
+        assert_eq!(
+            resolve_mcp_client_with_env(
+                "",
+                vec![("OMP_SESSION_ID".to_string(), "abc".to_string())],
+            ),
+            "oh-my-pi"
+        );
         assert_eq!(
             resolve_mcp_client_with_env(
                 "",
@@ -819,6 +878,9 @@ mod tests {
         assert_eq!(normalize_client("agy"), "antigravity");
         assert_eq!(normalize_client("agy-cli"), "antigravity");
         assert_eq!(normalize_client("fastsh-cli"), "cli");
+        assert_eq!(normalize_client("omp"), "oh-my-pi");
+        assert_eq!(normalize_client("oh-my-pi"), "oh-my-pi");
+        assert_eq!(normalize_client("omp-cli"), "oh-my-pi");
         assert_eq!(normalize_client("unknown-host"), "other");
 
         assert_eq!(display_name("cli"), "CLI");

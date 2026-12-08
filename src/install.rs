@@ -39,6 +39,51 @@ pub struct HomePaths {
     pub hermes_home: PathBuf,
     /// Pi agent directory: `PI_CODING_AGENT_DIR` (with `~` expansion), else `%USERPROFILE%\.pi\agent`.
     pub pi_agent_home: PathBuf,
+    /// Oh-My-Pi agent directory: `PI_CONFIG_DIR` (default `.omp`) + optional `OMP_PROFILE` -> `.../agent`.
+    pub omp_agent_home: PathBuf,
+}
+
+fn resolve_omp_agent_home(
+    user_profile: &Path,
+    pi_config_dir: Option<&str>,
+    omp_profile: Option<&str>,
+) -> PathBuf {
+    let config_dir = pi_config_dir
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && *s != "."
+                && *s != ".."
+                && !s.contains('/')
+                && !s.contains('\\')
+        })
+        .unwrap_or(".omp");
+
+    let valid_profile = omp_profile.map(str::trim).filter(|p| {
+        if p.is_empty()
+            || *p == "default"
+            || *p == "."
+            || *p == ".."
+            || p.ends_with('.')
+            || p.len() > 64
+        {
+            return false;
+        }
+        let mut chars = p.bytes();
+        let Some(first) = chars.next() else {
+            return false;
+        };
+        if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+            return false;
+        }
+        chars.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
+    });
+
+    let base = user_profile.join(config_dir);
+    match valid_profile {
+        Some(profile) => base.join("profiles").join(profile).join("agent"),
+        None => base.join("agent"),
+    }
 }
 
 fn expand_tilde_env(raw: &str, user_profile: &Path) -> Option<PathBuf> {
@@ -92,6 +137,13 @@ impl HomePaths {
             .ok()
             .and_then(|v| expand_tilde_env(&v, &user_profile))
             .unwrap_or_else(|| user_profile.join(".pi").join("agent"));
+        let pi_config_dir = std::env::var("PI_CONFIG_DIR").ok();
+        let omp_profile = std::env::var("OMP_PROFILE").ok();
+        let omp_agent_home = resolve_omp_agent_home(
+            &user_profile,
+            pi_config_dir.as_deref(),
+            omp_profile.as_deref(),
+        );
         Ok(Self {
             user_profile,
             appdata,
@@ -99,6 +151,7 @@ impl HomePaths {
             xdg_config,
             hermes_home,
             pi_agent_home,
+            omp_agent_home,
         })
     }
 
@@ -109,6 +162,7 @@ impl HomePaths {
             HomeBase::XdgConfig => &self.xdg_config,
             HomeBase::HermesHome => &self.hermes_home,
             HomeBase::PiAgentHome => &self.pi_agent_home,
+            HomeBase::OmpAgentHome => &self.omp_agent_home,
         }
     }
 
@@ -3230,6 +3284,7 @@ mod tests {
                 local_appdata: loc.clone(),
                 hermes_home: loc.join("hermes"),
                 pi_agent_home: loc.join("pi").join("agent"),
+                omp_agent_home: loc.join("omp").join("agent"),
             },
         )
     }
@@ -4435,6 +4490,89 @@ model:
         assert!(cc_with_hooks.contains("# allow-shell"));
         assert!(!grok_with_hooks.contains("# allow-shell"));
         assert!(!hermes_with_hooks.contains("# allow-shell"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_omp_agent_home_handles_profiles_and_rejects_traversal() {
+        let up = Path::new(r"C:\Users\alice");
+        assert_eq!(
+            resolve_omp_agent_home(up, None, None),
+            up.join(".omp").join("agent")
+        );
+        assert_eq!(
+            resolve_omp_agent_home(up, None, Some("work")),
+            up.join(".omp").join("profiles").join("work").join("agent")
+        );
+        assert_eq!(
+            resolve_omp_agent_home(up, None, Some("default")),
+            up.join(".omp").join("agent")
+        );
+        assert_eq!(
+            resolve_omp_agent_home(up, Some(".custom-omp"), Some("team_1.dev")),
+            up.join(".custom-omp").join("profiles").join("team_1.dev").join("agent")
+        );
+        // Rejects path traversal / invalid profile syntax cleanly
+        assert_eq!(
+            resolve_omp_agent_home(up, Some("../evil"), Some("../evil")),
+            up.join(".omp").join("agent")
+        );
+        assert_eq!(
+            resolve_omp_agent_home(up, Some(r"a\b"), Some("bad.")),
+            up.join(".omp").join("agent")
+        );
+    }
+
+    #[test]
+    fn install_supports_oh_my_pi_alongside_pi_cleanly() {
+        let (base, homes) = temp_homes("omp_pi_coexist");
+        fs::create_dir_all(&homes.pi_agent_home).unwrap();
+        fs::create_dir_all(&homes.omp_agent_home).unwrap();
+
+        let pi_cfg = homes.pi_agent_home.join("mcp.json");
+        let omp_cfg = homes.omp_agent_home.join("mcp.json");
+        fs::write(&pi_cfg, r#"{"mcpServers":{"pi-tool":{"command":"pi-tool.exe"}}}"#).unwrap();
+        fs::write(&omp_cfg, r#"{"mcpServers":{"omp-tool":{"command":"omp-tool.exe"}}}"#).unwrap();
+
+        let exe = std::env::current_exe().unwrap();
+
+        // Dry-run makes zero changes
+        let dry_out = run_install_with_opts(&homes, &exe, true, None, true, false).unwrap();
+        assert!(dry_out.contains("Oh-My-Pi"), "{dry_out}");
+        assert!(dry_out.contains("Pi"), "{dry_out}");
+        assert!(!homes.omp_agent_home.join("AGENTS.md").exists());
+        assert!(!homes.omp_agent_home.join("extensions").join("fastsh-guard.ts").exists());
+
+        // Live install wires both Pi and Oh-My-Pi independently
+        run_install_with_opts(&homes, &exe, false, None, true, false).unwrap();
+
+        for (dir, sibling_key) in [
+            (&homes.pi_agent_home, "pi-tool"),
+            (&homes.omp_agent_home, "omp-tool"),
+        ] {
+            let cfg_txt = fs::read_to_string(dir.join("mcp.json")).unwrap();
+            let v: serde_json::Value = serde_json::from_str(&cfg_txt).unwrap();
+            assert!(v["mcpServers"][sibling_key].is_object());
+            assert!(v["mcpServers"]["fastsh"].is_object());
+            assert!(has_marked_block(&dir.join("AGENTS.md"), RULE_BLOCK_START));
+            let guard_txt = fs::read_to_string(dir.join("extensions").join("fastsh-guard.ts")).unwrap();
+            assert!(guard_txt.contains(MANAGED_JS_MARKER));
+        }
+
+        // Uninstall removes fastsh entries and guards while preserving sibling configs
+        run_uninstall_with_paths(&homes, false).unwrap();
+        for (dir, sibling_key) in [
+            (&homes.pi_agent_home, "pi-tool"),
+            (&homes.omp_agent_home, "omp-tool"),
+        ] {
+            let cfg_txt = fs::read_to_string(dir.join("mcp.json")).unwrap();
+            let v: serde_json::Value = serde_json::from_str(&cfg_txt).unwrap();
+            assert!(v["mcpServers"][sibling_key].is_object());
+            assert!(v["mcpServers"].get("fastsh").is_none());
+            assert!(!has_marked_block(&dir.join("AGENTS.md"), RULE_BLOCK_START));
+            assert!(!dir.join("extensions").join("fastsh-guard.ts").exists());
+        }
 
         let _ = fs::remove_dir_all(&base);
     }
