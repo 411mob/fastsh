@@ -4,13 +4,13 @@ use std::fs;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
-use std::ptr::{null, null_mut};
+use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use crate::runner_win::OwnedHandle;
+use crate::runner_win::{create_manual_reset_event, signal_event, OwnedHandle};
 use parking_lot::{Mutex, RwLock};
 use windows_sys::Win32::Foundation::{
     GetLastError, ERROR_IO_PENDING, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
@@ -22,9 +22,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
-use windows_sys::Win32::System::Threading::{
-    CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, INFINITE,
-};
+use windows_sys::Win32::System::Threading::{ResetEvent, WaitForMultipleObjects, INFINITE};
 
 const MAX_CACHE_CONTENT_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_SINGLE_CACHED_FILE_BYTES: usize = 512 * 1024;
@@ -307,11 +305,7 @@ impl DirWatcher {
     fn stop(&self) {
         self.stop.store(true, Ordering::Release);
         if let Some(evt) = &self.stop_event {
-            if evt.is_valid() {
-                unsafe {
-                    SetEvent(evt.raw());
-                }
-            }
+            signal_event(evt);
         }
     }
 
@@ -1090,15 +1084,7 @@ fn spawn_dir_watcher(root: PathBuf) -> Arc<DirWatcher> {
     }
     let dir_handle = Arc::new(OwnedHandle(dir_raw));
 
-    let io_raw = unsafe { CreateEventW(null(), 1, 0, null()) };
-    let stop_raw = unsafe { CreateEventW(null(), 1, 0, null()) };
-    if io_raw.is_null() || stop_raw.is_null() {
-        if !io_raw.is_null() {
-            drop(OwnedHandle(io_raw));
-        }
-        if !stop_raw.is_null() {
-            drop(OwnedHandle(stop_raw));
-        }
+    let (Ok(io_evt), Ok(stop_evt)) = (create_manual_reset_event(), create_manual_reset_event()) else {
         return Arc::new(DirWatcher {
             id,
             active,
@@ -1108,9 +1094,9 @@ fn spawn_dir_watcher(root: PathBuf) -> Arc<DirWatcher> {
             stop_event: None,
             thread_handle: Mutex::new(None),
         });
-    }
-    let io_event = Arc::new(OwnedHandle(io_raw));
-    let stop_event = Arc::new(OwnedHandle(stop_raw));
+    };
+    let io_event = Arc::new(io_evt);
+    let stop_event = Arc::new(stop_evt);
 
     let (ready_tx, ready_rx) = mpsc::sync_channel::<bool>(1);
 

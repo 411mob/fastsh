@@ -1,48 +1,68 @@
 use std::borrow::Cow;
-use std::collections::hash_map::DefaultHasher;
-use std::collections::HashMap;
+use std::collections::hash_map::{DefaultHasher, RandomState};
+use std::collections::{HashMap, HashSet};
 use std::ffi::{c_void, OsStr, OsString};
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::io::Read;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, SetHandleInformation, ERROR_MORE_DATA, HANDLE, HANDLE_FLAG_INHERIT,
-    INVALID_HANDLE_VALUE, STILL_ACTIVE, WAIT_FAILED, WAIT_OBJECT_0,
+    CloseHandle, GetLastError, SetHandleInformation, GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT,
+    INVALID_HANDLE_VALUE, STILL_ACTIVE,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
-    GetVolumeInformationW, GetVolumePathNameW, ReadFile, WriteFile,
+    CreateFileW, GetVolumeInformationW, GetVolumePathNameW, ReadFile, WriteFile,
+    FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, OPEN_EXISTING,
+    PIPE_ACCESS_INBOUND,
+};
+use windows_sys::Win32::System::IO::{
+    CancelIoEx, CreateIoCompletionPort, GetOverlappedResult, GetQueuedCompletionStatus,
+    PostQueuedCompletionStatus, OVERLAPPED,
 };
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicProcessIdList,
-    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
-    TerminateJobObject, JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectAssociateCompletionPortInformation,
+    JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
+    JOBOBJECT_ASSOCIATE_COMPLETION_PORT, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
-use windows_sys::Win32::System::Pipes::CreatePipe;
+use windows_sys::Win32::System::Pipes::{
+    ConnectNamedPipe, CreateNamedPipeW, CreatePipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+    PIPE_TYPE_BYTE, PIPE_WAIT,
+};
 use windows_sys::Win32::System::Threading::{
     CreateEventW, CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
-    InitializeProcThreadAttributeList, OpenProcess, QueryFullProcessImageNameW, ResumeThread,
-    SetEvent, TerminateProcess, UpdateProcThreadAttribute, WaitForMultipleObjects,
-    WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
-    EXTENDED_STARTUPINFO_PRESENT, INFINITE, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTF_USESTDHANDLES,
-    STARTUPINFOEXW, STARTUPINFOW,
+    InitializeProcThreadAttributeList, OpenProcess, QueryFullProcessImageNameW,
+    RegisterWaitForSingleObject, ResumeThread, SetEvent, TerminateProcess, UnregisterWaitEx,
+    UpdateProcThreadAttribute, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED,
+    CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, INFINITE,
+    LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
+    WT_EXECUTEONLYONCE,
 };
 
 const WAIT_TIMEOUT_WIN32: u32 = 0x0000_0102;
+const JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO: u32 = 4;
+const JOB_OBJECT_MSG_NEW_PROCESS: u32 = 6;
+const JOB_OBJECT_MSG_EXIT_PROCESS: u32 = 7;
+const JOB_OBJECT_MSG_ABNORMAL_EXIT_PROCESS: u32 = 8;
 
-const ORPHAN_DRAIN_MS: u64 = 150;
+const IOCP_KEY_JOB: usize = 1;
+const IOCP_KEY_STDOUT: usize = 2;
+const IOCP_KEY_STDERR: usize = 3;
+const IOCP_KEY_ABORT: usize = 4;
+
 const MAX_PIPE_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_WIN32_CMDLINE_UTF16: usize = 32_767;
 const MAX_CMD_EXE_CHARS: usize = 8_191;
+
+static PIPE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Safe RAII wrapper around a Win32 `HANDLE`.
 pub struct OwnedHandle(pub HANDLE);
@@ -160,7 +180,8 @@ impl Drop for AttrListBuf {
     }
 }
 
-/// Live isolated process + Job Object + pipe handles.
+/// Live isolated process + Job Object + pipe handles (compat wrapper).
+#[allow(dead_code)]
 pub struct SpawnedProcess {
     pub job: OwnedHandle,
     pub process: OwnedHandle,
@@ -631,6 +652,87 @@ fn create_pipe_pair() -> Result<(OwnedHandle, OwnedHandle), String> {
     Ok((OwnedHandle(read_h), OwnedHandle(write_h)))
 }
 
+fn create_overlapped_pipe_pair() -> Result<(OwnedHandle, OwnedHandle, String), String> {
+    let pid = std::process::id();
+    let seq = PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let rand = RandomState::new().build_hasher().finish();
+    let pipe_name = format!(r"\\.\pipe\fastsh-{pid}-{seq}-{rand:016x}");
+    let pipe_w = to_wide_null(OsStr::new(&pipe_name));
+
+    let sa_server = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: null_mut(),
+        bInheritHandle: 0,
+    };
+    let server_raw = unsafe {
+        CreateNamedPipeW(
+            pipe_w.as_ptr(),
+            PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            1,
+            64 * 1024,
+            64 * 1024,
+            0,
+            &sa_server,
+        )
+    };
+    if server_raw.is_null() || server_raw == INVALID_HANDLE_VALUE {
+        return Err(format!("CreateNamedPipeW failed: OS error {}", unsafe {
+            GetLastError()
+        }));
+    }
+    let server = OwnedHandle(server_raw);
+
+    let sa_client = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: null_mut(),
+        bInheritHandle: 1,
+    };
+    let client_raw = unsafe {
+        CreateFileW(
+            pipe_w.as_ptr(),
+            GENERIC_WRITE,
+            0,
+            &sa_client,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            null_mut(),
+        )
+    };
+    if client_raw.is_null() || client_raw == INVALID_HANDLE_VALUE {
+        return Err(format!(
+            "CreateFileW(pipe client) failed: OS error {}",
+            unsafe { GetLastError() }
+        ));
+    }
+    let client = OwnedHandle(client_raw);
+
+    // Ensure the single pipe instance is connected before binding the server handle to IOCP.
+    const ERROR_PIPE_CONNECTED_WIN32: u32 = 535;
+    let conn_evt = create_manual_reset_event()?;
+    let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+    ov.hEvent = conn_evt.raw();
+    let ok = unsafe { ConnectNamedPipe(server.raw(), &mut ov) };
+    if ok == 0 {
+        let err = unsafe { GetLastError() };
+        if err != ERROR_PIPE_CONNECTED_WIN32 {
+            if err == windows_sys::Win32::Foundation::ERROR_IO_PENDING {
+                let mut dummy: u32 = 0;
+                if unsafe { GetOverlappedResult(server.raw(), &ov, &mut dummy, 1) } == 0 {
+                    return Err(format!(
+                        "GetOverlappedResult(ConnectNamedPipe) failed: OS error {}",
+                        unsafe { GetLastError() }
+                    ));
+                }
+            } else {
+                return Err(format!("ConnectNamedPipe failed: OS error {err}"));
+            }
+        }
+    }
+
+    Ok((server, client, pipe_name))
+}
+
 fn set_inheritable(handle: &OwnedHandle) -> Result<(), String> {
     let ok = unsafe { SetHandleInformation(handle.raw(), HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) };
     if ok == 0 {
@@ -648,35 +750,29 @@ fn resolve_comspec(env: &HashMap<OsString, OsString>) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"))
 }
 
-/// Spawns an isolated Win32 process with `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`
-/// and a dedicated `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object.
-pub fn spawn_isolated(
+fn resolve_direct_launch(
     program: &Path,
     args: &[OsString],
-    cwd: &Path,
     env: &HashMap<OsString, OsString>,
-) -> Result<SpawnedProcess, String> {
+) -> Result<(PathBuf, Vec<u16>), String> {
     let ext = program
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.to_ascii_lowercase())
         .unwrap_or_default();
-    let (actual_prog, cmdline_w) = if ext == "cmd" || ext == "bat" {
+    if ext == "cmd" || ext == "bat" {
         let comspec = resolve_comspec(env);
         let cmdline = build_cmd_batch_command_line(&comspec, program, args)?;
-        (comspec, cmdline)
+        Ok((comspec, cmdline))
     } else {
-        (program.to_path_buf(), build_command_line(program, args)?)
-    };
-    spawn_win32_process(&actual_prog, cmdline_w, cwd, env)
+        Ok((program.to_path_buf(), build_command_line(program, args)?))
+    }
 }
 
-/// Spawns `cmd.exe /d /s /c "<raw_command>"` inside an isolated Job Object (for interactive sessions).
-pub fn spawn_cmd_raw(
+fn build_cmd_raw_launch(
     command: &str,
-    cwd: &Path,
     env: &HashMap<OsString, OsString>,
-) -> Result<SpawnedProcess, String> {
+) -> Result<(PathBuf, Vec<u16>), String> {
     if command.contains(['\0', '\r', '\n']) {
         return Err("raw cmd command contains unsupported control newline/NUL".to_string());
     }
@@ -704,49 +800,58 @@ pub fn spawn_cmd_raw(
             cmdline_w.len()
         ));
     }
+    Ok((comspec, cmdline_w))
+}
+
+/// Spawns an isolated Win32 process with `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`
+/// and a dedicated `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object.
+#[allow(dead_code)]
+pub fn spawn_isolated(
+    program: &Path,
+    args: &[OsString],
+    cwd: &Path,
+    env: &HashMap<OsString, OsString>,
+) -> Result<SpawnedProcess, String> {
+    let (actual_prog, cmdline_w) = resolve_direct_launch(program, args, env)?;
+    spawn_win32_process(&actual_prog, cmdline_w, cwd, env)
+}
+
+/// Spawns `cmd.exe /d /s /c "<raw_command>"` inside an isolated Job Object.
+#[allow(dead_code)]
+pub fn spawn_cmd_raw(
+    command: &str,
+    cwd: &Path,
+    env: &HashMap<OsString, OsString>,
+) -> Result<SpawnedProcess, String> {
+    let (comspec, cmdline_w) = build_cmd_raw_launch(command, env)?;
     spawn_win32_process(&comspec, cmdline_w, cwd, env)
 }
 
-fn spawn_win32_process(
+struct ChildStdioHandles {
+    stdin_read: OwnedHandle,
+    stdout_write: OwnedHandle,
+    stderr_write: OwnedHandle,
+}
+
+fn spawn_into_job_with_stdio(
     actual_prog: &Path,
     mut cmdline_w: Vec<u16>,
     cwd: &Path,
     env: &HashMap<OsString, OsString>,
-) -> Result<SpawnedProcess, String> {
-    let (stdin_read, stdin_write) = create_pipe_pair()?;
-    let (stdout_read, stdout_write) = create_pipe_pair()?;
-    let (stderr_read, stderr_write) = create_pipe_pair()?;
-
+    job: &OwnedHandle,
+    stdio: ChildStdioHandles,
+) -> Result<(OwnedHandle, u32), String> {
+    let ChildStdioHandles {
+        stdin_read,
+        stdout_write,
+        stderr_write,
+    } = stdio;
     set_inheritable(&stdin_read)?;
     set_inheritable(&stdout_write)?;
     set_inheritable(&stderr_write)?;
 
     let inherit_list = [stdin_read.raw(), stdout_write.raw(), stderr_write.raw()];
     let mut attr_list = AttrListBuf::new_with_handle_list(&inherit_list)?;
-
-    let job_raw = unsafe { CreateJobObjectW(null(), null()) };
-    if job_raw.is_null() {
-        return Err(format!("CreateJobObjectW failed: OS error {}", unsafe {
-            GetLastError()
-        }));
-    }
-    let job = OwnedHandle(job_raw);
-
-    let mut limit_info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-    limit_info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    let ok = unsafe {
-        SetInformationJobObject(
-            job.raw(),
-            JobObjectExtendedLimitInformation,
-            (&raw const limit_info) as *const c_void,
-            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-        )
-    };
-    if ok == 0 {
-        return Err(format!("SetInformationJobObject failed: OS error {}", unsafe {
-            GetLastError()
-        }));
-    }
 
     let is_python = actual_prog
         .file_stem()
@@ -849,6 +954,60 @@ fn spawn_win32_process(
     }
     drop(thread_h);
 
+    Ok((process, pid))
+}
+
+fn create_kill_on_close_job() -> Result<OwnedHandle, String> {
+    let job_raw = unsafe { CreateJobObjectW(null(), null()) };
+    if job_raw.is_null() {
+        return Err(format!("CreateJobObjectW failed: OS error {}", unsafe {
+            GetLastError()
+        }));
+    }
+    let job = OwnedHandle(job_raw);
+
+    let mut limit_info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+    limit_info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    let ok = unsafe {
+        SetInformationJobObject(
+            job.raw(),
+            JobObjectExtendedLimitInformation,
+            (&raw const limit_info) as *const c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(format!("SetInformationJobObject failed: OS error {}", unsafe {
+            GetLastError()
+        }));
+    }
+    Ok(job)
+}
+
+#[allow(dead_code)]
+fn spawn_win32_process(
+    actual_prog: &Path,
+    cmdline_w: Vec<u16>,
+    cwd: &Path,
+    env: &HashMap<OsString, OsString>,
+) -> Result<SpawnedProcess, String> {
+    let (stdin_read, stdin_write) = create_pipe_pair()?;
+    let (stdout_read, stdout_write) = create_pipe_pair()?;
+    let (stderr_read, stderr_write) = create_pipe_pair()?;
+    let job = create_kill_on_close_job()?;
+    let (process, pid) = spawn_into_job_with_stdio(
+        actual_prog,
+        cmdline_w,
+        cwd,
+        env,
+        &job,
+        ChildStdioHandles {
+            stdin_read,
+            stdout_write,
+            stderr_write,
+        },
+    )?;
+
     Ok(SpawnedProcess {
         job,
         process,
@@ -859,7 +1018,700 @@ fn spawn_win32_process(
     })
 }
 
+pub(crate) type StreamChunkCb = Box<dyn FnMut(&[u8]) + Send>;
+
+/// Sink for IOCP pipe reads (`run_external` uses `Capped`, `session.rs` uses `Stream`).
+pub(crate) enum PipeSink {
+    Capped {
+        buf: Vec<u8>,
+        max_bytes: usize,
+        truncated: bool,
+    },
+    Stream(StreamChunkCb),
+}
+
+impl PipeSink {
+    pub(crate) fn capped(max_bytes: usize) -> Self {
+        Self::Capped {
+            buf: Vec::new(),
+            max_bytes,
+            truncated: false,
+        }
+    }
+
+    pub(crate) fn stream<F: FnMut(&[u8]) + Send + 'static>(f: F) -> Self {
+        Self::Stream(Box::new(f))
+    }
+
+    fn push(&mut self, chunk: &[u8]) {
+        if chunk.is_empty() {
+            return;
+        }
+        match self {
+            Self::Capped {
+                buf,
+                max_bytes,
+                truncated,
+            } => {
+                if buf.len() < *max_bytes {
+                    let take = chunk.len().min(*max_bytes - buf.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                    if take < chunk.len() {
+                        *truncated = true;
+                    }
+                } else {
+                    *truncated = true;
+                }
+            }
+            Self::Stream(cb) => cb(chunk),
+        }
+    }
+
+    pub(crate) fn take_bytes(&mut self) -> Vec<u8> {
+        match self {
+            Self::Capped { buf, .. } => std::mem::take(buf),
+            Self::Stream(_) => Vec::new(),
+        }
+    }
+
+    #[cfg(test)]
+    fn was_truncated(&self) -> bool {
+        match self {
+            Self::Capped { truncated, .. } => *truncated,
+            Self::Stream(_) => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChildMode {
+    OneShot,
+    Session,
+}
+
+#[derive(Default)]
+pub(crate) struct ChildHooks<'a> {
+    pub(crate) on_primary_exit: Option<&'a mut (dyn FnMut(i32) + Send)>,
+    pub(crate) on_stdout_eof: Option<&'a mut (dyn FnMut() + Send)>,
+    pub(crate) on_stderr_eof: Option<&'a mut (dyn FnMut() + Send)>,
+}
+
+impl ChildHooks<'_> {
+    fn notify_primary_exit(&mut self, code: i32) {
+        if let Some(cb) = self.on_primary_exit.as_mut() {
+            cb(code);
+        }
+    }
+
+    fn notify_pipe_eof(&mut self, is_stdout: bool) {
+        if is_stdout {
+            if let Some(cb) = self.on_stdout_eof.as_mut() {
+                cb();
+            }
+        } else if let Some(cb) = self.on_stderr_eof.as_mut() {
+            cb();
+        }
+    }
+}
+
+pub(crate) struct ChildOutcome {
+    pub(crate) exit_code: i32,
+    pub(crate) reaped_helpers: usize,
+    pub(crate) timed_out: bool,
+}
+
+struct PipeReadSlot {
+    handle: OwnedHandle,
+    overlapped: Box<OVERLAPPED>,
+    buf: Box<[u8; 16 * 1024]>,
+    pending: bool,
+    eof: bool,
+}
+
+// Safe because `overlapped` is heap-allocated and only accessed while owned by a single thread.
+unsafe impl Send for PipeReadSlot {}
+
+impl PipeReadSlot {
+    fn new(handle: OwnedHandle) -> Self {
+        Self {
+            handle,
+            overlapped: Box::new(unsafe { std::mem::zeroed() }),
+            buf: Box::new([0u8; 16 * 1024]),
+            pending: false,
+            eof: false,
+        }
+    }
+
+    fn issue_read(&mut self) -> bool {
+        if self.eof || self.pending {
+            return !self.eof;
+        }
+        unsafe {
+            std::ptr::write_bytes(self.overlapped.as_mut() as *mut OVERLAPPED, 0, 1);
+        }
+        let mut bytes_read: u32 = 0;
+        let ok = unsafe {
+            ReadFile(
+                self.handle.raw(),
+                self.buf.as_mut_ptr(),
+                self.buf.len() as u32,
+                &mut bytes_read,
+                self.overlapped.as_mut() as *mut OVERLAPPED,
+            )
+        };
+        if ok != 0 {
+            // Even when ReadFile completes synchronously, Windows still posts a completion packet
+            // to the bound IOCP (since FILE_SKIP_COMPLETION_PORT_ON_SUCCESS is not set).
+            self.pending = true;
+            true
+        } else {
+            let err = unsafe { GetLastError() };
+            if err == windows_sys::Win32::Foundation::ERROR_IO_PENDING {
+                self.pending = true;
+                true
+            } else {
+                self.eof = true;
+                false
+            }
+        }
+    }
+
+    fn cancel_io(&mut self) {
+        if self.pending && self.handle.is_valid() {
+            unsafe {
+                CancelIoEx(self.handle.raw(), self.overlapped.as_mut() as *mut OVERLAPPED);
+            }
+        }
+    }
+}
+
+impl Drop for PipeReadSlot {
+    fn drop(&mut self) {
+        if self.pending && self.handle.is_valid() {
+            unsafe {
+                CancelIoEx(self.handle.raw(), self.overlapped.as_mut() as *mut OVERLAPPED);
+                let mut transferred: u32 = 0;
+                GetOverlappedResult(
+                    self.handle.raw(),
+                    self.overlapped.as_mut() as *const OVERLAPPED,
+                    &mut transferred,
+                    1,
+                );
+            }
+            self.pending = false;
+            self.eof = true;
+        }
+    }
+}
+
+struct AbortWaitCtx {
+    iocp: HANDLE,
+}
+
+unsafe impl Send for AbortWaitCtx {}
+unsafe impl Sync for AbortWaitCtx {}
+
+unsafe extern "system" fn abort_wait_callback(ctx: *mut c_void, _timed_out: bool) {
+    if !ctx.is_null() {
+        let c = &*(ctx as *const AbortWaitCtx);
+        if !c.iocp.is_null() && c.iocp != INVALID_HANDLE_VALUE {
+            PostQueuedCompletionStatus(c.iocp, 0, IOCP_KEY_ABORT, null());
+        }
+    }
+}
+
+struct AbortWaitGuard {
+    wait_handle: HANDLE,
+    _ctx: Box<AbortWaitCtx>,
+}
+
+impl AbortWaitGuard {
+    fn register(event: &OwnedHandle, iocp: &OwnedHandle) -> Option<Self> {
+        if !event.is_valid() || !iocp.is_valid() {
+            return None;
+        }
+        let ctx = Box::new(AbortWaitCtx { iocp: iocp.raw() });
+        let ctx_ptr = (&*ctx) as *const AbortWaitCtx as *const c_void;
+        let mut wait_handle: HANDLE = null_mut();
+        let ok = unsafe {
+            RegisterWaitForSingleObject(
+                &mut wait_handle,
+                event.raw(),
+                Some(abort_wait_callback),
+                ctx_ptr,
+                INFINITE,
+                WT_EXECUTEONLYONCE,
+            )
+        };
+        if ok == 0 || wait_handle.is_null() {
+            return None;
+        }
+        Some(Self {
+            wait_handle,
+            _ctx: ctx,
+        })
+    }
+}
+
+impl Drop for AbortWaitGuard {
+    fn drop(&mut self) {
+        if !self.wait_handle.is_null() {
+            unsafe {
+                // Wait for any in-flight threadpool callback before `_ctx` or `iocp` can be freed.
+                UnregisterWaitEx(self.wait_handle, INVALID_HANDLE_VALUE);
+            }
+            self.wait_handle = null_mut();
+        }
+    }
+}
+
+/// Unified overlapped named-pipe + Job-IOCP child process driver used by `run_external` and `session.rs`.
+pub(crate) struct ManagedChild {
+    stdout_slot: Option<PipeReadSlot>,
+    stderr_slot: Option<PipeReadSlot>,
+    stdin_write: Option<OwnedHandle>,
+    process: OwnedHandle,
+    job: Arc<OwnedHandle>,
+    iocp: OwnedHandle,
+    pid: u32,
+}
+
+impl ManagedChild {
+    pub(crate) fn spawn(
+        program: &Path,
+        args: &[OsString],
+        cwd: &Path,
+        env: &HashMap<OsString, OsString>,
+    ) -> Result<Self, String> {
+        let (actual_prog, cmdline_w) = resolve_direct_launch(program, args, env)?;
+        Self::spawn_inner(&actual_prog, cmdline_w, cwd, env)
+    }
+
+    pub(crate) fn spawn_cmd_raw(
+        command: &str,
+        cwd: &Path,
+        env: &HashMap<OsString, OsString>,
+    ) -> Result<Self, String> {
+        let (comspec, cmdline_w) = build_cmd_raw_launch(command, env)?;
+        Self::spawn_inner(&comspec, cmdline_w, cwd, env)
+    }
+
+    fn spawn_inner(
+        actual_prog: &Path,
+        cmdline_w: Vec<u16>,
+        cwd: &Path,
+        env: &HashMap<OsString, OsString>,
+    ) -> Result<Self, String> {
+        let iocp_raw = unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, null_mut(), 0, 1) };
+        if iocp_raw.is_null() {
+            return Err(format!(
+                "CreateIoCompletionPort failed: OS error {}",
+                unsafe { GetLastError() }
+            ));
+        }
+        let iocp = OwnedHandle(iocp_raw);
+
+        let job = Arc::new(create_kill_on_close_job()?);
+        let assoc = JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
+            CompletionKey: IOCP_KEY_JOB as *mut c_void,
+            CompletionPort: iocp.raw(),
+        };
+        let assoc_ok = unsafe {
+            SetInformationJobObject(
+                job.raw(),
+                JobObjectAssociateCompletionPortInformation,
+                (&raw const assoc) as *const c_void,
+                std::mem::size_of::<JOBOBJECT_ASSOCIATE_COMPLETION_PORT>() as u32,
+            )
+        };
+        if assoc_ok == 0 {
+            return Err(format!(
+                "SetInformationJobObject(AssociateCompletionPort) failed: OS error {}",
+                unsafe { GetLastError() }
+            ));
+        }
+
+        let (stdin_read, stdin_write) = create_pipe_pair()?;
+        let (stdout_read, stdout_write, _) = create_overlapped_pipe_pair()?;
+        let (stderr_read, stderr_write, _) = create_overlapped_pipe_pair()?;
+
+        if unsafe { CreateIoCompletionPort(stdout_read.raw(), iocp.raw(), IOCP_KEY_STDOUT, 0) }
+            .is_null()
+        {
+            return Err(format!(
+                "CreateIoCompletionPort(stdout) failed: OS error {}",
+                unsafe { GetLastError() }
+            ));
+        }
+        if unsafe { CreateIoCompletionPort(stderr_read.raw(), iocp.raw(), IOCP_KEY_STDERR, 0) }
+            .is_null()
+        {
+            return Err(format!(
+                "CreateIoCompletionPort(stderr) failed: OS error {}",
+                unsafe { GetLastError() }
+            ));
+        }
+
+        let (process, pid) = spawn_into_job_with_stdio(
+            actual_prog,
+            cmdline_w,
+            cwd,
+            env,
+            &job,
+            ChildStdioHandles {
+                stdin_read,
+                stdout_write,
+                stderr_write,
+            },
+        )?;
+
+        Ok(Self {
+            stdout_slot: Some(PipeReadSlot::new(stdout_read)),
+            stderr_slot: Some(PipeReadSlot::new(stderr_read)),
+            stdin_write: Some(stdin_write),
+            process,
+            job,
+            iocp,
+            pid,
+        })
+    }
+
+    pub(crate) fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    pub(crate) fn job(&self) -> &Arc<OwnedHandle> {
+        &self.job
+    }
+
+    pub(crate) fn take_stdin_write(&mut self) -> Option<OwnedHandle> {
+        self.stdin_write.take()
+    }
+
+    pub(crate) fn drive(
+        &mut self,
+        mode: ChildMode,
+        stdout_sink: &mut PipeSink,
+        stderr_sink: &mut PipeSink,
+        deadline: Option<Instant>,
+        abort: (&AtomicBool, Option<&OwnedHandle>),
+        mut hooks: ChildHooks<'_>,
+    ) -> ChildOutcome {
+        let (abort_flag, abort_event) = abort;
+        let mut stdout_slot = self.stdout_slot.take().expect("stdout_slot");
+        let mut stderr_slot = self.stderr_slot.take().expect("stderr_slot");
+
+        if abort_flag.load(Ordering::Acquire) || deadline.is_some_and(|dl| Instant::now() >= dl) {
+            unsafe {
+                TerminateJobObject(self.job.raw(), 124);
+                TerminateProcess(self.process.raw(), 124);
+            }
+            drop(stdout_slot);
+            drop(stderr_slot);
+            return ChildOutcome {
+                exit_code: 124,
+                reaped_helpers: 0,
+                timed_out: true,
+            };
+        }
+
+        let _abort_guard = abort_event.and_then(|ev| AbortWaitGuard::register(ev, &self.iocp));
+
+        if !stdout_slot.issue_read() {
+            hooks.notify_pipe_eof(true);
+        }
+        if !stderr_slot.issue_read() {
+            hooks.notify_pipe_eof(false);
+        }
+
+        let mut primary_exited = false;
+        let mut primary_exit_code: Option<i32> = None;
+        let mut job_zero = false;
+        let mut helper_pids: HashSet<u32> = HashSet::new();
+        let mut reaped_helpers = 0usize;
+        let mut reaped_done = false;
+        let mut timed_out = false;
+        let mut reap_deadline: Option<Instant> = None;
+        let mut zero_fallback_deadline: Option<Instant> = None;
+
+        loop {
+            let pipes_done = stdout_slot.eof && stderr_slot.eof;
+            let proc_done = match mode {
+                ChildMode::OneShot => job_zero,
+                ChildMode::Session => job_zero || (primary_exited && pipes_done),
+            };
+            if pipes_done && proc_done {
+                break;
+            }
+
+            if abort_flag.load(Ordering::Acquire)
+                || deadline.is_some_and(|dl| Instant::now() >= dl)
+            {
+                timed_out = true;
+                break;
+            }
+
+            if mode == ChildMode::OneShot && primary_exited && !job_zero && !reaped_done {
+                if !helper_pids.is_empty() {
+                    let should_reap = pipes_done
+                        || reap_deadline.is_some_and(|rdl| Instant::now() >= rdl);
+                    if should_reap {
+                        reaped_helpers = count_non_console_helpers(&helper_pids);
+                        reaped_done = true;
+                        reap_deadline = None;
+                        unsafe {
+                            TerminateJobObject(self.job.raw(), 1);
+                        }
+                    } else if reap_deadline.is_none() {
+                        reap_deadline = Some(Instant::now() + Duration::from_millis(10));
+                    }
+                } else if zero_fallback_deadline.is_some_and(|zdl| Instant::now() >= zdl) {
+                    reaped_done = true;
+                    zero_fallback_deadline = None;
+                    unsafe {
+                        TerminateJobObject(self.job.raw(), 1);
+                    }
+                } else if zero_fallback_deadline.is_none() {
+                    zero_fallback_deadline = Some(Instant::now() + Duration::from_millis(50));
+                }
+            }
+
+            let next_dl = [deadline, reap_deadline, zero_fallback_deadline]
+                .into_iter()
+                .flatten()
+                .min();
+            let wait_ms = match next_dl {
+                Some(dl) => compute_wait_ms(Some(dl), Instant::now()),
+                None if _abort_guard.is_some() => INFINITE,
+                None => 50,
+            };
+
+            let mut bytes_transferred: u32 = 0;
+            let mut completion_key: usize = 0;
+            let mut lp_overlapped: *mut OVERLAPPED = null_mut();
+            let ok = unsafe {
+                GetQueuedCompletionStatus(
+                    self.iocp.raw(),
+                    &mut bytes_transferred,
+                    &mut completion_key,
+                    &mut lp_overlapped,
+                    wait_ms,
+                )
+            };
+
+            if ok == 0 && lp_overlapped.is_null() {
+                let err = unsafe { GetLastError() };
+                if err == WAIT_TIMEOUT_WIN32 {
+                    continue;
+                }
+                break;
+            }
+
+            match completion_key {
+                IOCP_KEY_ABORT => {
+                    timed_out = true;
+                    break;
+                }
+                IOCP_KEY_JOB => {
+                    let msg = bytes_transferred;
+                    let msg_pid = (lp_overlapped as usize) as u32;
+                    match msg {
+                        JOB_OBJECT_MSG_NEW_PROCESS => {
+                            if msg_pid != 0 && msg_pid != self.pid {
+                                helper_pids.insert(msg_pid);
+                            }
+                        }
+                        JOB_OBJECT_MSG_EXIT_PROCESS | JOB_OBJECT_MSG_ABNORMAL_EXIT_PROCESS => {
+                            if msg_pid == self.pid {
+                                if !primary_exited {
+                                    primary_exited = true;
+                                    let code = read_primary_exit_code(&self.process);
+                                    primary_exit_code = Some(code);
+                                    hooks.notify_primary_exit(code);
+                                }
+                            } else {
+                                helper_pids.remove(&msg_pid);
+                            }
+                        }
+                        JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO => {
+                            job_zero = true;
+                            helper_pids.clear();
+                            reap_deadline = None;
+                            zero_fallback_deadline = None;
+                            if !primary_exited {
+                                primary_exited = true;
+                                let code = read_primary_exit_code(&self.process);
+                                primary_exit_code = Some(code);
+                                hooks.notify_primary_exit(code);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                IOCP_KEY_STDOUT | IOCP_KEY_STDERR => {
+                    let is_stdout = completion_key == IOCP_KEY_STDOUT;
+                    let (slot, sink) = if is_stdout {
+                        (&mut stdout_slot, &mut *stdout_sink)
+                    } else {
+                        (&mut stderr_slot, &mut *stderr_sink)
+                    };
+                    handle_pipe_packet(ok, bytes_transferred, is_stdout, slot, sink, &mut hooks, true);
+                }
+                _ => {}
+            }
+        }
+
+        if timed_out {
+            if !reaped_done {
+                reaped_helpers = count_non_console_helpers(&helper_pids);
+            }
+            unsafe {
+                TerminateJobObject(self.job.raw(), 124);
+                TerminateProcess(self.process.raw(), 124);
+            }
+            stdout_slot.cancel_io();
+            stderr_slot.cancel_io();
+
+            // Bounded drain of cancelled/in-flight completions so OVERLAPPED buffers retire cleanly.
+            let drain_dl = Instant::now() + Duration::from_millis(50);
+            while stdout_slot.pending || stderr_slot.pending {
+                let now = Instant::now();
+                if now >= drain_dl {
+                    break;
+                }
+                let mut bytes_transferred: u32 = 0;
+                let mut completion_key: usize = 0;
+                let mut lp_overlapped: *mut OVERLAPPED = null_mut();
+                let ok = unsafe {
+                    GetQueuedCompletionStatus(
+                        self.iocp.raw(),
+                        &mut bytes_transferred,
+                        &mut completion_key,
+                        &mut lp_overlapped,
+                        compute_wait_ms(Some(drain_dl), now),
+                    )
+                };
+                if ok == 0 && lp_overlapped.is_null() {
+                    break;
+                }
+                if completion_key == IOCP_KEY_STDOUT || completion_key == IOCP_KEY_STDERR {
+                    let is_stdout = completion_key == IOCP_KEY_STDOUT;
+                    let (slot, sink) = if is_stdout {
+                        (&mut stdout_slot, &mut *stdout_sink)
+                    } else {
+                        (&mut stderr_slot, &mut *stderr_sink)
+                    };
+                    handle_pipe_packet(ok, bytes_transferred, is_stdout, slot, sink, &mut hooks, false);
+                }
+            }
+        }
+
+        drop(_abort_guard);
+        drop(stdout_slot);
+        drop(stderr_slot);
+
+        let exit_code = if timed_out {
+            124
+        } else {
+            primary_exit_code.unwrap_or_else(|| read_primary_exit_code(&self.process))
+        };
+
+        ChildOutcome {
+            exit_code,
+            reaped_helpers,
+            timed_out,
+        }
+    }
+}
+
+fn handle_pipe_packet(
+    ok: i32,
+    bytes_transferred: u32,
+    is_stdout: bool,
+    slot: &mut PipeReadSlot,
+    sink: &mut PipeSink,
+    hooks: &mut ChildHooks<'_>,
+    reissue: bool,
+) {
+    slot.pending = false;
+    if ok != 0 {
+        if bytes_transferred == 0 {
+            slot.eof = true;
+            hooks.notify_pipe_eof(is_stdout);
+        } else {
+            let n = (bytes_transferred as usize).min(slot.buf.len());
+            sink.push(&slot.buf[..n]);
+            if reissue {
+                if !slot.issue_read() {
+                    hooks.notify_pipe_eof(is_stdout);
+                }
+            } else {
+                slot.eof = true;
+                hooks.notify_pipe_eof(is_stdout);
+            }
+        }
+    } else {
+        if bytes_transferred > 0 {
+            let n = (bytes_transferred as usize).min(slot.buf.len());
+            sink.push(&slot.buf[..n]);
+        }
+        slot.eof = true;
+        hooks.notify_pipe_eof(is_stdout);
+    }
+}
+
+fn read_primary_exit_code(process: &OwnedHandle) -> i32 {
+    if !process.is_valid() {
+        return 1;
+    }
+    unsafe {
+        // Ensure kernel process object teardown has finalized exit code (avoids STILL_ACTIVE race).
+        WaitForSingleObject(process.raw(), 50);
+        let mut raw_code: u32 = 1;
+        GetExitCodeProcess(process.raw(), &mut raw_code);
+        raw_code as i32
+    }
+}
+
+fn is_console_host_pid(pid: u32) -> bool {
+    let h_raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if h_raw.is_null() {
+        return false;
+    }
+    let proc_h = OwnedHandle(h_raw);
+    let mut exit_code: u32 = 0;
+    if unsafe { GetExitCodeProcess(proc_h.raw(), &mut exit_code) } == 0
+        || exit_code != STILL_ACTIVE as u32
+    {
+        return true; // Already exited; don't count as a surviving helper.
+    }
+    let mut img_buf = [0u16; 260];
+    let mut img_len = img_buf.len() as u32;
+    if unsafe { QueryFullProcessImageNameW(proc_h.raw(), 0, img_buf.as_mut_ptr(), &mut img_len) }
+        != 0
+    {
+        let full = OsString::from_wide(&img_buf[..img_len as usize]);
+        let base = Path::new(&full)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.to_ascii_lowercase())
+            .unwrap_or_default();
+        if base == "conhost.exe" || base == "openconsole.exe" {
+            return true;
+        }
+    }
+    false
+}
+
+fn count_non_console_helpers(helper_pids: &HashSet<u32>) -> usize {
+    helper_pids
+        .iter()
+        .filter(|&&pid| !is_console_host_pid(pid))
+        .count()
+}
+
 /// Reads bytes from a Win32 pipe handle up to `MAX_PIPE_CAPTURE_BYTES`, draining any excess until EOF.
+#[allow(dead_code)]
 pub fn read_pipe_to_end(handle: OwnedHandle) -> Vec<u8> {
     read_pipe_to_end_with_cap(handle, MAX_PIPE_CAPTURE_BYTES)
 }
@@ -918,84 +1770,8 @@ pub fn write_all_handle(handle: &OwnedHandle, mut data: &[u8]) -> Result<(), Str
     Ok(())
 }
 
-/// Counts surviving user helper processes inside the Job Object whose PID != `primary_pid`
-/// (excluding processes that have already exited and Windows console hosts like `conhost.exe`).
-fn count_surviving_helpers(job: &OwnedHandle, primary_pid: u32) -> usize {
-    let mut cap = 64usize;
-    let mut buf: Vec<usize>;
-    loop {
-        let buf_bytes = std::mem::size_of::<JOBOBJECT_BASIC_PROCESS_ID_LIST>()
-            + cap * std::mem::size_of::<usize>();
-        let words = buf_bytes.div_ceil(std::mem::size_of::<usize>());
-        buf = vec![0usize; words];
-        let mut returned: u32 = 0;
-        let ok = unsafe {
-            QueryInformationJobObject(
-                job.raw(),
-                JobObjectBasicProcessIdList,
-                buf.as_mut_ptr() as *mut c_void,
-                (words * std::mem::size_of::<usize>()) as u32,
-                &mut returned,
-            )
-        };
-        if ok != 0 {
-            break;
-        }
-        let err = unsafe { GetLastError() };
-        if err == ERROR_MORE_DATA && cap < 8192 {
-            cap *= 2;
-            continue;
-        }
-        return 0;
-    }
-
-    let total_bytes = buf.len() * std::mem::size_of::<usize>();
-    if total_bytes < std::mem::size_of::<JOBOBJECT_BASIC_PROCESS_ID_LIST>() {
-        return 0;
-    }
-    let header_ptr = buf.as_ptr() as *const JOBOBJECT_BASIC_PROCESS_ID_LIST;
-    let count = unsafe { std::ptr::read_unaligned(std::ptr::addr_of!((*header_ptr).NumberOfProcessIdsInList)) } as usize;
-    let list_base = unsafe { std::ptr::addr_of!((*header_ptr).ProcessIdList) as usize };
-    let buf_end = (buf.as_ptr() as usize) + total_bytes;
-    let max_entries = buf_end.saturating_sub(list_base) / std::mem::size_of::<usize>();
-    let safe_count = count.min(max_entries);
-    let pids_ptr = list_base as *const usize;
-    let mut helpers = 0usize;
-    for idx in 0..safe_count {
-        let pid = unsafe { std::ptr::read_unaligned(pids_ptr.add(idx)) };
-        if pid == 0 || pid == primary_pid as usize {
-            continue;
-        }
-        let h_raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid as u32) };
-        if h_raw.is_null() {
-            continue;
-        }
-        let proc_h = OwnedHandle(h_raw);
-        let mut exit_code: u32 = 0;
-        let got_code = unsafe { GetExitCodeProcess(proc_h.raw(), &mut exit_code) };
-        if got_code == 0 || exit_code != STILL_ACTIVE as u32 {
-            continue;
-        }
-        let mut img_buf = [0u16; 260];
-        let mut img_len = img_buf.len() as u32;
-        if unsafe { QueryFullProcessImageNameW(proc_h.raw(), 0, img_buf.as_mut_ptr(), &mut img_len) } != 0 {
-            let full = OsString::from_wide(&img_buf[..img_len as usize]);
-            let base = Path::new(&full)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(|n| n.to_ascii_lowercase())
-                .unwrap_or_default();
-            if base == "conhost.exe" || base == "openconsole.exe" {
-                continue;
-            }
-        }
-        helpers += 1;
-    }
-    helpers
-}
-
-/// Runs an external Windows executable with strict pipe isolation, a Job Object,
-/// and the 150ms anti-hang orphan-pipe watchdog.
+/// Runs an external Windows executable with overlapped named-pipe isolation, a Job-associated IOCP,
+/// and deterministic `JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO` draining.
 #[allow(clippy::too_many_arguments)]
 pub fn run_external<R: Read + Send + 'static>(
     program: &Path,
@@ -1007,6 +1783,31 @@ pub fn run_external<R: Read + Send + 'static>(
     abort_flag: &AtomicBool,
     abort_event: Option<&OwnedHandle>,
 ) -> Result<ExternalResult, String> {
+    run_external_with_cap(
+        program,
+        args,
+        cwd,
+        env,
+        stdin_reader,
+        deadline,
+        abort_flag,
+        abort_event,
+        MAX_PIPE_CAPTURE_BYTES,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_external_with_cap<R: Read + Send + 'static>(
+    program: &Path,
+    args: &[OsString],
+    cwd: &Path,
+    env: &HashMap<OsString, OsString>,
+    stdin_reader: Option<R>,
+    deadline: Option<Instant>,
+    abort_flag: &AtomicBool,
+    abort_event: Option<&OwnedHandle>,
+    max_pipe_bytes: usize,
+) -> Result<ExternalResult, String> {
     if abort_flag.load(Ordering::Relaxed) || deadline.is_some_and(|dl| Instant::now() >= dl) {
         return Ok(ExternalResult {
             stdout: Vec::new(),
@@ -1016,35 +1817,9 @@ pub fn run_external<R: Read + Send + 'static>(
             timed_out: true,
         });
     }
-    let mut spawned = spawn_isolated(program, args, cwd, env)?;
 
-    let eof_state = Arc::new((Mutex::new((false, false)), Condvar::new()));
-
-    let stdout_handle = spawned.stdout_read.take().expect("stdout_read");
-    let stderr_handle = spawned.stderr_read.take().expect("stderr_read");
-    let stdin_handle = spawned.stdin_write.take().expect("stdin_write");
-
-    let eof_out = eof_state.clone();
-    let stdout_thread = thread::spawn(move || {
-        let data = read_pipe_to_end(stdout_handle);
-        let (lock, cvar) = &*eof_out;
-        if let Ok(mut guard) = lock.lock() {
-            guard.0 = true;
-            cvar.notify_all();
-        }
-        data
-    });
-
-    let eof_err = eof_state.clone();
-    let stderr_thread = thread::spawn(move || {
-        let data = read_pipe_to_end(stderr_handle);
-        let (lock, cvar) = &*eof_err;
-        if let Ok(mut guard) = lock.lock() {
-            guard.1 = true;
-            cvar.notify_all();
-        }
-        data
-    });
+    let mut child = ManagedChild::spawn(program, args, cwd, env)?;
+    let stdin_handle = child.take_stdin_write().expect("stdin_write");
 
     let stdin_thread = match stdin_reader {
         Some(mut reader) => Some(thread::spawn(move || {
@@ -1067,88 +1842,28 @@ pub fn run_external<R: Read + Send + 'static>(
         }
     };
 
-    // Wait for primary PID exit, deadline, or abort event with zero polling.
-    let mut timed_out = false;
-    let wait_ms = compute_wait_ms(deadline, Instant::now());
+    let mut stdout_sink = PipeSink::capped(max_pipe_bytes);
+    let mut stderr_sink = PipeSink::capped(max_pipe_bytes);
+    let outcome = child.drive(
+        ChildMode::OneShot,
+        &mut stdout_sink,
+        &mut stderr_sink,
+        deadline,
+        (abort_flag, abort_event),
+        ChildHooks::default(),
+    );
 
-    if wait_ms == 0 || abort_flag.load(Ordering::Relaxed) {
-        timed_out = true;
-    } else if let Some(ev) = abort_event.filter(|h| h.is_valid()) {
-        let handles = [spawned.process.raw(), ev.raw()];
-        let status = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, wait_ms) };
-        if status == WAIT_TIMEOUT_WIN32 || status == WAIT_OBJECT_0 + 1 {
-            timed_out = true;
-        } else if status == WAIT_FAILED || abort_flag.load(Ordering::Relaxed) {
-            timed_out = abort_flag.load(Ordering::Relaxed);
-        }
-    } else {
-        let status = unsafe { WaitForSingleObject(spawned.process.raw(), wait_ms) };
-        if status == WAIT_TIMEOUT_WIN32 || (status != WAIT_OBJECT_0 && abort_flag.load(Ordering::Relaxed)) {
-            timed_out = true;
-        }
-    }
-
-    let mut reaped_helpers = 0usize;
-    let exit_code: i32;
-
-    if timed_out {
-        reaped_helpers = count_surviving_helpers(&spawned.job, spawned.pid);
-        unsafe {
-            TerminateJobObject(spawned.job.raw(), 124);
-            TerminateProcess(spawned.process.raw(), 124);
-        }
-        exit_code = 124;
-    } else {
-        let mut raw_code: u32 = 1;
-        unsafe {
-            GetExitCodeProcess(spawned.process.raw(), &mut raw_code);
-        }
-        exit_code = raw_code as i32;
-
-        // Wait up to 150ms for both stdout and stderr pipes to hit EOF cleanly.
-        let (lock, cvar) = &*eof_state;
-        let mut guard = lock.lock().unwrap();
-        let drain_deadline = Instant::now() + Duration::from_millis(ORPHAN_DRAIN_MS);
-        while !(guard.0 && guard.1) {
-            let now = Instant::now();
-            if now >= drain_deadline {
-                break;
-            }
-            let (new_guard, wait_res) = cvar
-                .wait_timeout(guard, drain_deadline.duration_since(now))
-                .unwrap();
-            guard = new_guard;
-            if wait_res.timed_out() {
-                break;
-            }
-        }
-        let pipes_closed = guard.0 && guard.1;
-        drop(guard);
-
-        let surviving = count_surviving_helpers(&spawned.job, spawned.pid);
-        if !pipes_closed || surviving > 0 {
-            reaped_helpers = surviving;
-            unsafe {
-                TerminateJobObject(spawned.job.raw(), 1);
-            }
-        }
-    }
-
-    // Dropping job triggers JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE and closes any remaining child handles.
-    drop(spawned.job);
-    drop(spawned.process);
-
-    let stdout = stdout_thread.join().unwrap_or_default();
-    let stderr = stderr_thread.join().unwrap_or_default();
+    // Dropping child triggers JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE and closes any remaining handles.
+    drop(child);
     // Detach stdin_thread so an unclosed upstream pipe never deadlocks after child exit/timeout.
     drop(stdin_thread);
 
     Ok(ExternalResult {
-        stdout,
-        stderr,
-        exit_code,
-        reaped_helpers,
-        timed_out,
+        stdout: stdout_sink.take_bytes(),
+        stderr: stderr_sink.take_bytes(),
+        exit_code: outcome.exit_code,
+        reaped_helpers: outcome.reaped_helpers,
+        timed_out: outcome.timed_out,
     })
 }
 
@@ -1198,7 +1913,8 @@ pub fn terminate_job(job: &OwnedHandle, exit_code: u32) {
     }
 }
 
-/// Waits indefinitely on a process handle and returns its exit code (used by `session.rs`).
+/// Waits indefinitely on a process handle and returns its exit code (compat helper).
+#[allow(dead_code)]
 pub fn wait_process_exit(process: &OwnedHandle) -> i32 {
     if !process.is_valid() {
         return 1;
@@ -1411,5 +2127,211 @@ mod tests {
         assert_eq!(w_shadowed, dir1.join("widget.cmd"));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn overlapped_named_pipe_is_unique_and_single_instance() {
+        let (s1, c1, name1) = create_overlapped_pipe_pair().unwrap();
+        let (s2, c2, name2) = create_overlapped_pipe_pair().unwrap();
+        assert!(name1.starts_with(r"\\.\pipe\fastsh-"));
+        assert!(name2.starts_with(r"\\.\pipe\fastsh-"));
+        assert_ne!(name1, name2);
+
+        // nMaxInstances = 1: a second CreateFileW on pipe 1 must fail while instance 1 is connected.
+        let pipe1_w = to_wide_null(OsStr::new(&name1));
+        let second = unsafe {
+            CreateFileW(
+                pipe1_w.as_ptr(),
+                GENERIC_WRITE,
+                0,
+                null(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                null_mut(),
+            )
+        };
+        assert_eq!(second, INVALID_HANDLE_VALUE);
+        drop(c1);
+        drop(s1);
+        drop(c2);
+        drop(s2);
+    }
+
+    #[test]
+    fn managed_child_fast_exit_captures_large_output_completely_without_truncation() {
+        let comspec = resolve_comspec(&cached_process_env());
+        let env = cached_process_env();
+        let abort = AtomicBool::new(false);
+        let cwd = std::env::temp_dir();
+
+        // Print 1500 lines (>100KB total across stdout + stderr) and exit immediately.
+        let cmd = "for /L %i in (1,1,1500) do @(echo OUT_%i_0123456789ABCDEF0123456789ABCDEF & echo ERR_%i_0123456789ABCDEF 1>&2)";
+        let res = run_external::<std::io::Empty>(
+            &comspec,
+            &[
+                OsString::from("/d"),
+                OsString::from("/c"),
+                OsString::from(cmd),
+            ],
+            &cwd,
+            &env,
+            None,
+            Some(Instant::now() + Duration::from_secs(10)),
+            &abort,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(res.exit_code, 0);
+        assert!(!res.timed_out);
+        assert_eq!(res.reaped_helpers, 0);
+        let stdout = String::from_utf8_lossy(&res.stdout);
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert!(stdout.contains("OUT_1_0123456789ABCDEF"));
+        assert!(
+            stdout.contains("OUT_1500_0123456789ABCDEF"),
+            "missing tail stdout line (len={})",
+            res.stdout.len()
+        );
+        assert!(stderr.contains("ERR_1_0123456789ABCDEF"));
+        assert!(
+            stderr.contains("ERR_1500_0123456789ABCDEF"),
+            "missing tail stderr line (len={})",
+            res.stderr.len()
+        );
+    }
+
+    #[test]
+    fn managed_child_pipe_sink_capped_drains_noisy_child_cleanly() {
+        let comspec = resolve_comspec(&cached_process_env());
+        let env = cached_process_env();
+        let abort = AtomicBool::new(false);
+        let cwd = std::env::temp_dir();
+
+        let cmd = "for /L %i in (1,1,1000) do @(echo NOISY_OUT_%i_0123456789ABCDEF0123456789ABCDEF & echo NOISY_ERR_%i_0123456789ABCDEF0123456789ABCDEF 1>&2)";
+        let res = run_external_with_cap::<std::io::Empty>(
+            &comspec,
+            &[
+                OsString::from("/d"),
+                OsString::from("/c"),
+                OsString::from(cmd),
+            ],
+            &cwd,
+            &env,
+            None,
+            Some(Instant::now() + Duration::from_secs(10)),
+            &abort,
+            None,
+            2048,
+        )
+        .unwrap();
+
+        assert_eq!(res.exit_code, 0);
+        assert!(!res.timed_out);
+        assert_eq!(res.stdout.len(), 2048);
+        assert_eq!(res.stderr.len(), 2048);
+
+        let mut sink = PipeSink::capped(8);
+        sink.push(b"12345");
+        assert!(!sink.was_truncated());
+        sink.push(b"67890");
+        assert!(sink.was_truncated());
+        assert_eq!(sink.take_bytes(), b"12345678");
+    }
+
+    #[test]
+    fn managed_child_timeout_and_abort_event_cancel_cleanly() {
+        let comspec = resolve_comspec(&cached_process_env());
+        let env = cached_process_env();
+        let cwd = std::env::temp_dir();
+
+        // 1. Deadline timeout cancels pending overlapped I/O via CancelIoEx and kills job.
+        let abort1 = AtomicBool::new(false);
+        let t0 = Instant::now();
+        let res1 = run_external::<std::io::Empty>(
+            &comspec,
+            &[
+                OsString::from("/d"),
+                OsString::from("/c"),
+                OsString::from("ping -n 10 127.0.0.1 >nul"),
+            ],
+            &cwd,
+            &env,
+            None,
+            Some(Instant::now() + Duration::from_millis(80)),
+            &abort1,
+            None,
+        )
+        .unwrap();
+        assert!(res1.timed_out);
+        assert_eq!(res1.exit_code, 124);
+        assert!(t0.elapsed() < Duration::from_secs(2), "timeout took {:?}", t0.elapsed());
+
+        // 2. abort_event wakes IOCP loop immediately with deadline = None.
+        let abort2 = Arc::new(AtomicBool::new(false));
+        let abort_ev = Arc::new(create_manual_reset_event().unwrap());
+        let abort2_t = abort2.clone();
+        let abort_ev_t = abort_ev.clone();
+        let trigger = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(60));
+            abort2_t.store(true, Ordering::Release);
+            signal_event(&abort_ev_t);
+        });
+        let t1 = Instant::now();
+        let res2 = run_external::<std::io::Empty>(
+            &comspec,
+            &[
+                OsString::from("/d"),
+                OsString::from("/c"),
+                OsString::from("ping -n 10 127.0.0.1 >nul"),
+            ],
+            &cwd,
+            &env,
+            None,
+            None,
+            &abort2,
+            Some(&abort_ev),
+        )
+        .unwrap();
+        trigger.join().unwrap();
+        assert!(res2.timed_out);
+        assert_eq!(res2.exit_code, 124);
+        assert!(t1.elapsed() < Duration::from_secs(2), "abort took {:?}", t1.elapsed());
+    }
+
+    #[test]
+    fn managed_child_reaps_orphan_helper_via_job_iocp() {
+        let comspec = resolve_comspec(&cached_process_env());
+        let env = cached_process_env();
+        let abort = AtomicBool::new(false);
+        let cwd = std::env::temp_dir();
+
+        let t0 = Instant::now();
+        let res = run_external::<std::io::Empty>(
+            &comspec,
+            &[
+                OsString::from("/d"),
+                OsString::from("/c"),
+                OsString::from("start /b ping -n 10 127.0.0.1 >nul & echo PRIMARY_OK"),
+            ],
+            &cwd,
+            &env,
+            None,
+            Some(Instant::now() + Duration::from_secs(5)),
+            &abort,
+            None,
+        )
+        .unwrap();
+
+        let stdout = String::from_utf8_lossy(&res.stdout);
+        assert_eq!(res.exit_code, 0);
+        assert!(!res.timed_out);
+        assert!(stdout.contains("PRIMARY_OK"), "got stdout: {stdout:?}");
+        assert!(
+            res.reaped_helpers >= 1,
+            "expected >=1 reaped helper, got {}",
+            res.reaped_helpers
+        );
+        assert!(t0.elapsed() < Duration::from_secs(2), "orphan reap took {:?}", t0.elapsed());
     }
 }
