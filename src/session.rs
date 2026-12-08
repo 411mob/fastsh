@@ -2,7 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, WaitTimeoutResult};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -10,10 +10,9 @@ use std::time::{Duration, Instant};
 use deno_task_shell::parser::{self, CommandInner, PipelineInner, Sequence, Word, WordPart};
 use grep_matcher::Matcher;
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
-use windows_sys::Win32::Storage::FileSystem::ReadFile;
 
 use crate::output;
-use crate::runner_win::{self, OwnedHandle};
+use crate::runner_win::{self, ChildHooks, ChildMode, ManagedChild, OwnedHandle, PipeSink};
 use crate::shell::{self, BatchJob};
 use crate::workspace_cache;
 
@@ -92,10 +91,12 @@ impl SessionOutputState {
 
 struct Session {
     pid: u32,
-    job: OwnedHandle,
+    job: Arc<OwnedHandle>,
     stdin_write: Arc<Mutex<Option<OwnedHandle>>>,
     shared: Arc<(Mutex<SessionOutputState>, Condvar)>,
-    threads: Vec<JoinHandle<()>>,
+    abort_flag: Arc<AtomicBool>,
+    shutdown_event: Arc<OwnedHandle>,
+    pump_thread: Option<JoinHandle<()>>,
 }
 
 type SessionSnapshotRow = (String, u32, Arc<(Mutex<SessionOutputState>, Condvar)>);
@@ -114,12 +115,15 @@ impl Default for SessionManager {
 }
 
 fn shutdown_session(mut sess: Session) {
+    // Terminate job BEFORE taking stdin_write so any blocked WriteFile unblocks with ERROR_BROKEN_PIPE.
     runner_win::terminate_job(&sess.job, 1);
+    sess.abort_flag.store(true, Ordering::Release);
+    runner_win::signal_event(&sess.shutdown_event);
     drop(lock_unpoisoned(&sess.stdin_write).take());
-    drop(sess.job);
-    for handle in sess.threads.drain(..) {
+    if let Some(handle) = sess.pump_thread.take() {
         let _ = handle.join();
     }
+    drop(sess.job);
 }
 
 fn is_loopback_port_listening(port: u16, probe_timeout: Duration) -> bool {
@@ -287,19 +291,19 @@ impl SessionManager {
         let env = runner_win::cached_process_env();
         let launch = resolve_session_command(cmd, &resolved_cwd, &env)?;
 
-        let mut spawned = match launch {
+        let mut child = match launch {
             SessionLaunch::Direct(program, args) => {
-                runner_win::spawn_isolated(&program, &args, &resolved_cwd, &env)?
+                ManagedChild::spawn(&program, &args, &resolved_cwd, &env)?
             }
             SessionLaunch::CmdRaw(raw_cmd) => {
-                runner_win::spawn_cmd_raw(&raw_cmd, &resolved_cwd, &env)?
+                ManagedChild::spawn_cmd_raw(&raw_cmd, &resolved_cwd, &env)?
             }
         };
-        let pid = spawned.pid;
-        let stdout_h = spawned.stdout_read.take().expect("stdout_read");
-        let stderr_h = spawned.stderr_read.take().expect("stderr_read");
-        let stdin_h = spawned.stdin_write.take().expect("stdin_write");
-        let process_h = spawned.process;
+        let pid = child.pid();
+        let job = child.job().clone();
+        let stdin_h = child.take_stdin_write().expect("stdin_write");
+        let abort_flag = Arc::new(AtomicBool::new(false));
+        let shutdown_event = Arc::new(runner_win::create_manual_reset_event()?);
 
         let shared = Arc::new((
             Mutex::new(SessionOutputState {
@@ -313,28 +317,95 @@ impl SessionManager {
             Condvar::new(),
         ));
 
-        let out_thread = spawn_session_reader(stdout_h, shared.clone(), true);
-        let err_thread = spawn_session_reader(stderr_h, shared.clone(), false);
-        let shared_wait = shared.clone();
-        let watch_thread = thread::spawn(move || {
-            let code = runner_win::wait_process_exit(&process_h);
-            let (lock, cvar) = &*shared_wait;
+        let shared_pump = shared.clone();
+        let abort_pump = abort_flag.clone();
+        let event_pump = shutdown_event.clone();
+        let pump_thread = thread::spawn(move || {
+            let mut stdout_sink = PipeSink::stream({
+                let sh = shared_pump.clone();
+                move |chunk: &[u8]| {
+                    let (lock, cvar) = &*sh;
+                    let mut guard = lock_unpoisoned(lock);
+                    guard.push_bytes(chunk);
+                    cvar.notify_all();
+                }
+            });
+            let mut stderr_sink = PipeSink::stream({
+                let sh = shared_pump.clone();
+                move |chunk: &[u8]| {
+                    let (lock, cvar) = &*sh;
+                    let mut guard = lock_unpoisoned(lock);
+                    guard.push_bytes(chunk);
+                    cvar.notify_all();
+                }
+            });
+            let mut on_exit = {
+                let sh = shared_pump.clone();
+                move |code: i32| {
+                    let (lock, cvar) = &*sh;
+                    let mut guard = lock_unpoisoned(lock);
+                    guard.exited = true;
+                    guard.exit_code = Some(code);
+                    guard.generation = guard.generation.wrapping_add(1);
+                    cvar.notify_all();
+                }
+            };
+            let mut on_stdout_eof = {
+                let sh = shared_pump.clone();
+                move || {
+                    let (lock, cvar) = &*sh;
+                    let mut guard = lock_unpoisoned(lock);
+                    guard.stdout_eof = true;
+                    guard.generation = guard.generation.wrapping_add(1);
+                    cvar.notify_all();
+                }
+            };
+            let mut on_stderr_eof = {
+                let sh = shared_pump.clone();
+                move || {
+                    let (lock, cvar) = &*sh;
+                    let mut guard = lock_unpoisoned(lock);
+                    guard.stderr_eof = true;
+                    guard.generation = guard.generation.wrapping_add(1);
+                    cvar.notify_all();
+                }
+            };
+
+            let outcome = child.drive(
+                ChildMode::Session,
+                &mut stdout_sink,
+                &mut stderr_sink,
+                None,
+                (&abort_pump, Some(&event_pump)),
+                ChildHooks {
+                    on_primary_exit: Some(&mut on_exit),
+                    on_stdout_eof: Some(&mut on_stdout_eof),
+                    on_stderr_eof: Some(&mut on_stderr_eof),
+                },
+            );
+            drop(child);
+
+            let (lock, cvar) = &*shared_pump;
             let mut guard = lock_unpoisoned(lock);
-            guard.exited = true;
-            guard.exit_code = Some(code);
+            if !guard.exited {
+                guard.exited = true;
+                guard.exit_code = Some(outcome.exit_code);
+            }
+            guard.stdout_eof = true;
+            guard.stderr_eof = true;
             guard.generation = guard.generation.wrapping_add(1);
             cvar.notify_all();
-            drop(guard);
-            drop(process_h);
         });
 
         let id = format!("s{}", self.next_id.fetch_add(1, Ordering::Relaxed));
         let session = Session {
             pid,
-            job: spawned.job,
+            job,
             stdin_write: Arc::new(Mutex::new(Some(stdin_h))),
             shared: shared.clone(),
-            threads: vec![out_thread, err_thread, watch_thread],
+            abort_flag,
+            shutdown_event,
+            pump_thread: Some(pump_thread),
         };
 
         // Register session BEFORE `wait_for` so concurrent list/drop/capacity checks see it.
@@ -537,7 +608,7 @@ impl SessionManager {
 
     pub fn kill(&self, id: &str) -> Result<String, String> {
         let t0 = Instant::now();
-        let mut sess = {
+        let sess = {
             let mut guard = lock_unpoisoned(&self.sessions);
             guard
                 .remove(id)
@@ -545,18 +616,11 @@ impl SessionManager {
         };
 
         let pid = sess.pid;
-        // Terminate the job before taking stdin_write so any blocked WriteFile unblocks with ERROR_BROKEN_PIPE.
-        runner_win::terminate_job(&sess.job, 1);
-        drop(lock_unpoisoned(&sess.stdin_write).take());
-        drop(sess.job);
-
-        // Wait for reader/watcher threads to flush final bytes and exit
-        for handle in sess.threads.drain(..) {
-            let _ = handle.join();
-        }
+        let shared = sess.shared.clone();
+        shutdown_session(sess);
 
         let tail = {
-            let (lock, _) = &*sess.shared;
+            let (lock, _) = &*shared;
             let mut guard = lock_unpoisoned(lock);
             guard.drain_string()
         };
@@ -769,47 +833,6 @@ impl Drop for SessionManager {
             shutdown_session(sess);
         }
     }
-}
-
-fn spawn_session_reader(
-    handle: OwnedHandle,
-    shared: Arc<(Mutex<SessionOutputState>, Condvar)>,
-    is_stdout: bool,
-) -> JoinHandle<()> {
-    thread::spawn(move || {
-        let mut buf = [0u8; 8192];
-        loop {
-            let mut read_bytes: u32 = 0;
-            let ok = unsafe {
-                ReadFile(
-                    handle.raw(),
-                    buf.as_mut_ptr(),
-                    buf.len() as u32,
-                    &mut read_bytes,
-                    std::ptr::null_mut(),
-                )
-            };
-            if ok == 0 || read_bytes == 0 {
-                break;
-            }
-            let (lock, cvar) = &*shared;
-            if let Ok(mut guard) = lock.lock() {
-                guard.push_bytes(&buf[..read_bytes as usize]);
-                cvar.notify_all();
-            }
-        }
-        let (lock, cvar) = &*shared;
-        if let Ok(mut guard) = lock.lock() {
-            if is_stdout {
-                guard.stdout_eof = true;
-            } else {
-                guard.stderr_eof = true;
-            }
-            guard.generation = guard.generation.wrapping_add(1);
-            cvar.notify_all();
-        }
-        drop(handle);
-    })
 }
 
 fn resolve_session_command(
@@ -1189,5 +1212,55 @@ mod tests {
         assert!(mgr.sessions.is_poisoned());
         // Dropping mgr must terminate child job via lock_unpoisoned without panicking.
         drop(mgr);
+    }
+
+    #[test]
+    fn session_streams_stdout_and_stderr_and_records_fast_exit_via_managed_child() {
+        let mgr = SessionManager::new();
+        let mut combined = mgr
+            .start_with_root_opts(
+                "cmd /c \"echo SESS_OUT & echo SESS_ERR 1>&2 & exit 3\"",
+                None,
+                None,
+                None,
+                Some(1500),
+            )
+            .unwrap();
+        let id = combined.split_whitespace().nth(1).unwrap().to_string();
+        let dl = Instant::now() + Duration::from_secs(3);
+        while !combined.contains("exited 3") && Instant::now() < dl {
+            let chunk = mgr.read_opts(&id, Some(500), None, None).unwrap();
+            combined.push('\n');
+            combined.push_str(&chunk);
+        }
+        assert!(combined.contains("SESS_OUT"), "missing stdout: {combined:?}");
+        assert!(combined.contains("SESS_ERR"), "missing stderr: {combined:?}");
+        assert!(combined.contains("exited 3"), "expected exited 3: {combined:?}");
+        let listed = mgr.list().unwrap();
+        assert!(listed.contains("exited 3"), "list missing exited 3: {listed:?}");
+    }
+
+    #[test]
+    fn session_interactive_write_and_read_roundtrip() {
+        let mgr = SessionManager::new();
+        let started = mgr
+            .start_with_root_opts("cmd /q", None, None, None, Some(150))
+            .unwrap();
+        let id = started.split_whitespace().nth(1).unwrap().to_string();
+
+        let echoed = mgr
+            .write_opts(
+                &id,
+                "echo PING_ROUNDTRIP\r\n",
+                Some(2000),
+                Some("PING_ROUNDTRIP"),
+                Some(2000),
+            )
+            .unwrap();
+        assert!(echoed.contains("PING_ROUNDTRIP"), "got: {echoed:?}");
+        assert!(!echoed.contains("wait_for timed out"), "got: {echoed:?}");
+
+        let killed = mgr.kill(&id).unwrap();
+        assert!(killed.contains("killed"), "got: {killed:?}");
     }
 }
