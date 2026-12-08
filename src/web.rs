@@ -4,6 +4,7 @@ use std::fs;
 use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -31,6 +32,12 @@ const DEFAULT_TOTAL_TIMEOUT_MS: u64 = 8_000;
 const MAX_MEM_CACHE_ENTRIES: usize = 64;
 const MAX_DOM_DEPTH: usize = 64;
 const MAX_BOUNDED_HTML_BYTES: usize = 4 * 1024 * 1024;
+const WEB_CACHE_GC_TTL_SECS: u64 = 24 * 3600;
+const WEB_CACHE_MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+const WEB_CACHE_GC_SCAN_CAP: usize = 4096;
+
+static WEB_CACHE_GC_SEQ: AtomicU64 = AtomicU64::new(0);
+static WEB_CACHE_LAST_GC_SECS: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone)]
 struct MemCacheEntry {
@@ -361,7 +368,7 @@ fn write_cache(
 
     insert_mem_cache(
         rt,
-        key,
+        key.clone(),
         MemCacheEntry {
             ts: now,
             original_bytes,
@@ -397,7 +404,134 @@ fn write_cache(
     if legacy_path.exists() {
         let _ = fs::remove_file(&legacy_path);
     }
+    maybe_gc_web_cache(&rt.cache_dir, now, Some(&key));
     body_path
+}
+
+fn maybe_gc_web_cache(cache_dir: &Path, now_secs: u64, skip_key: Option<&str>) {
+    let seq = WEB_CACHE_GC_SEQ.fetch_add(1, Ordering::Relaxed);
+    let last = WEB_CACHE_LAST_GC_SECS.load(Ordering::Relaxed);
+    if seq == 0 || seq.is_multiple_of(32) || now_secs.saturating_sub(last) >= 300 {
+        WEB_CACHE_LAST_GC_SECS.store(now_secs, Ordering::Relaxed);
+        gc_web_cache_with_limits(
+            cache_dir,
+            now_secs,
+            WEB_CACHE_GC_TTL_SECS,
+            WEB_CACHE_MAX_TOTAL_BYTES,
+            skip_key,
+        );
+    }
+}
+
+fn gc_web_cache_with_limits(
+    cache_dir: &Path,
+    now_secs: u64,
+    ttl_secs: u64,
+    max_total_bytes: u64,
+    skip_key: Option<&str>,
+) {
+    struct KeyEntry {
+        has_meta: bool,
+        has_txt: bool,
+        bytes: u64,
+        mtime_secs: u64,
+        paths: Vec<PathBuf>,
+    }
+
+    let Ok(read_dir) = fs::read_dir(cache_dir) else {
+        return;
+    };
+
+    let mut groups: HashMap<String, KeyEntry> = HashMap::new();
+    for entry in read_dir.take(WEB_CACHE_GC_SCAN_CAP).flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let mtime_secs = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(now_secs);
+
+        if name.ends_with(".cache") {
+            let key = name.trim_end_matches(".cache");
+            if skip_key != Some(key) {
+                let _ = fs::remove_file(&path);
+            }
+            continue;
+        }
+        if name.contains(".tmp.") {
+            if now_secs.saturating_sub(mtime_secs) > ttl_secs.min(3600) {
+                let _ = fs::remove_file(&path);
+            }
+            continue;
+        }
+
+        let (key, is_meta, is_txt) = if let Some(k) = name.strip_suffix(".meta.json") {
+            (k, true, false)
+        } else if let Some(k) = name.strip_suffix(".txt") {
+            (k, false, true)
+        } else {
+            continue;
+        };
+        if key.is_empty() {
+            continue;
+        }
+
+        let grp = groups.entry(key.to_string()).or_insert_with(|| KeyEntry {
+            has_meta: false,
+            has_txt: false,
+            bytes: 0,
+            mtime_secs,
+            paths: Vec::new(),
+        });
+        grp.has_meta |= is_meta;
+        grp.has_txt |= is_txt;
+        grp.bytes = grp.bytes.saturating_add(meta.len());
+        grp.mtime_secs = grp.mtime_secs.max(mtime_secs);
+        grp.paths.push(path);
+    }
+
+    let mut total_bytes: u64 = 0;
+    let mut survivors: Vec<(String, KeyEntry)> = Vec::new();
+    for (key, grp) in groups {
+        let is_skipped = skip_key == Some(key.as_str());
+        let age = now_secs.saturating_sub(grp.mtime_secs);
+        let expired = age > ttl_secs;
+        let orphan = (!grp.has_meta || !grp.has_txt) && age > 60;
+        if !is_skipped && (expired || orphan) {
+            for p in grp.paths {
+                let _ = fs::remove_file(p);
+            }
+        } else {
+            total_bytes = total_bytes.saturating_add(grp.bytes);
+            survivors.push((key, grp));
+        }
+    }
+
+    if total_bytes > max_total_bytes {
+        survivors.sort_by(|a, b| a.1.mtime_secs.cmp(&b.1.mtime_secs).then_with(|| a.0.cmp(&b.0)));
+        for (key, grp) in survivors {
+            if total_bytes <= max_total_bytes {
+                break;
+            }
+            if skip_key == Some(key.as_str()) {
+                continue;
+            }
+            for p in grp.paths {
+                let _ = fs::remove_file(p);
+            }
+            total_bytes = total_bytes.saturating_sub(grp.bytes);
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -897,23 +1031,68 @@ async fn fetch_url_internal(
             };
         }
     }
-    if is_block_status(status) {
-        return FetchResult {
-            stdout: format!(
-                "[blocked: HTTP {} / JS-rendered or bot-protected — use a real browser]\n",
-                status.as_u16()
-            ),
-            stderr: String::new(),
-            exit_code: 2,
-            web_tag: "web · blocked".to_string(),
-            elapsed_ms: start.elapsed().as_millis(),
-            source_ref: None,
-            original_bytes: 0,
-            from_cache: false,
-        };
-    }
+    let mime = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "application/octet-stream".to_string());
 
     if !status.is_success() {
+        if opts.out_file.is_none() && !is_binary_mime(&mime) {
+            if let Ok((raw_bytes, truncated_err)) = read_bounded_text_body(&mut resp).await {
+                let has_nul = memchr::memchr(0, &raw_bytes[..raw_bytes.len().min(8192)]).is_some();
+                if !has_nul {
+                    let mut raw_text = String::from_utf8_lossy(&raw_bytes).into_owned();
+                    let is_json_err = !looks_like_html(&raw_text)
+                        && ((is_json_mime(&mime)
+                            && raw_text.trim_start().starts_with(['{', '[']))
+                            || is_json_payload(&raw_text));
+                    if is_json_err {
+                        let original_bytes = raw_bytes.len();
+                        if truncated_err {
+                            raw_text.push_str("\n\n[stream capped at 2MB]");
+                        }
+                        let final_url_str = cur_url.as_str().to_string();
+                        return match format_fetched_body_checked(
+                            raw_text,
+                            &opts,
+                            false,
+                            &final_url_str,
+                            false,
+                            allow_long_url_in_hints,
+                        ) {
+                            Ok(out_body) => FetchResult {
+                                stdout: ensure_trailing_newline(out_body),
+                                stderr: format!("fetch: HTTP {} for {}\n", status.as_u16(), opts.url),
+                                exit_code: 1,
+                                web_tag: format!("web · HTTP {} json", status.as_u16()),
+                                elapsed_ms: start.elapsed().as_millis(),
+                                source_ref: None,
+                                original_bytes,
+                                from_cache: false,
+                            },
+                            Err((code, msg)) => fail_fetch(start, msg, code, "web · filter error"),
+                        };
+                    }
+                }
+            }
+        }
+        if is_block_status(status) {
+            return FetchResult {
+                stdout: format!(
+                    "[blocked: HTTP {} / JS-rendered or bot-protected — use a real browser]\n",
+                    status.as_u16()
+                ),
+                stderr: String::new(),
+                exit_code: 2,
+                web_tag: "web · blocked".to_string(),
+                elapsed_ms: start.elapsed().as_millis(),
+                source_ref: None,
+                original_bytes: 0,
+                from_cache: false,
+            };
+        }
         return fail_fetch(
             start,
             format!("fetch: HTTP {} for {}", status.as_u16(), opts.url),
@@ -921,13 +1100,6 @@ async fn fetch_url_internal(
             &format!("web · HTTP {}", status.as_u16()),
         );
     }
-
-    let mime = resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
-        .unwrap_or_else(|| "application/octet-stream".to_string());
 
     // Dedicated raw-byte streaming path for `-o` regardless of MIME type.
     if let Some(out_path) = opts.out_file {
@@ -1014,34 +1186,17 @@ async fn fetch_url_internal(
     }
 
     // Stream text/HTML body up to 2 MiB
-    let mut raw_bytes = Vec::new();
-    let mut truncated_stream = false;
-    loop {
-        match resp.chunk().await {
-            Ok(Some(chunk)) => {
-                let remaining = MAX_TEXT_BODY_BYTES.saturating_sub(raw_bytes.len());
-                if remaining == 0 {
-                    truncated_stream = true;
-                    break;
-                }
-                if chunk.len() > remaining {
-                    raw_bytes.extend_from_slice(&chunk[..remaining]);
-                    truncated_stream = true;
-                    break;
-                }
-                raw_bytes.extend_from_slice(&chunk);
-            }
-            Ok(None) => break,
-            Err(e) => {
-                return fail_fetch(
-                    start,
-                    format!("fetch: stream error for {}: {e}", opts.url),
-                    1,
-                    "web · error",
-                );
-            }
+    let (raw_bytes, truncated_stream) = match read_bounded_text_body(&mut resp).await {
+        Ok(res) => res,
+        Err(e) => {
+            return fail_fetch(
+                start,
+                format!("fetch: stream error for {}: {e}", opts.url),
+                1,
+                "web · error",
+            );
         }
-    }
+    };
 
     let original_bytes = raw_bytes.len();
     // Catch mislabeled binary responses via NUL byte scan in the first 8 KB.
@@ -1240,6 +1395,39 @@ async fn fetch_url_internal(
             Err((code, msg)) => fail_fetch(start, msg, code, "web · filter error"),
         }
     }
+}
+
+async fn read_bounded_text_body(resp: &mut reqwest::Response) -> Result<(Vec<u8>, bool), reqwest::Error> {
+    let mut raw_bytes = Vec::new();
+    let mut truncated_stream = false;
+    while let Some(chunk) = resp.chunk().await? {
+        let remaining = MAX_TEXT_BODY_BYTES.saturating_sub(raw_bytes.len());
+        if remaining == 0 {
+            truncated_stream = true;
+            break;
+        }
+        if chunk.len() > remaining {
+            raw_bytes.extend_from_slice(&chunk[..remaining]);
+            truncated_stream = true;
+            break;
+        }
+        raw_bytes.extend_from_slice(&chunk);
+    }
+    Ok((raw_bytes, truncated_stream))
+}
+
+fn is_json_mime(mime: &str) -> bool {
+    mime == "application/json" || mime.ends_with("+json")
+}
+
+fn is_json_payload(s: &str) -> bool {
+    let trimmed = s.trim();
+    if !(trimmed.starts_with('{') && trimmed.ends_with('}'))
+        && !(trimmed.starts_with('[') && trimmed.ends_with(']'))
+    {
+        return false;
+    }
+    serde_json::from_str::<Value>(trimmed).is_ok()
 }
 
 fn is_block_status(status: StatusCode) -> bool {
@@ -1883,6 +2071,9 @@ fn compact_markdown(input: &str) -> String {
 }
 
 pub fn looks_like_js_or_bot_wall(status: StatusCode, raw_html: &str, cleaned: &str) -> bool {
+    if is_json_payload(raw_html) {
+        return false;
+    }
     if is_block_status(status) {
         return true;
     }
@@ -3418,5 +3609,141 @@ mod tests {
             .filter(|l| l.trim_start().starts_with("```"))
             .count();
         assert_eq!(fences % 2, 0, "unbalanced fence in utf8 char cut:\n{char_cut}");
+    }
+
+    #[test]
+    fn web_cache_gc_evicts_expired_orphans_and_excess_bytes() {
+        let dir = std::env::temp_dir().join(format!("fastsh_web_gc_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mk_entry = |key: &str, body: &str, age_offset_secs: u64, base_now: u64| {
+            let txt = dir.join(format!("{key}.txt"));
+            let meta = dir.join(format!("{key}.meta.json"));
+            fs::write(&txt, body).unwrap();
+            fs::write(&meta, r#"{"url":"https://x.test"}"#).unwrap();
+            let t = UNIX_EPOCH + Duration::from_secs(base_now.saturating_sub(age_offset_secs));
+            fs::File::options().write(true).open(&txt).unwrap().set_modified(t).unwrap();
+            fs::File::options().write(true).open(&meta).unwrap().set_modified(t).unwrap();
+        };
+
+        let now = 2_000_000_000u64;
+        // 1. Expired entry (age 400s > ttl 300s) -> evicted
+        mk_entry("expired_key", "old body", 400, now);
+        // 2. Legacy .cache and orphan .txt (age 120s > 60s) -> evicted
+        let legacy = dir.join("legacy_key.cache");
+        fs::write(&legacy, b"legacy").unwrap();
+        let orphan = dir.join("orphan_key.txt");
+        fs::write(&orphan, b"orphan").unwrap();
+        let old_t = UNIX_EPOCH + Duration::from_secs(now - 120);
+        fs::File::options().write(true).open(&orphan).unwrap().set_modified(old_t).unwrap();
+
+        // 3. Three fresh entries (~112B each = 336B total); max_total_bytes = 230B evicts oldest fresh entry first
+        mk_entry("fresh_oldest", &"A".repeat(90), 200, now);
+        mk_entry("fresh_middle", &"B".repeat(90), 100, now);
+        mk_entry("fresh_newest", &"C".repeat(90), 10, now);
+
+        gc_web_cache_with_limits(&dir, now, 300, 230, Some("fresh_newest"));
+
+        assert!(!dir.join("expired_key.txt").exists());
+        assert!(!dir.join("expired_key.meta.json").exists());
+        assert!(!legacy.exists());
+        assert!(!orphan.exists());
+        assert!(!dir.join("fresh_oldest.txt").exists());
+        assert!(!dir.join("fresh_oldest.meta.json").exists());
+        assert!(dir.join("fresh_middle.txt").exists());
+        assert!(dir.join("fresh_newest.txt").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn preserves_401_403_429_500_json_api_error_bodies_without_bot_wall_misclassification() {
+        assert!(!looks_like_js_or_bot_wall(
+            StatusCode::FORBIDDEN,
+            r#"{"error":"access denied","captcha_required":false}"#,
+            r#"{"error":"access denied"}"#
+        ));
+        assert!(looks_like_js_or_bot_wall(
+            StatusCode::FORBIDDEN,
+            "<html><body>Access denied</body></html>",
+            "Access denied"
+        ));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let resp = match path {
+                    "/api/401" => {
+                        let body = r#"{"error":"unauthorized","message":"invalid token"}"#;
+                        format!("HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                    }
+                    "/api/403" => {
+                        let body = r#"{"error":"access denied","scope":"repo:write"}"#;
+                        format!("HTTP/1.1 403 Forbidden\r\nContent-Type: application/problem+json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                    }
+                    "/api/429" => {
+                        let body = r#"{"error":"rate_limit_exceeded","retry_after":42}"#;
+                        format!("HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                    }
+                    "/api/500" => {
+                        let body = r#"{"error":"internal_error","request_id":"req_99"}"#;
+                        format!("HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                    }
+                    _ => {
+                        let body = "<html><body>Just a moment... Checking your browser</body></html>";
+                        format!("HTTP/1.1 403 Forbidden\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                    }
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let mk_opts = |path: &str| FetchOptions {
+            url: format!("http://{addr}{path}"),
+            raw: false,
+            fresh: true,
+            keep_links: false,
+            max_chars: 0,
+            lines: None,
+            find: None,
+            section: None,
+            query: None,
+            timeout_ms: Some(3_000),
+            out_file: None,
+        };
+
+        for (path, code_str, expected_fragment) in [
+            ("/api/401", "401", "invalid token"),
+            ("/api/403", "403", "repo:write"),
+            ("/api/429", "429", "rate_limit_exceeded"),
+            ("/api/500", "500", "req_99"),
+        ] {
+            let res = fetch_url(mk_opts(path)).await;
+            assert_eq!(res.exit_code, 1, "{path} should exit 1, got {:?}", res);
+            assert!(res.stdout.contains(expected_fragment), "{path} lost body: {}", res.stdout);
+            assert!(!res.stdout.contains("use a real browser"), "{path} misclassified as bot-wall");
+            assert!(res.stderr.contains(code_str), "{path} stderr missing status: {}", res.stderr);
+        }
+
+        // HTML 403 bot wall still returns exit_code 2
+        let bot = fetch_url(mk_opts("/bot/403")).await;
+        assert_eq!(bot.exit_code, 2);
+        assert!(bot.stdout.contains("use a real browser"));
+
+        srv.abort();
     }
 }

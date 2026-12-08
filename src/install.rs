@@ -247,28 +247,58 @@ fn detect_targets(homes: &HomePaths) -> Vec<AgentTarget> {
     targets
 }
 
-const AGENT_RULE_CONTENT: &str = r#"# fastsh Usage (Windows)
-- ALWAYS route local shell commands, searches, git commands, builds, tests, and web fetches through `fastsh` MCP (`run`, `run_batch`, `session`) instead of PowerShell or Bash.
-- Batch independent lookups in 1 call with `fastsh/run_batch` (`cwd` + `cmds: [...]`), or chain dependent steps via `jobs: [{id, cmd, after: ["prev"]}]` (`$OUT_prev` / `$FILE_prev`).
-- Built-ins (0ms spawn, 64 MB cached): `rg --counts -F -e pat1 -e pat2`, `fd -e py . | xargs wc -l | grep -v ' total$' | sort -rn | head -n 5`, `awk`, `jq`, `cut`, `tr`, `outline`, `slice file:a-b`, `diff`.
-- Web docs: `fetch <url>` then drill from 1h cache via `--query`, `--find`, `--section`, or `--lines A-B`.
-- Background servers/REPLs: `session(action="start", wait_for="READY"|"port:3000")`, then `read`, `write`, `kill`.
-- Include `# allow-shell` only when an interactive TTY or host-only shell environment variable is strictly required.
-"#;
-
-const AGY_ALWAYS_ON_RULE_CONTENT: &str = r#"---
-trigger: always_on
-description: "Always route local shell commands, searches, git, builds, and web fetches through fastsh MCP."
----
-
-# fastsh Usage (Windows)
-- ALWAYS route local shell commands, searches, git commands, builds, tests, and web fetches through `fastsh` MCP (`run`, `run_batch`, `session`) instead of PowerShell or Bash.
-- Batch independent lookups in 1 call with `fastsh/run_batch` (`cwd` + `cmds: [...]`), or chain dependent steps via `jobs: [{id, cmd, after: ["prev"]}]` (`$OUT_prev` / `$FILE_prev`).
-- Built-ins (0ms spawn, 64 MB cached): `rg --counts -F -e pat1 -e pat2`, `fd -e py . | xargs wc -l | grep -v ' total$' | sort -rn | head -n 5`, `awk`, `jq`, `cut`, `tr`, `outline`, `slice file:a-b`, `diff`.
-- Web docs: `fetch <url>` then drill from 1h cache via `--query`, `--find`, `--section`, or `--lines A-B`.
-- Background servers/REPLs: `session(action="start", wait_for="READY"|"port:3000")`, then `read`, `write`, `kill`.
-- Include `# allow-shell` only when an interactive TTY or host-only shell environment variable is strictly required.
-"#;
+fn render_rule_content(
+    always_on_frontmatter: bool,
+    mcp_prefixed: bool,
+    include_allow_shell: bool,
+) -> String {
+    let mut out = String::new();
+    if always_on_frontmatter {
+        out.push_str(
+            "---\ntrigger: always_on\ndescription: \"Task-based Windows command, search, and web doc routing via fastsh MCP.\"\n---\n\n",
+        );
+    }
+    let (tools_list, batch_name, session_name, native_list) = if mcp_prefixed {
+        (
+            "`mcp__fastsh__run`, `mcp__fastsh__run_batch`, `mcp__fastsh__session`",
+            "`mcp__fastsh__run_batch`",
+            "`mcp__fastsh__session(action=\"start\", wait_for=\"READY\"|\"port:3000\")`",
+            "built-in `bash`/`powershell`/`pwsh`",
+        )
+    } else {
+        (
+            "`run`, `run_batch`, `session`",
+            "`fastsh/run_batch`",
+            "`session(action=\"start\", wait_for=\"READY\"|\"port:3000\")`",
+            "PowerShell or Bash",
+        )
+    };
+    out.push_str("# fastsh Usage (Windows)\n");
+    out.push_str(&format!(
+        "- Use `fastsh` MCP ({tools_list}) instead of {native_list} for local code/file searches, log/JSON inspection, multi-step checks, git/build/test runs, and web fetches.\n"
+    ));
+    out.push_str(&format!(
+        "- Batch independent lookups in 1 call with {batch_name} (`cwd` + `cmds: [...]`), or chain dependent steps via `jobs: [{{id, cmd, after: [\"prev\"]}}]` (`$OUT_prev` / `$FILE_prev`).\n"
+    ));
+    out.push_str(
+        "- Built-ins (0ms spawn, 64 MB cached): `rg --counts -F -e pat1 -e pat2`, `fd -e py . | xargs wc -l | grep -v ' total$' | sort -rn | head -n 5`, `awk`, `jq`, `cut`, `tr`, `outline`, `slice file:a-b`, `diff`.\n",
+    );
+    out.push_str(
+        "- Web docs: `fetch <url>` then drill from 1h cache via `--query`, `--find`, `--section`, or `--lines A-B`.\n",
+    );
+    out.push_str(&format!(
+        "- Background servers/REPLs: {session_name}, then `read`, `write`, `kill`.\n"
+    ));
+    out.push_str(
+        "- If `fastsh` reports `shell parse error` or `unsupported flag` (or if arithmetic `$(( ))` produces empty stdout — check `stderr`), fall back immediately to the native shell or bypass a shadowed built-in with `FASTSH_NO_BUILTIN=<tool>`.\n",
+    );
+    if include_allow_shell {
+        out.push_str(
+            "- Include `# allow-shell` only when an interactive TTY, host-only shell environment variable, or immediate native-shell fallback is required while enforcement hooks are active.\n",
+        );
+    }
+    out
+}
 
 const RULE_BLOCK_START: &str = "<!-- fastsh:start -->";
 const RULE_BLOCK_END: &str = "<!-- fastsh:end -->";
@@ -278,15 +308,6 @@ const DSH_HOOK_START: &str = "# fastsh-hook:start";
 const DSH_HOOK_END: &str = "# fastsh-hook:end";
 
 const MANAGED_JS_MARKER: &str = "// Managed by fastsh";
-
-const MCP_PREFIXED_RULE_CONTENT: &str = r#"# fastsh Usage (Windows)
-- ALWAYS route local shell commands, searches, git commands, builds, tests, and web fetches through `fastsh` MCP (`mcp__fastsh__run`, `mcp__fastsh__run_batch`, `mcp__fastsh__session`) instead of built-in `bash`/`powershell`/`pwsh`.
-- Batch independent lookups in 1 call with `mcp__fastsh__run_batch` (`cwd` + `cmds: [...]`), or chain dependent steps via `jobs: [{id, cmd, after: ["prev"]}]` (`$OUT_prev` / `$FILE_prev`).
-- Built-ins (0ms spawn, 64 MB cached): `rg --counts -F -e pat1 -e pat2`, `fd -e py . | xargs wc -l | grep -v ' total$' | sort -rn | head -n 5`, `awk`, `jq`, `cut`, `tr`, `outline`, `slice file:a-b`, `diff`.
-- Web docs: `fetch <url>` then drill from 1h cache via `--query`, `--find`, `--section`, or `--lines A-B`.
-- Background servers/REPLs: `mcp__fastsh__session(action="start", wait_for="READY"|"port:3000")`, then `read`, `write`, `kill`.
-- Include `# allow-shell` only when an interactive TTY or host-only shell environment variable is strictly required.
-"#;
 
 const DSH_GUARD_JS: &str = r#"// Managed by fastsh (`fastsh install --with-rules`). Remove with `fastsh uninstall`.
 export const name = 'fastsh-guard';
@@ -602,13 +623,13 @@ pub fn inspect_agent_status() -> Vec<AgentStatus> {
 enum RuleTarget {
     Standalone {
         path: PathBuf,
-        content: &'static str,
+        content: String,
         marker: Option<&'static str>,
         detected: bool,
     },
     MarkedBlock {
         path: PathBuf,
-        content: &'static str,
+        content: String,
         detected: bool,
     },
 }
@@ -619,13 +640,19 @@ fn is_mcp_ready(targets: &[AgentTarget], id: &str, dry_run: bool) -> bool {
         .any(|t| t.id == id && t.detected && (dry_run || is_target_configured(t)))
 }
 
-fn detect_rule_targets(homes: &HomePaths, targets: &[AgentTarget], dry_run: bool) -> Vec<RuleTarget> {
+fn detect_rule_targets(
+    homes: &HomePaths,
+    targets: &[AgentTarget],
+    dry_run: bool,
+    no_hooks: bool,
+) -> Vec<RuleTarget> {
     let mut rules = Vec::new();
     for spec in AGENTS {
         if spec.rules.is_empty() {
             continue;
         }
         let ready = is_mcp_ready(targets, spec.id, dry_run);
+        let include_allow_shell = !no_hooks && spec.hook.is_some();
         for r in spec.rules {
             let path = homes.join_rel(r.base, r.rel_path);
             let dir_ok = r
@@ -637,13 +664,11 @@ fn detect_rule_targets(homes: &HomePaths, targets: &[AgentTarget], dry_run: bool
                     always_on_frontmatter,
                     mcp_prefixed,
                 } => {
-                    let content = if always_on_frontmatter {
-                        AGY_ALWAYS_ON_RULE_CONTENT
-                    } else if mcp_prefixed {
-                        MCP_PREFIXED_RULE_CONTENT
-                    } else {
-                        AGENT_RULE_CONTENT
-                    };
+                    let content = render_rule_content(
+                        always_on_frontmatter,
+                        mcp_prefixed,
+                        include_allow_shell,
+                    );
                     rules.push(RuleTarget::Standalone {
                         path,
                         content,
@@ -652,11 +677,8 @@ fn detect_rule_targets(homes: &HomePaths, targets: &[AgentTarget], dry_run: bool
                     });
                 }
                 RuleFormat::MarkedBlock { mcp_prefixed } => {
-                    let content = if mcp_prefixed {
-                        MCP_PREFIXED_RULE_CONTENT
-                    } else {
-                        AGENT_RULE_CONTENT
-                    };
+                    let content =
+                        render_rule_content(false, mcp_prefixed, include_allow_shell);
                     rules.push(RuleTarget::MarkedBlock {
                         path,
                         content,
@@ -919,7 +941,7 @@ pub fn run_install_with_opts(
         out.push_str("\nRestart your AI agent (or reload MCP servers) to activate `fastsh`.\n");
     }
     if with_rules {
-        let rules = detect_rule_targets(homes, &targets, dry_run);
+        let rules = detect_rule_targets(homes, &targets, dry_run, no_hooks);
         if rules.iter().any(|r| match r {
             RuleTarget::Standalone { detected, .. } | RuleTarget::MarkedBlock { detected, .. } => {
                 *detected
@@ -1138,7 +1160,7 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
         }
     }
 
-    let active_rules: Vec<RuleTarget> = detect_rule_targets(homes, &targets, true)
+    let active_rules: Vec<RuleTarget> = detect_rule_targets(homes, &targets, true, true)
         .into_iter()
         .filter(|r| match r {
             RuleTarget::Standalone { path, marker, .. } => {
@@ -4361,6 +4383,58 @@ model:
         );
         assert!(DSH_GUARD_JS.contains("function envFlagEnabled("));
         assert!(PI_GUARD_TS.contains("function envFlagEnabled("));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn task_based_rules_omit_aggressive_always_route_and_gate_allow_shell_on_hooks() {
+        let (base, homes) = temp_homes("rules_hook_gating");
+        let exe = std::env::current_exe().unwrap();
+
+        // Setup Antigravity (hooked), Claude Code (hooked), Grok (no hook), Hermes (no hook)
+        let agy_cfg_dir = homes.user_profile.join(".gemini").join("config");
+        fs::create_dir_all(&agy_cfg_dir).unwrap();
+        fs::write(agy_cfg_dir.join("mcp_config.json"), "{}").unwrap();
+        fs::write(homes.user_profile.join(".claude.json"), "{}").unwrap();
+        let grok_dir = homes.user_profile.join(".grok");
+        fs::create_dir_all(&grok_dir).unwrap();
+        fs::write(grok_dir.join("config.toml"), "").unwrap();
+        fs::create_dir_all(&homes.hermes_home).unwrap();
+        fs::write(homes.hermes_home.join("config.yaml"), "mcp_servers: {}\n").unwrap();
+
+        // 1. With --no-hooks: rules must NOT mention `# allow-shell`
+        run_install_with_opts(&homes, &exe, false, None, true, true).unwrap();
+        let agy_no_hooks = fs::read_to_string(agy_cfg_dir.join("rules").join("fastsh.md")).unwrap();
+        let cc_no_hooks =
+            fs::read_to_string(homes.user_profile.join(".claude").join("rules").join("fastsh.md"))
+                .unwrap();
+        let grok_no_hooks = fs::read_to_string(grok_dir.join("AGENTS.md")).unwrap();
+        let hermes_no_hooks = fs::read_to_string(homes.hermes_home.join("SOUL.md")).unwrap();
+        for rule in [&agy_no_hooks, &cc_no_hooks, &grok_no_hooks, &hermes_no_hooks] {
+            assert!(!rule.to_ascii_lowercase().contains("always route"), "{rule}");
+            assert!(!rule.contains("# allow-shell"), "{rule}");
+            assert!(rule.contains("shell parse error"), "{rule}");
+            assert!(rule.contains("unsupported flag"), "{rule}");
+            assert!(rule.contains("$(("), "{rule}");
+            assert!(rule.contains("stderr"), "{rule}");
+            assert!(rule.contains("FASTSH_NO_BUILTIN"), "{rule}");
+        }
+        assert!(agy_no_hooks.contains("trigger: always_on"));
+
+        // 2. With hooks enabled (no_hooks = false): hooked hosts get `# allow-shell`, hookless hosts do NOT
+        run_install_with_opts(&homes, &exe, false, None, true, false).unwrap();
+        let agy_with_hooks = fs::read_to_string(agy_cfg_dir.join("rules").join("fastsh.md")).unwrap();
+        let cc_with_hooks =
+            fs::read_to_string(homes.user_profile.join(".claude").join("rules").join("fastsh.md"))
+                .unwrap();
+        let grok_with_hooks = fs::read_to_string(grok_dir.join("AGENTS.md")).unwrap();
+        let hermes_with_hooks = fs::read_to_string(homes.hermes_home.join("SOUL.md")).unwrap();
+
+        assert!(agy_with_hooks.contains("# allow-shell"));
+        assert!(cc_with_hooks.contains("# allow-shell"));
+        assert!(!grok_with_hooks.contains("# allow-shell"));
+        assert!(!hermes_with_hooks.contains("# allow-shell"));
 
         let _ = fs::remove_dir_all(&base);
     }
