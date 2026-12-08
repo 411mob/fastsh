@@ -20,7 +20,7 @@
 
 Restart your client (or reload MCP servers), then run `fastsh doctor`.
 
-- **Enforced by `--with-rules`:** Writes usage rules for Antigravity (`trigger: always_on`), Claude Code, ZCode, DSH, Grok, Hermes (`SOUL.md`), OpenCode, and Pi, plus `PreToolUse` hooks/guards (`hooks.json`, `settings.json`, `.zcode/cli/config.json`, `fastsh-guard.mjs` + `cordis.patch.yml` for DSH, or `extensions/fastsh-guard.ts` for Pi) calling `fastsh hook <antigravity|claude-code|zcode>` (or in-process guards for DSH/Pi) to prevent silent PowerShell/Bash fallbacks. Rules and hooks are installed only when `fastsh` MCP is detected and configured for that host, and hooks fail open (`ask` / `{}`) if `fastsh` MCP is unconfigured, on missing binary, daemons, `FASTSH_DISABLE_HOOK=1`, or commands containing `# allow-shell`.
+- **Enforced by `--with-rules`:** Writes task-based usage rules for Antigravity (`trigger: always_on`), Claude Code, ZCode, DSH, Grok, Hermes (`SOUL.md`), OpenCode, and Pi, plus `PreToolUse` hooks/guards (`hooks.json`, `settings.json`, `.zcode/cli/config.json`, `fastsh-guard.mjs` + `cordis.patch.yml` for DSH, or `extensions/fastsh-guard.ts` for Pi) calling `fastsh hook <antigravity|claude-code|zcode>` (or in-process guards for DSH/Pi) to prevent accidental PowerShell/Bash fallbacks. Rules and hooks are installed only when `fastsh` MCP is detected and configured for that host (`# allow-shell` guidance is emitted only when hooks are enabled), and hooks fail open (`ask` / `{}`) if `fastsh` MCP is unconfigured, on missing binary, daemons, `FASTSH_DISABLE_HOOK=1`, or commands containing `# allow-shell`.
 - **Clean uninstall:** Removes `fastsh` MCP entries, installed rules, `fastsh` hook entries, and the Start Menu shortcut (`%APPDATA%\Microsoft\Windows\Start Menu\Programs\fastsh.lnk`):
   ```powershell
   fastsh uninstall
@@ -41,6 +41,7 @@ Paste into rules/instructions for Cursor, Windsurf, Codex CLI, Claude Desktop, o
 - Use zero-spawn built-ins instead of `python -c`: `rg` (`--counts`, `-N -I`), `fd -H --no-ignore -t f`, `fd ... | xargs wc -l | grep -v ' total$' | sort -rn`, `outline`, `slice file:A-B`, `awk`, `jq`, `sed`, `diff`, `stat`, `du`, `compact`.
 - Read web pages in 2 steps: `fetch <url>` for the `L...` map (1-hour cache), then `--query`, `--section`, `--find`, or `--lines A-B` (< 10 ms; `--fresh` bypasses cache).
 - Run servers/watchers via `session(action="start", cmd="...", wait_for="READY"|"port:3000")`, then `read`, `write`, `kill`.
+- If `fastsh` returns `shell parse error` or `unsupported flag` (or if arithmetic `$(( ))` produces empty stdout — check `stderr`), fall back immediately to the native shell or bypass a specific built-in with `FASTSH_NO_BUILTIN=<tool>`.
 ```
 
 ---
@@ -147,7 +148,8 @@ DSH (`~/.dsh/profiles/web/cordis.patch.yml`):
 
 | Env Var | Purpose | Example |
 | --- | --- | --- |
-| `FASTSH_ROOT` | Workspace root fence (same as `--root`) | `C:\my\repo` |
+| `FASTSH_ROOT` | Workspace root fence for built-in FS ops + `cwd` (same as `--root`; not an OS sandbox) | `C:\my\repo` |
+| `FASTSH_NO_BUILTIN` | Bypass named built-ins (`awk,jq`) or all (`1`/`*`) to external `PATH` binaries | `awk,jq` |
 | `FASTSH_MAX_OUTPUT_BYTES` | Override caps (`16384` `run` / `8800` `run_batch`, `0` disables) | `12000` |
 | `FASTSH_FALLBACK_ENCODING` | Fallback encoding for non-UTF-8 files (`rg` / `iconv`, e.g. `cp932`, `utf-16le`) | `cp932` |
 | `FASTSH_NO_CACHE` | Disable the 64 MB RAM workspace cache (`1`/`true`/`yes`) | `1` |
@@ -160,3 +162,16 @@ DSH (`~/.dsh/profiles/web/cordis.patch.yml`):
 | `XDG_CONFIG_HOME` | Override XDG config root for OpenCode & Muse (supports `~`; default `%USERPROFILE%\.config`) | `~/.config` |
 | `PI_CODING_AGENT_DIR` | Override Pi agent config directory (supports `~`; default `%USERPROFILE%\.pi\agent`) | `~/.pi/agent` |
 | `BRAVE_API_KEY` / `TAVILY_API_KEY` / `EXA_API_KEY` / `SEARXNG_URL` | Enable `websearch` (first configured wins) | `your-api-key` |
+
+---
+
+## 5. Security Boundaries (`--root`, `fetch` SSRF Policy & Opt-Outs)
+
+1. **`--root` / `FASTSH_ROOT` is a built-in FS fence + `cwd` guardrail, NOT an OS sandbox:**
+   - Covers `fastsh` built-in reads, writes, unlinks, shell redirects, globs, recursive `cp`/`rm`, `fetch -o`, and `cwd` (canonicalizing symlinks and NTFS junctions eagerly).
+   - External binaries (`git`, `cargo`, `node`, `python`, `powershell`, etc.) still execute under your normal Windows user token with normal process and network access. Do not expose `fastsh mcp` to untrusted prompts or repositories without OS-level isolation (VM, container, or Windows Sandbox).
+2. **`fetch` SSRF policy (`LoopbackOnly` vs `Strict`):**
+   - **Direct `fetch` (initial hop):** Enforces `LoopbackOnly`, allowing `127.0.0.1`, `localhost`, and `[::1]` so agents can inspect local dev servers while blocking cloud IMDS (`169.254.169.254`), RFC1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), CGNAT (`100.64.0.0/10`), link-local, multicast/reserved IPv4 & IPv6 (`::ffff:0:0/96`, NAT64, Teredo, 6to4, ULA, site-local), `.local`/`.internal`/`metadata*` hostnames, and DNS failures (fail-closed in `SsrfSafeResolver`).
+   - **Cross-origin redirects & `websearch --fetch`:** Enforce `Strict` mode, blocking loopback (`127.0.0.1`, `localhost`, `[::1]`) as well as all private/IMDS/reserved ranges above.
+3. **Built-in opt-outs (`FASTSH_NO_BUILTIN`):**
+   - Set `FASTSH_NO_BUILTIN=awk,jq` (comma-separated) or `FASTSH_NO_BUILTIN=1` / `*` to bypass built-in interception and run external `PATH` executables directly when a command requires full GNU/external behavior.

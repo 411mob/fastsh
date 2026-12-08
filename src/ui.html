@@ -3221,7 +3221,10 @@
       if (st.tab === "activity" && st.snap) drawTimeline();
     });
 
-    window.addEventListener("pagehide", () => {
+    let goodbyeSent = false;
+    function sendGoodbye() {
+      if (goodbyeSent || st.pollingPaused) return;
+      goodbyeSent = true;
       try {
         fetch("/api/goodbye", {
           method: "POST",
@@ -3229,10 +3232,20 @@
           keepalive: true
         }).catch(() => {});
       } catch (_) {}
+    }
+
+    window.addEventListener("pagehide", sendGoodbye);
+    window.addEventListener("beforeunload", sendGoodbye);
+    window.addEventListener("pageshow", () => {
+      goodbyeSent = false;
+      if (!st.pollingPaused) refresh(true);
     });
 
     document.addEventListener("visibilitychange", () => {
-      if (!document.hidden && !st.pollingPaused) refresh(true);
+      if (!document.hidden && !st.pollingPaused) {
+        goodbyeSent = false;
+        refresh(true);
+      }
     });
   }
 
@@ -3251,6 +3264,11 @@
   st.pollTimer = setInterval(() => {
     if (!document.hidden && !st.pollingPaused) refresh(false);
   }, 1500);
+  setInterval(() => {
+    if (document.hidden && !st.pollingPaused && !goodbyeSent) {
+      fetch("/api/ping").catch(() => {});
+    }
+  }, 60000);
 })();
 </script>
 </body>

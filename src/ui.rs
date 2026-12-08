@@ -2,14 +2,14 @@ use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::hash::{BuildHasher, Hasher};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 #[cfg(windows)]
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -24,6 +24,7 @@ const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 64 * 1024;
 const MAX_CONCURRENT_CONNS: usize = 32;
 const REQUEST_DEADLINE: Duration = Duration::from_secs(2);
+const AGENT_STATUS_TTL: Duration = Duration::from_secs(15);
 const MAX_LOCALE_FILES: usize = 32;
 const MAX_LOCALE_SCAN_ENTRIES: usize = 128;
 const MAX_LOCALE_DIR_ENTRIES: usize = 512;
@@ -79,14 +80,165 @@ fn generate_csrf_token() -> String {
     format!("{:016x}{:016x}", mix(0x9e37_79b9_7f4a_7c15), mix(0xbf58_476d_1ce4_e5b9))
 }
 
+#[derive(Default)]
+struct LedgerCache {
+    initialized: bool,
+    mtime: Option<SystemTime>,
+    len: u64,
+    parsed_offset: u64,
+    events: Arc<Vec<metrics::MetricEvent>>,
+}
+
+struct AgentStatusCache {
+    fetched_at: Instant,
+    agents: Vec<install::AgentStatus>,
+}
+
 struct UiServerState {
     bound_port: u16,
     csrf_token: String,
     locales_dir: PathBuf,
     ledger_path: PathBuf,
+    ledger_cache: Mutex<LedgerCache>,
+    agent_cache: Mutex<Option<AgentStatusCache>>,
     stop: Arc<AtomicBool>,
     last_activity_ms: Arc<AtomicU64>,
     goodbye_ms: Arc<AtomicU64>,
+}
+
+fn parse_ledger_lines(slice: &[u8], out: &mut Vec<metrics::MetricEvent>) {
+    for raw_line in slice.split(|&b| b == b'\n') {
+        let trimmed_bytes = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        let Ok(s) = std::str::from_utf8(trimmed_bytes) else {
+            continue;
+        };
+        let t = s.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if let Ok(ev) = serde_json::from_str::<metrics::MetricEvent>(t) {
+            out.push(ev);
+        }
+    }
+}
+
+fn read_events_cached(path: &Path, cache: &Mutex<LedgerCache>) -> Arc<Vec<metrics::MetricEvent>> {
+    let meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Ok(mut guard) = cache.lock() {
+                guard.initialized = true;
+                guard.mtime = None;
+                guard.len = 0;
+                guard.parsed_offset = 0;
+                if !guard.events.is_empty() {
+                    guard.events = Arc::new(Vec::new());
+                }
+                return guard.events.clone();
+            }
+            return Arc::new(Vec::new());
+        }
+        Err(_) => return Arc::new(Vec::new()),
+    };
+
+    let mtime = meta.modified().ok();
+    let len = meta.len();
+
+    let Ok(mut guard) = cache.lock() else {
+        return Arc::new(metrics::read_events_from_path(path));
+    };
+
+    if guard.initialized && guard.len == len && mtime.is_some() && guard.mtime == mtime {
+        return guard.events.clone();
+    }
+
+    if len == 0 {
+        guard.initialized = true;
+        guard.mtime = mtime;
+        guard.len = 0;
+        guard.parsed_offset = 0;
+        if !guard.events.is_empty() {
+            guard.events = Arc::new(Vec::new());
+        }
+        return guard.events.clone();
+    }
+
+    // Incremental tail read only when the file grew strictly past our committed offset;
+    // any truncation, rotation, or same-length rewrite triggers a clean full reload.
+    let can_tail = guard.initialized && len > guard.parsed_offset && len > guard.len;
+    let start_offset = if can_tail {
+        guard.parsed_offset
+    } else {
+        guard.events = Arc::new(Vec::new());
+        guard.parsed_offset = 0;
+        0
+    };
+
+    let Ok(mut file) = fs::File::open(path) else {
+        return guard.events.clone();
+    };
+    if start_offset > 0 && file.seek(SeekFrom::Start(start_offset)).is_err() {
+        guard.events = Arc::new(Vec::new());
+        guard.parsed_offset = 0;
+        if file.seek(SeekFrom::Start(0)).is_err() {
+            return guard.events.clone();
+        }
+    }
+
+    let mut tail_buf = Vec::new();
+    if file.read_to_end(&mut tail_buf).is_err() {
+        return guard.events.clone();
+    }
+
+    let actual_start = if can_tail { start_offset } else { 0 };
+    if let Some(last_nl) = tail_buf.iter().rposition(|&b| b == b'\n') {
+        let complete = &tail_buf[..=last_nl];
+        let trailing = &tail_buf[last_nl + 1..];
+        let events_mut = Arc::make_mut(&mut guard.events);
+        parse_ledger_lines(complete, events_mut);
+        guard.parsed_offset = actual_start + (last_nl + 1) as u64;
+        guard.initialized = true;
+        guard.mtime = mtime;
+
+        if trailing.is_empty() {
+            guard.len = len;
+            guard.events.clone()
+        } else {
+            // Keep `guard.len` behind `len` until the trailing partial line ends with `\n`.
+            guard.len = guard.parsed_offset;
+            let mut transient = (*guard.events).clone();
+            parse_ledger_lines(trailing, &mut transient);
+            Arc::new(transient)
+        }
+    } else {
+        guard.initialized = true;
+        guard.mtime = mtime;
+        guard.len = guard.parsed_offset;
+        let mut transient = (*guard.events).clone();
+        parse_ledger_lines(&tail_buf, &mut transient);
+        Arc::new(transient)
+    }
+}
+
+fn inspect_agent_status_cached(
+    cache: &Mutex<Option<AgentStatusCache>>,
+    ttl: Duration,
+) -> Vec<install::AgentStatus> {
+    if let Ok(guard) = cache.lock() {
+        if let Some(ref entry) = *guard {
+            if entry.fetched_at.elapsed() < ttl {
+                return entry.agents.clone();
+            }
+        }
+    }
+    let agents = install::inspect_agent_status();
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some(AgentStatusCache {
+            fetched_at: Instant::now(),
+            agents: agents.clone(),
+        });
+    }
+    agents
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -338,6 +490,8 @@ pub fn start_ui_server_background(
         csrf_token: token.clone(),
         locales_dir,
         ledger_path,
+        ledger_cache: Mutex::new(LedgerCache::default()),
+        agent_cache: Mutex::new(None),
         stop: stop.clone(),
         last_activity_ms: last_activity_ms.clone(),
         goodbye_ms: goodbye_ms.clone(),
@@ -493,6 +647,68 @@ pub fn spawn_detached_ui() -> std::io::Result<()> {
     ))
 }
 
+fn should_watchdog_stop(
+    now: u64,
+    started_ms: u64,
+    last_activity_ms: u64,
+    goodbye_ms: u64,
+    child_exited: bool,
+    goodbye_grace_ms: u64,
+) -> bool {
+    if goodbye_ms > 0
+        && now.saturating_sub(goodbye_ms) >= goodbye_grace_ms
+        && last_activity_ms <= goodbye_ms
+    {
+        return true;
+    }
+    if !child_exited {
+        return false;
+    }
+    if last_activity_ms == 0 {
+        now.saturating_sub(started_ms) > 60_000
+    } else {
+        now.saturating_sub(last_activity_ms) > 180_000
+    }
+}
+
+fn spawn_ui_watchdog_with_timings(
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    activity: Arc<AtomicU64>,
+    goodbye: Arc<AtomicU64>,
+    mut app_child: Option<Child>,
+    poll_interval: Duration,
+    goodbye_grace_ms: u64,
+) -> JoinHandle<()> {
+    let started_ms = metrics::now_unix_ms();
+    thread::spawn(move || {
+        // In `--browser` or default-browser fallback mode (`app_child` is `None`), there is no
+        // dedicated browser child process to wait on; rely on `/api/goodbye` and idle timeouts.
+        let mut child_exited = app_child.is_none();
+        loop {
+            thread::sleep(poll_interval);
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
+            if !child_exited {
+                if let Some(ref mut child) = app_child {
+                    if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+                        child_exited = true;
+                    }
+                }
+            }
+            let now = metrics::now_unix_ms();
+            let last = activity.load(Ordering::Relaxed);
+            let gb = goodbye.load(Ordering::Relaxed);
+            if should_watchdog_stop(now, started_ms, last, gb, child_exited, goodbye_grace_ms) {
+                stop.store(true, Ordering::SeqCst);
+                let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(200));
+                break;
+            }
+        }
+    })
+}
+
 pub fn run_ui_server(
     port: u16,
     no_open: bool,
@@ -502,51 +718,20 @@ pub fn run_ui_server(
     let mut handle = start_ui_server_background(port, metrics_override)?;
     let url = format!("http://127.0.0.1:{}/", handle.addr.port());
     println!("fastsh ui listening on {url} (Ctrl+C or close window to exit)");
-    let app_child = if no_open {
-        None
+    let _watchdog = if !no_open {
+        let app_child = launch_ui_window(&url, browser);
+        Some(spawn_ui_watchdog_with_timings(
+            handle.addr,
+            handle.stop.clone(),
+            handle.last_activity_ms.clone(),
+            handle.goodbye_ms.clone(),
+            app_child,
+            Duration::from_secs(1),
+            3_000,
+        ))
     } else {
-        launch_ui_window(&url, browser)
+        None
     };
-    if let Some(mut child) = app_child {
-        let addr = handle.addr;
-        let stop = handle.stop.clone();
-        let activity = handle.last_activity_ms.clone();
-        let goodbye = handle.goodbye_ms.clone();
-        let started_ms = metrics::now_unix_ms();
-        thread::spawn(move || {
-            let mut child_exit_ms: Option<u64> = None;
-            loop {
-                thread::sleep(Duration::from_secs(1));
-                if stop.load(Ordering::SeqCst) {
-                    break;
-                }
-                let now = metrics::now_unix_ms();
-                let last = activity.load(Ordering::Relaxed);
-                let gb = goodbye.load(Ordering::Relaxed);
-                if gb > 0 && now.saturating_sub(gb) >= 3_000 && last <= gb {
-                    stop.store(true, Ordering::SeqCst);
-                    let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(200));
-                    break;
-                }
-                if child_exit_ms.is_none() && matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
-                    child_exit_ms = Some(now);
-                }
-                if child_exit_ms.is_none() {
-                    continue;
-                }
-                let idle_exit = if last == 0 {
-                    now.saturating_sub(started_ms) > 60_000
-                } else {
-                    now.saturating_sub(last) > 180_000
-                };
-                if idle_exit {
-                    stop.store(true, Ordering::SeqCst);
-                    let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(200));
-                    break;
-                }
-            }
-        });
-    }
     if let Some(j) = handle.join.take() {
         let _ = j.join();
     }
@@ -792,8 +977,8 @@ fn handle_connection(stream: &mut TcpStream, state: &UiServerState) {
             let window = TimeWindow::parse(params.get("window").map(String::as_str).unwrap_or("24h"));
             let client = params.get("client").map(String::as_str);
             let project = params.get("project").map(String::as_str);
-            let events = metrics::read_events_from_path(&state.ledger_path);
-            let agents = install::inspect_agent_status();
+            let events = read_events_cached(&state.ledger_path, &state.ledger_cache);
+            let agents = inspect_agent_status_cached(&state.agent_cache, AGENT_STATUS_TTL);
             let snap = metrics::aggregate(
                 &events,
                 window,
@@ -816,7 +1001,12 @@ fn handle_connection(stream: &mut TcpStream, state: &UiServerState) {
                 .store(metrics::now_unix_ms(), Ordering::Relaxed);
             state.goodbye_ms.store(0, Ordering::Relaxed);
             match metrics::reset_metrics_at_path(&state.ledger_path) {
-                Ok(()) => write_response(stream, 200, "OK", "application/json", br#"{"ok":true}"#),
+                Ok(()) => {
+                    if let Ok(mut guard) = state.ledger_cache.lock() {
+                        *guard = LedgerCache::default();
+                    }
+                    write_response(stream, 200, "OK", "application/json", br#"{"ok":true}"#);
+                }
                 Err(e) => {
                     let body = serde_json::json!({ "ok": false, "error": e }).to_string();
                     write_response(stream, 500, "Internal Server Error", "application/json", body.as_bytes());
@@ -838,6 +1028,13 @@ fn handle_connection(stream: &mut TcpStream, state: &UiServerState) {
                     write_response(stream, 500, "Internal Server Error", "application/json", body.as_bytes());
                 }
             }
+        }
+        ("GET", "/api/ping") => {
+            state
+                .last_activity_ms
+                .store(metrics::now_unix_ms(), Ordering::Relaxed);
+            state.goodbye_ms.store(0, Ordering::Relaxed);
+            write_response(stream, 204, "No Content", "text/plain; charset=utf-8", b"");
         }
         ("POST", "/api/goodbye") => {
             state
@@ -1434,6 +1631,141 @@ mod tests {
 
         drop(held);
         srv.stop_and_join();
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn ledger_cache_hits_on_unchanged_tails_appends_and_resets_on_truncation() {
+        let tmp = std::env::temp_dir().join(format!("fastsh-ui-ledger-cache-{}.jsonl", std::process::id()));
+        let _ = fs::remove_file(&tmp);
+        let cache = Mutex::new(LedgerCache::default());
+
+        // Missing file returns empty without error
+        assert!(read_events_cached(&tmp, &cache).is_empty());
+
+        let mk_ev = |ts: u64| metrics::MetricEvent {
+            v: 1,
+            ts,
+            client: "cli".into(),
+            project: "fastsh".into(),
+            tool: "run".into(),
+            ops: vec!["echo".into()],
+            op_sig: "echo".into(),
+            jobs: 1,
+            builtin: 1,
+            external: 0,
+            failed: 0,
+            timed_out: 0,
+            reaped: 0,
+            dag: false,
+            web_hits: 0,
+            web_cached: 0,
+            effective_raw_b: 10,
+            web_raw_b: 0,
+            sent_b: 10,
+            spilled: false,
+            host_spill_risk: false,
+            ms: 1,
+            slowest_ms: 1,
+            slowest_op: None,
+        };
+
+        metrics::record_event_to_path(&tmp, &mk_ev(1000));
+        let r1 = read_events_cached(&tmp, &cache);
+        assert_eq!(r1.len(), 1);
+        assert_eq!(r1[0].ts, 1000);
+
+        // Unchanged (mtime, len) returns exact same Arc allocation
+        let r2 = read_events_cached(&tmp, &cache);
+        assert!(Arc::ptr_eq(&r1, &r2));
+
+        // Append a second event -> incremental tail read picks it up
+        metrics::record_event_to_path(&tmp, &mk_ev(2000));
+        let r3 = read_events_cached(&tmp, &cache);
+        assert_eq!(r3.len(), 2);
+        assert_eq!(r3[1].ts, 2000);
+
+        // Truncate/rewrite to a smaller event -> full reload drops old events
+        fs::write(&tmp, format!("{}\n", serde_json::to_string(&mk_ev(3000)).unwrap())).unwrap();
+        let r4 = read_events_cached(&tmp, &cache);
+        assert_eq!(r4.len(), 1);
+        assert_eq!(r4[0].ts, 3000);
+
+        // Reset to empty -> clears cache
+        fs::write(&tmp, b"").unwrap();
+        let r5 = read_events_cached(&tmp, &cache);
+        assert!(r5.is_empty());
+
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn agent_status_cache_respects_ttl() {
+        let cache = Mutex::new(None);
+        let first = inspect_agent_status_cached(&cache, Duration::from_secs(15));
+        assert!(!first.is_empty());
+        {
+            let guard = cache.lock().unwrap();
+            assert!(guard.is_some());
+        }
+        // Within TTL: returns cached snapshot cleanly
+        let second = inspect_agent_status_cached(&cache, Duration::from_secs(15));
+        assert_eq!(first.len(), second.len());
+
+        // Zero TTL forces refresh without error
+        let third = inspect_agent_status_cached(&cache, Duration::ZERO);
+        assert_eq!(first.len(), third.len());
+    }
+
+    #[test]
+    fn browser_mode_watchdog_stops_server_via_goodbye_without_child_handle() {
+        assert!(!should_watchdog_stop(10_000, 1_000, 9_500, 0, true, 3_000));
+        assert!(!should_watchdog_stop(10_000, 1_000, 9_500, 8_500, true, 3_000));
+        // Reload cleared/outdated goodbye (last_activity > goodbye) must NOT stop
+        assert!(!should_watchdog_stop(15_000, 1_000, 12_000, 11_000, true, 3_000));
+        // Goodbye expired with no newer activity -> stop
+        assert!(should_watchdog_stop(15_000, 1_000, 11_000, 11_000, true, 3_000));
+        // Idle exit when browser closed silently
+        assert!(should_watchdog_stop(62_000, 1_000, 0, 0, true, 3_000));
+        assert!(should_watchdog_stop(190_000, 1_000, 5_000, 0, true, 3_000));
+
+        // Live end-to-end test simulating `--browser` mode (`app_child = None`)
+        let tmp = std::env::temp_dir().join(format!("fastsh-ui-browser-wd-{}.jsonl", std::process::id()));
+        let _ = fs::remove_file(&tmp);
+        let mut srv = start_ui_server_background(0, Some(tmp.clone())).unwrap();
+        let port = srv.addr.port();
+        let tok = srv.token.clone();
+
+        let wd = spawn_ui_watchdog_with_timings(
+            srv.addr,
+            srv.stop.clone(),
+            srv.last_activity_ms.clone(),
+            srv.goodbye_ms.clone(),
+            None,
+            Duration::from_millis(25),
+            60,
+        );
+
+        let (code_ping, _) = send_raw_http(
+            srv.addr,
+            &format!("GET /api/ping HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        );
+        assert_eq!(code_ping, 204);
+
+        let (code_gb, _) = send_raw_http(
+            srv.addr,
+            &format!("POST /api/goodbye HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Fastsh-Token: {tok}\r\nContent-Length: 0\r\n\r\n"),
+        );
+        assert_eq!(code_gb, 200);
+
+        let t0 = Instant::now();
+        wd.join().unwrap();
+        srv.join.take().unwrap().join().unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "--browser watchdog took too long to stop server ({:?})",
+            t0.elapsed()
+        );
         let _ = fs::remove_file(&tmp);
     }
 }

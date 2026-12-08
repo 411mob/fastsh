@@ -83,7 +83,7 @@ Get-FileHash .\fastsh-windows-x86_64.exe -Algorithm SHA256
 Restart your agent (or reload MCP servers), then run `fastsh doctor` to benchmark your own PC in 1 second.
 
 - **Works with 13 AI clients:** Antigravity, Claude Code, Claude Desktop, Cursor, Windsurf, Codex CLI, ZCode, DSH, Grok, Hermes, OpenCode, Muse, and Pi (saves `.fastsh.bak` backups, leaves existing MCP servers untouched, and adds a Windows Start Menu shortcut so `fastsh` shows up in Windows Search).
-- **Enforced by default (`--with-rules`):** Writes usage rules for Antigravity (`always_on`), Claude Code, ZCode, DSH, Grok, Hermes, OpenCode, and Pi — plus lightweight `PreToolUse` enforcement hooks/guards for Antigravity, Claude Code, ZCode, DSH, and Pi — gated strictly on `fastsh` MCP being detected and configured for that host (`--no-hooks` installs rules only; add `# allow-shell` or set `FASTSH_DISABLE_HOOK=1` to bypass).
+- **Enforced by default (`--with-rules`):** Writes task-based usage rules for Antigravity (`always_on`), Claude Code, ZCode, DSH, Grok, Hermes, OpenCode, and Pi — plus lightweight `PreToolUse` enforcement hooks/guards for Antigravity, Claude Code, ZCode, DSH, and Pi — gated strictly on `fastsh` MCP being detected and configured for that host (`--no-hooks` installs rules without hooks or `# allow-shell` guidance; add `# allow-shell` or set `FASTSH_DISABLE_HOOK=1` to bypass active hooks).
 - **Reversible & zero-trust:** `fastsh uninstall` cleanly removes MCP entries, rules, `fastsh` hooks, and the Start Menu shortcut. Prebuilt binaries compile on GitHub Actions (not yet Authenticode-signed, so SmartScreen may prompt once) — verify `SHA256SUMS.txt` or build locally in 3 lines:
 
 ```powershell
@@ -91,6 +91,14 @@ cargo test --locked
 cargo build --release --locked
 .\target\release\fastsh.exe doctor
 ```
+
+---
+
+## Security Boundaries & Opt-Outs
+
+- **`--root` / `FASTSH_ROOT` scope (built-in FS fence + `cwd`, not an OS sandbox):** `--root` restricts `fastsh` built-in file reads, writes, unlinks, redirects, globs, recursive `cp`/`rm`, `fetch -o`, and `cwd` inside the target directory (with eager symlink and NTFS junction canonicalization). It is **not** an OS process or network sandbox — external binaries (`git`, `cargo`, `node`, `python`, `powershell`, etc.) run under your normal Windows user token. Use a VM, container, or Windows Sandbox for untrusted code.
+- **`fetch` SSRF policy (`LoopbackOnly` vs `Strict`):** Direct `fetch` permits `LoopbackOnly` targets (`127.0.0.1`, `localhost`, `[::1]`) for inspecting local dev servers while blocking cloud IMDS (`169.254.169.254`), RFC1918 private ranges, CGNAT, link-local, `.local`/`.internal`, reserved IPv4/IPv6 ranges, and fail-closed DNS errors. Any cross-origin redirect and all `websearch --fetch` calls enforce `Strict` mode, which blocks loopback targets as well.
+- **`FASTSH_NO_BUILTIN` opt-out & shell fallback:** Set `FASTSH_NO_BUILTIN=awk,jq` (or `1` / `*`) to bypass specific (or all) `fastsh` built-ins and invoke external `PATH` binaries directly. If `fastsh` returns `shell parse error` or `unsupported flag` (or if arithmetic `$(( ))` produces empty stdout — check `stderr`), fall back immediately to the native shell.
 
 ---
 
