@@ -663,11 +663,11 @@ fn arxiv_pdf_hint(url: &Url, mime: &str) -> String {
     String::new()
 }
 
+#[cfg(test)]
 pub async fn fetch_url(opts: FetchOptions) -> FetchResult {
     fetch_url_internal(opts, true, true, None).await
 }
 
-#[allow(dead_code)]
 pub async fn fetch_url_with_root(opts: FetchOptions, root: Option<&Path>) -> FetchResult {
     fetch_url_internal(opts, true, true, root).await
 }

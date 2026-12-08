@@ -1,5 +1,3 @@
-#![allow(dead_code)] // Temporary during Phase 1A/1B; remove in Phase 1C.
-
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};

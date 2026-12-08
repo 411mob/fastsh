@@ -194,7 +194,6 @@ impl SessionManager {
         Ok(())
     }
 
-    #[allow(dead_code)]
     pub fn list(&self) -> Result<String, String> {
         let t0 = Instant::now();
         let snap: Vec<SessionSnapshotRow> = {

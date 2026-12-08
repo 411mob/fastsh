@@ -1728,7 +1728,7 @@ impl ShellCommand for FetchCommand {
             };
 
             let out_saved = opts.out_file.clone();
-            let res = web::fetch_url(opts).await;
+            let res = web::fetch_url_with_root(opts, ctx.root.as_deref()).await;
             if let Some(p) = out_saved {
                 if res.exit_code == 0 {
                     workspace_cache::global().invalidate_file_mutation(&p, true);
@@ -8752,7 +8752,7 @@ pub(crate) fn dispatch_subcommand(
                 }
             };
             let out_saved = opts.out_file.clone();
-            let res = block_on_tokio_future(web::fetch_url(opts));
+            let res = block_on_tokio_future(web::fetch_url_with_root(opts, ctx.root.as_deref()));
             if let Some(p) = out_saved {
                 if res.exit_code == 0 {
                     workspace_cache::global().invalidate_file_mutation(&p, true);
@@ -9765,6 +9765,60 @@ mod tests {
                 let _ = fs::remove_file(p.with_file_name(format!("{stem}.meta.json")));
             }
         }
+        let _ = fs::remove_dir_all(&root_dir);
+    }
+
+    #[tokio::test]
+    async fn fetch_out_dot_under_root_fails_safely_without_tmp_files() {
+        let root_dir = std::env::temp_dir().join(format!("fastsh-fetch-dot-root-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root_dir);
+        let sub_dir = root_dir.join("sub");
+        fs::create_dir_all(&sub_dir).unwrap();
+        let root_str = root_dir.to_string_lossy().to_string();
+        let sub_str = sub_dir.to_string_lossy().to_string();
+        let url = "http://127.0.0.1:1/never-reached";
+
+        let res_root = run_command_with_root(
+            &format!("fetch {url} -o ."),
+            Some(&root_str),
+            None,
+            Some(&root_dir),
+        )
+        .await
+        .unwrap();
+        assert_ne!(res_root.exit_code, 0);
+
+        let res_sub = run_command_with_root(
+            &format!("fetch {url} -o ."),
+            Some(&sub_str),
+            None,
+            Some(&root_dir),
+        )
+        .await
+        .unwrap();
+        assert_ne!(res_sub.exit_code, 0);
+
+        let res_env_sub = run_command_with_root(
+            &format!("env FOO=1 fetch {url} -o ."),
+            Some(&sub_str),
+            None,
+            Some(&root_dir),
+        )
+        .await
+        .unwrap();
+        assert_ne!(res_env_sub.exit_code, 0);
+
+        for dir in [&root_dir, &sub_dir] {
+            for entry in fs::read_dir(dir).unwrap() {
+                let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+                assert!(
+                    !name.contains(".tmp."),
+                    "unexpected temp file '{name}' in {}",
+                    dir.display()
+                );
+            }
+        }
+
         let _ = fs::remove_dir_all(&root_dir);
     }
 

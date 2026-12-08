@@ -186,7 +186,7 @@ struct RunBatchArgs {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct SessionArgs {
-    /// Session action: "start", "read", "write", or "kill"
+    /// Session action: "start", "read", "write", "kill", or "list"
     action: String,
     /// Session ID returned by "start" (required for read, write, kill)
     id: Option<String>,
@@ -400,7 +400,7 @@ impl FastshMcp {
         }
     }
 
-    #[tool(description = "Manage long-running background processes or REPL sessions (start, read, write, kill) with optional `wait_for` regex or `port:<N>` readiness check.")]
+    #[tool(description = "Manage long-running background processes or REPL sessions (start, read, write, kill, list) with optional `wait_for` regex or `port:<N>` readiness check.")]
     async fn session(
         &self,
         ctx: rmcp::service::RequestContext<rmcp::RoleServer>,
@@ -471,8 +471,9 @@ impl FastshMcp {
                         .ok_or_else(|| "session kill requires `id`".to_string())?;
                     sessions.kill(id)
                 }
+                "list" => sessions.list(),
                 other => Err(format!(
-                    "unknown session action '{other}' (expected start, read, write, or kill)"
+                    "unknown session action '{other}' (expected start, read, write, kill, or list)"
                 )),
             }
         })
