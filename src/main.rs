@@ -1,3 +1,4 @@
+mod atomic_fs;
 mod builtins_code;
 mod builtins_text;
 mod diff;
