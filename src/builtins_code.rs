@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use deno_task_shell::{ExecuteResult, ShellCommand, ShellCommandContext, ShellPipeReader, ShellPipeWriter};
 use futures::future::LocalBoxFuture;
@@ -10,7 +10,10 @@ use grep_matcher::Matcher;
 use grep_regex::RegexMatcherBuilder;
 use serde_json::{Map, Number, Value};
 
-use crate::shell::{arg_strings, format_path_display, check_path_within_root_access, ExecCtx, PathAccess};
+use crate::shell::{
+    arg_strings, canonicalize_clean, check_path_within_root_access, format_path_display, ExecCtx,
+    PathAccess,
+};
 use crate::workspace_cache;
 
 const MAX_JQ_DEPTH: usize = 128;
@@ -117,6 +120,9 @@ pub(crate) fn run_jq_sync(
 
     let mut inputs: Vec<Value> = Vec::new();
     for t in targets {
+        if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+            return 124;
+        }
         let raw_bytes = if t == "-" {
             let mut b = Vec::new();
             if let Err(e) = stdin.clone().pipe_to(&mut b) {
@@ -144,6 +150,9 @@ pub(crate) fn run_jq_sync(
         let text = raw_text.strip_prefix('\u{feff}').unwrap_or(&raw_text);
         let de = serde_json::Deserializer::from_str(text).into_iter::<Value>();
         for item in de {
+            if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                return 124;
+            }
             match item {
                 Ok(v) => inputs.push(v),
                 Err(e) => {
@@ -157,9 +166,15 @@ pub(crate) fn run_jq_sync(
     let roots = if slurp { vec![Value::Array(inputs)] } else { inputs };
     let mut results = Vec::new();
     for root in roots {
-        match eval_jq(&ast, &root) {
+        if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+            return 124;
+        }
+        match eval_jq(&ast, &root, &ctx.stats.abort_flag) {
             Ok(mut vals) => results.append(&mut vals),
             Err(e) => {
+                if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                    return 124;
+                }
                 let _ = stderr.write_line(&e);
                 return 5;
             }
@@ -169,6 +184,9 @@ pub(crate) fn run_jq_sync(
     let mut out = String::new();
     let mut last_truthy = false;
     for v in &results {
+        if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+            return 124;
+        }
         last_truthy = !matches!(v, Value::Null | Value::Bool(false));
         if raw_out {
             if let Value::String(s) = v {
@@ -755,11 +773,19 @@ fn jq_contains(hay: &Value, needle: &Value) -> bool {
     }
 }
 
-fn eval_jq(expr: &JqExpr, input: &Value) -> Result<Vec<Value>, String> {
-    eval_jq_depth(expr, input, 0)
+fn eval_jq(expr: &JqExpr, input: &Value, abort: &AtomicBool) -> Result<Vec<Value>, String> {
+    eval_jq_depth(expr, input, 0, abort)
 }
 
-fn eval_jq_depth(expr: &JqExpr, input: &Value, depth: usize) -> Result<Vec<Value>, String> {
+fn eval_jq_depth(
+    expr: &JqExpr,
+    input: &Value,
+    depth: usize,
+    abort: &AtomicBool,
+) -> Result<Vec<Value>, String> {
+    if abort.load(Ordering::Relaxed) {
+        return Err("jq: aborted".into());
+    }
     if depth > MAX_JQ_DEPTH {
         return Err("jq: evaluation exceeded maximum recursion depth".into());
     }
@@ -768,16 +794,19 @@ fn eval_jq_depth(expr: &JqExpr, input: &Value, depth: usize) -> Result<Vec<Value
         JqExpr::Empty => Ok(Vec::new()),
         JqExpr::Literal(v) => Ok(vec![v.clone()]),
         JqExpr::Pipe(l, r) => {
-            let mid = eval_jq_depth(l, input, depth + 1)?;
+            let mid = eval_jq_depth(l, input, depth + 1, abort)?;
             let mut out = Vec::new();
             for m in mid {
-                out.append(&mut eval_jq_depth(r, &m, depth + 1)?);
+                if abort.load(Ordering::Relaxed) {
+                    return Err("jq: aborted".into());
+                }
+                out.append(&mut eval_jq_depth(r, &m, depth + 1, abort)?);
             }
             Ok(out)
         }
         JqExpr::Comma(l, r) => {
-            let mut out = eval_jq_depth(l, input, depth + 1)?;
-            out.append(&mut eval_jq_depth(r, input, depth + 1)?);
+            let mut out = eval_jq_depth(l, input, depth + 1, abort)?;
+            out.append(&mut eval_jq_depth(r, input, depth + 1, abort)?);
             Ok(out)
         }
         JqExpr::Field(name, opt) => match input {
@@ -829,20 +858,20 @@ fn eval_jq_depth(expr: &JqExpr, input: &Value, depth: usize) -> Result<Vec<Value
             let Some(sub) = inner else {
                 return Ok(vec![Value::Array(Vec::new())]);
             };
-            Ok(vec![Value::Array(eval_jq_depth(sub, input, depth + 1)?)])
+            Ok(vec![Value::Array(eval_jq_depth(sub, input, depth + 1, abort)?)])
         }
         JqExpr::ObjCtor(fields) => {
             let mut m = Map::new();
             for (k, v_expr) in fields {
                 let k_str = match k {
                     JqKey::Static(s) => s.clone(),
-                    JqKey::Dynamic(ke) => eval_jq_depth(ke, input, depth + 1)?
+                    JqKey::Dynamic(ke) => eval_jq_depth(ke, input, depth + 1, abort)?
                         .into_iter()
                         .next()
                         .and_then(|v| v.as_str().map(|s| s.to_string()))
                         .unwrap_or_default(),
                 };
-                let val = eval_jq_depth(v_expr, input, depth + 1)?
+                let val = eval_jq_depth(v_expr, input, depth + 1, abort)?
                     .into_iter()
                     .next()
                     .unwrap_or(Value::Null);
@@ -852,38 +881,38 @@ fn eval_jq_depth(expr: &JqExpr, input: &Value, depth: usize) -> Result<Vec<Value
         }
         JqExpr::BinOp(op, l, r) => {
             if op == "and" {
-                let lv = eval_jq_depth(l, input, depth + 1)?
+                let lv = eval_jq_depth(l, input, depth + 1, abort)?
                     .into_iter()
                     .next()
                     .unwrap_or(Value::Null);
                 if !jq_truthy(&lv) {
                     return Ok(vec![Value::Bool(false)]);
                 }
-                let rv = eval_jq_depth(r, input, depth + 1)?
+                let rv = eval_jq_depth(r, input, depth + 1, abort)?
                     .into_iter()
                     .next()
                     .unwrap_or(Value::Null);
                 return Ok(vec![Value::Bool(jq_truthy(&rv))]);
             }
             if op == "or" {
-                let lv = eval_jq_depth(l, input, depth + 1)?
+                let lv = eval_jq_depth(l, input, depth + 1, abort)?
                     .into_iter()
                     .next()
                     .unwrap_or(Value::Null);
                 if jq_truthy(&lv) {
                     return Ok(vec![Value::Bool(true)]);
                 }
-                let rv = eval_jq_depth(r, input, depth + 1)?
+                let rv = eval_jq_depth(r, input, depth + 1, abort)?
                     .into_iter()
                     .next()
                     .unwrap_or(Value::Null);
                 return Ok(vec![Value::Bool(jq_truthy(&rv))]);
             }
-            let lv = eval_jq_depth(l, input, depth + 1)?
+            let lv = eval_jq_depth(l, input, depth + 1, abort)?
                 .into_iter()
                 .next()
                 .unwrap_or(Value::Null);
-            let rv = eval_jq_depth(r, input, depth + 1)?
+            let rv = eval_jq_depth(r, input, depth + 1, abort)?
                 .into_iter()
                 .next()
                 .unwrap_or(Value::Null);
@@ -1121,7 +1150,9 @@ fn eval_jq_depth(expr: &JqExpr, input: &Value, depth: usize) -> Result<Vec<Value
             },
             "select" => {
                 let Some(cond) = arg else { return Ok(vec![input.clone()]); };
-                let ok = eval_jq_depth(cond, input, depth + 1)?.into_iter().any(|v| jq_truthy(&v));
+                let ok = eval_jq_depth(cond, input, depth + 1, abort)?
+                    .into_iter()
+                    .any(|v| jq_truthy(&v));
                 Ok(if ok { vec![input.clone()] } else { Vec::new() })
             }
             "map" => {
@@ -1129,7 +1160,10 @@ fn eval_jq_depth(expr: &JqExpr, input: &Value, depth: usize) -> Result<Vec<Value
                 let Value::Array(arr) = input else { return Err("jq: map requires array".into()); };
                 let mut out = Vec::new();
                 for item in arr {
-                    out.append(&mut eval_jq_depth(sub, item, depth + 1)?);
+                    if abort.load(Ordering::Relaxed) {
+                        return Err("jq: aborted".into());
+                    }
+                    out.append(&mut eval_jq_depth(sub, item, depth + 1, abort)?);
                 }
                 Ok(vec![Value::Array(out)])
             }
@@ -1138,7 +1172,13 @@ fn eval_jq_depth(expr: &JqExpr, input: &Value, depth: usize) -> Result<Vec<Value
                 let Value::Array(arr) = input else { return Err("jq: sort_by requires array".into()); };
                 let mut keyed: Vec<(Value, Value)> = Vec::with_capacity(arr.len());
                 for item in arr {
-                    let k = eval_jq_depth(sub, item, depth + 1)?.into_iter().next().unwrap_or(Value::Null);
+                    if abort.load(Ordering::Relaxed) {
+                        return Err("jq: aborted".into());
+                    }
+                    let k = eval_jq_depth(sub, item, depth + 1, abort)?
+                        .into_iter()
+                        .next()
+                        .unwrap_or(Value::Null);
                     keyed.push((k, item.clone()));
                 }
                 keyed.sort_by(|a, b| jq_val_cmp(&a.0, &b.0));
@@ -1149,7 +1189,13 @@ fn eval_jq_depth(expr: &JqExpr, input: &Value, depth: usize) -> Result<Vec<Value
                 let Value::Array(arr) = input else { return Err("jq: group_by requires array".into()); };
                 let mut groups: BTreeMap<String, Vec<Value>> = BTreeMap::new();
                 for item in arr {
-                    let k = eval_jq_depth(sub, item, depth + 1)?.into_iter().next().unwrap_or(Value::Null);
+                    if abort.load(Ordering::Relaxed) {
+                        return Err("jq: aborted".into());
+                    }
+                    let k = eval_jq_depth(sub, item, depth + 1, abort)?
+                        .into_iter()
+                        .next()
+                        .unwrap_or(Value::Null);
                     let key_s = serde_json::to_string(&k).unwrap_or_default();
                     groups.entry(key_s).or_default().push(item.clone());
                 }
@@ -1157,7 +1203,10 @@ fn eval_jq_depth(expr: &JqExpr, input: &Value, depth: usize) -> Result<Vec<Value
             }
             "has" => {
                 let Some(sub) = arg else { return Ok(vec![Value::Bool(false)]); };
-                let k = eval_jq_depth(sub, input, depth + 1)?.into_iter().next().unwrap_or(Value::Null);
+                let k = eval_jq_depth(sub, input, depth + 1, abort)?
+                    .into_iter()
+                    .next()
+                    .unwrap_or(Value::Null);
                 let res = match (input, &k) {
                     (Value::Object(m), Value::String(s)) => m.contains_key(s),
                     (Value::Array(a), Value::Number(n)) => n.as_u64().map(|u| (u as usize) < a.len()).unwrap_or(false),
@@ -1167,7 +1216,10 @@ fn eval_jq_depth(expr: &JqExpr, input: &Value, depth: usize) -> Result<Vec<Value
             }
             "contains" | "startswith" | "endswith" | "test" => {
                 let Some(sub) = arg else { return Ok(vec![Value::Bool(false)]); };
-                let needle = eval_jq_depth(sub, input, depth + 1)?.into_iter().next().unwrap_or(Value::Null);
+                let needle = eval_jq_depth(sub, input, depth + 1, abort)?
+                    .into_iter()
+                    .next()
+                    .unwrap_or(Value::Null);
                 if name == "contains" {
                     return Ok(vec![Value::Bool(jq_contains(input, &needle))]);
                 }
@@ -1370,6 +1422,9 @@ pub(crate) fn run_outline_sync(
 
     let mut files = Vec::new();
     for t in &targets {
+        if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+            return (124, String::new(), String::new());
+        }
         let full = match ctx.resolve_path(cwd, t, PathAccess::Read) {
             Ok(p) => p,
             Err(msg) => return (1, String::new(), format!("{msg}\n")),
@@ -1377,22 +1432,29 @@ pub(crate) fn run_outline_sync(
         if full.is_file() {
             files.push((full, false));
         } else if full.is_dir() {
+            let walk_root = canonicalize_clean(&full).unwrap_or_else(|_| full.clone());
             let cache = workspace_cache::global();
-            if let Some(tree) = cache.get_tree(&full, false, false, None) {
+            if let Some(tree) = cache.get_tree(&walk_root, false, false, None) {
                 for e in tree.entries.iter().filter(|e| e.is_file && ctx.root.as_ref().is_none_or(|r| check_path_within_root_access(r, &e.abs_path, PathAccess::Read).is_ok())) {
+                    if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                        return (124, String::new(), String::new());
+                    }
                     files.push((e.abs_path.clone(), true));
                 }
             } else {
                 let ticket = if ctx.root.is_none() {
-                    cache.begin_watched_walk(&full)
+                    cache.begin_watched_walk(&walk_root)
                 } else {
                     None
                 };
                 let mut tree_entries = Vec::new();
                 let mut walk_failed = false;
-                let roots = [full.clone()];
+                let roots = [walk_root.clone()];
                 let apply_default_noise = !crate::shell::root_has_gitignore(&roots);
                 for entry in crate::shell::build_walk(&roots, true, false, false, None, apply_default_noise, 4).build() {
+                    if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                        return (124, String::new(), String::new());
+                    }
                     let Ok(e) = entry else {
                         walk_failed = true;
                         continue;
@@ -1403,12 +1465,12 @@ pub(crate) fn run_outline_sync(
                     if ctx.root.as_ref().is_none_or(|r| check_path_within_root_access(r, &p, PathAccess::Read).is_ok()) {
                         if is_f { files.push((p.clone(), ticket.is_some())); }
                         if ticket.is_some() && (is_f || (is_d && depth > 0)) {
-                            tree_entries.push(workspace_cache::CachedFileEntry { abs_path: p.clone(), rel_path: format_path_display(&full, &p), file_name: p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string(),
+                            tree_entries.push(workspace_cache::CachedFileEntry { abs_path: p.clone(), rel_path: format_path_display(&walk_root, &p), file_name: p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string(),
                                 ext_lower: if is_f { p.extension().and_then(|x| x.to_str()).map(|x| x.to_ascii_lowercase()).unwrap_or_default() } else { String::new() }, is_dir: is_d, is_file: is_f, is_symlink: is_l });
                         }
                     }
                 }
-                if !walk_failed && ticket.is_some() { cache.put_tree(&full, false, false, None, tree_entries, 0, ticket); }
+                if !walk_failed && ticket.is_some() { cache.put_tree(&walk_root, false, false, None, tree_entries, 0, ticket); }
             }
         } else {
             return (1, String::new(), format!("outline: {t}: not found\n"));
@@ -1421,6 +1483,9 @@ pub(crate) fn run_outline_sync(
     let mut truncated = false;
     let cache = workspace_cache::global();
     'files: for (file, watched) in files {
+        if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+            return (124, out, String::new());
+        }
         if max_lines > 0 && emitted >= max_lines {
             truncated = true;
             break;
@@ -1451,9 +1516,13 @@ pub(crate) fn run_outline_sync(
         if memchr::memchr(0, &bytes[..bytes.len().min(8192)]).is_some() {
             continue;
         }
-        let text = String::from_utf8_lossy(&bytes);
+        let text_cow = String::from_utf8_lossy(&bytes);
+        let text = text_cow.strip_prefix('\u{feff}').unwrap_or(&text_cow);
         let disp = format_path_display(cwd, &file);
         for (idx, line) in text.lines().enumerate() {
+            if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                return (124, out, String::new());
+            }
             if is_outline_line(&ext, line) {
                 let sig = line.trim_end().trim_end_matches('{').trim_end();
                 let _ = writeln!(out, "{disp}:{}: {sig}", idx + 1);
@@ -1633,22 +1702,23 @@ mod tests {
     fn jq_precedence_unary_recursion_and_values() {
         let doc = serde_json::json!({"a": 5, "arr": [1, null, "x"]});
 
+        let no_abort = AtomicBool::new(false);
         let mul_mod = parse_jq_expr("10 * 2 % 6").unwrap();
-        assert_eq!(eval_jq(&mul_mod, &doc).unwrap(), vec![serde_json::json!(2)]);
+        assert_eq!(eval_jq(&mul_mod, &doc, &no_abort).unwrap(), vec![serde_json::json!(2)]);
 
         let sub_add = parse_jq_expr("10 - 3 + 2").unwrap();
-        assert_eq!(eval_jq(&sub_add, &doc).unwrap(), vec![serde_json::json!(9)]);
+        assert_eq!(eval_jq(&sub_add, &doc, &no_abort).unwrap(), vec![serde_json::json!(9)]);
 
         let neg_field = parse_jq_expr("-.a").unwrap();
-        assert_eq!(eval_jq(&neg_field, &doc).unwrap(), vec![serde_json::json!(-5)]);
+        assert_eq!(eval_jq(&neg_field, &doc, &no_abort).unwrap(), vec![serde_json::json!(-5)]);
 
         let sci = parse_jq_expr("1e-5").unwrap();
-        let sci_res = eval_jq(&sci, &doc).unwrap();
+        let sci_res = eval_jq(&sci, &doc, &no_abort).unwrap();
         assert!((sci_res[0].as_f64().unwrap() - 1e-5).abs() < 1e-12);
 
         let vals = parse_jq_expr(".arr[] | values").unwrap();
         assert_eq!(
-            eval_jq(&vals, &doc).unwrap(),
+            eval_jq(&vals, &doc, &no_abort).unwrap(),
             vec![serde_json::json!(1), serde_json::json!("x")]
         );
 
@@ -1661,7 +1731,7 @@ mod tests {
         let parsed_doc: Value = serde_json::from_str(clean_raw).unwrap();
         let k_expr = parse_jq_expr(".k").unwrap();
         assert_eq!(
-            eval_jq(&k_expr, &parsed_doc).unwrap(),
+            eval_jq(&k_expr, &parsed_doc, &no_abort).unwrap(),
             vec![serde_json::json!("ok")]
         );
     }
@@ -1700,7 +1770,7 @@ mod tests {
 
         // jq i64::MIN % -1 must not panic
         let mod_expr = parse_jq_expr("-9223372036854775808 % -1").unwrap();
-        assert_eq!(eval_jq(&mod_expr, &serde_json::Value::Null).unwrap(), vec![serde_json::json!(0)]);
+        assert_eq!(eval_jq(&mod_expr, &serde_json::Value::Null, &AtomicBool::new(false)).unwrap(), vec![serde_json::json!(0)]);
 
         // outline includes Rust pub(crate), pub(super), unsafe fn, const fn, but still excludes pub use
         assert!(is_outline_line("rs", "pub(crate) fn helper() {}"));
@@ -1708,6 +1778,34 @@ mod tests {
         assert!(is_outline_line("rs", "unsafe fn danger() {}"));
         assert!(is_outline_line("rs", "const fn cval() -> usize { 1 }"));
         assert!(!is_outline_line("rs", "pub(crate) use foo::bar;"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn outline_strips_utf8_bom_on_line_one_and_jq_respects_abort() {
+        let base = std::env::temp_dir().join(format!("fastsh_code_bom_abort_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let rs = base.join("bom.rs");
+        fs::write(&rs, "\u{FEFF}pub fn bom_first_line() {}\npub fn second_line() {}\n").unwrap();
+
+        let ctx = ExecCtx {
+            stats: Arc::new(crate::shell::ExecStats::default()),
+            root: None,
+            abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
+        };
+        let (c, out, err) = run_outline_sync(&["bom.rs".into()], &base, &ctx);
+        assert_eq!(c, 0, "err: {err}");
+        assert!(out.contains("bom.rs:1: pub fn bom_first_line()"), "out: {out}");
+        assert!(out.contains("bom.rs:2: pub fn second_line()"), "out: {out}");
+        assert!(!out.contains('\u{FEFF}'));
+
+        let expr = parse_jq_expr(".[]").unwrap();
+        let doc = serde_json::json!([1, 2, 3]);
+        let aborted = AtomicBool::new(true);
+        assert!(eval_jq(&expr, &doc, &aborted).is_err());
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -234,17 +234,49 @@ impl FastshMcp {
     }
 }
 
+struct CancelBridgeGuard(Option<tokio::task::JoinHandle<()>>);
+
+impl Drop for CancelBridgeGuard {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            h.abort();
+        }
+    }
+}
+
+fn link_mcp_cancel(ctx: &rmcp::service::RequestContext<rmcp::RoleServer>) -> (shell::CancelHandle, CancelBridgeGuard) {
+    let cancel = shell::CancelHandle::new();
+    if ctx.ct.is_cancelled() {
+        cancel.cancel();
+        return (cancel, CancelBridgeGuard(None));
+    }
+    let ct = ctx.ct.clone();
+    let c = cancel.clone();
+    let handle = tokio::spawn(async move {
+        ct.cancelled().await;
+        c.cancel();
+    });
+    (cancel, CancelBridgeGuard(Some(handle)))
+}
+
 #[tool_router]
 impl FastshMcp {
     #[tool(description = "Run a single POSIX/bash command in-process (rg, grep, fd, find, ls, cat, head, tail, wc, sort, uniq, sed, diff, cut, tr, awk, jq, xargs, tee, nl, stat, du, outline, slice, fetch, websearch, mkdir, rm, cp, mv, fold, compact) or isolated Windows external .exe with zero orphan-pipe hangs.")]
-    async fn run(&self, Parameters(args): Parameters<RunArgs>) -> Result<CallToolResult, McpError> {
+    async fn run(
+        &self,
+        ctx: rmcp::service::RequestContext<rmcp::RoleServer>,
+        Parameters(args): Parameters<RunArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let t0 = Instant::now();
         let cap = args.max_output_bytes.unwrap_or(self.run_max_output_bytes);
         let compact = args.compact.unwrap_or(false);
-        match shell::run_command_with_root(
+        let (cancel, _guard) = link_mcp_cancel(&ctx);
+        match shell::run_command_with_root_cancel(
             &args.cmd,
             args.cwd.as_deref(),
             args.timeout_ms,
             self.root.as_deref(),
+            Some(cancel),
         )
         .await
         {
@@ -265,15 +297,50 @@ impl FastshMcp {
                     Ok(CallToolResult::success(vec![ContentBlock::text(measured.text)]))
                 }
             }
-            Err(e) => Ok(CallToolResult::error(vec![ContentBlock::text(format!(
-                "{e}\n[0ms · error]"
-            ))])),
+            Err(e) => {
+                let elapsed = t0.elapsed();
+                let msg = format!("{e}\n[{}ms · error]", elapsed.as_millis());
+                let err_out = shell::RunOutput {
+                    stdout: String::new(),
+                    stderr: e.to_string(),
+                    exit_code: 1,
+                    elapsed_ms: elapsed.as_millis(),
+                    elapsed_us: elapsed.as_micros(),
+                    used_builtin: true,
+                    used_external: false,
+                    reaped_helpers: 0,
+                    timed_out: false,
+                    web_tag: None,
+                    hint: None,
+                    source_ref: None,
+                    web_raw_bytes: 0,
+                    web_hits: 0,
+                    web_cached_hits: 0,
+                };
+                let measured = output::FormattedOutput {
+                    text: msg.clone(),
+                    raw_bytes: err_out.stderr.len(),
+                    sent_bytes: msg.len(),
+                    spilled: false,
+                };
+                let ev = metrics::build_run_event(
+                    &self.client(),
+                    "run",
+                    &args.cmd,
+                    args.cwd.as_deref(),
+                    &err_out,
+                    &measured,
+                );
+                metrics::record_event(&ev);
+                Ok(CallToolResult::error(vec![ContentBlock::text(msg)]))
+            }
         }
     }
 
     #[tool(description = "Run N commands in parallel (or DAG `after` order) using shorthand `cmds` + top-level `cwd` or `jobs` objects, enforcing a compact total response budget.")]
     async fn run_batch(
         &self,
+        ctx: rmcp::service::RequestContext<rmcp::RoleServer>,
         Parameters(args): Parameters<RunBatchArgs>,
     ) -> Result<CallToolResult, McpError> {
         let mut jobs: Vec<BatchJob> = Vec::new();
@@ -309,11 +376,13 @@ impl FastshMcp {
         let budget = args.max_output_bytes.unwrap_or(self.batch_max_output_bytes);
         let compact = args.compact.unwrap_or(false);
         let fail_fast = args.fail_fast.unwrap_or(false);
-        let batch_out = shell::run_batch_with_opts(
+        let (cancel, _guard) = link_mcp_cancel(&ctx);
+        let batch_out = shell::run_batch_with_opts_cancel(
             jobs.clone(),
             args.max_concurrency,
             self.root.as_deref(),
             fail_fast,
+            Some(cancel),
         )
         .await;
         let measured = output::format_budgeted_batch_measured(&batch_out, &jobs, budget, compact);
@@ -334,11 +403,26 @@ impl FastshMcp {
     #[tool(description = "Manage long-running background processes or REPL sessions (start, read, write, kill) with optional `wait_for` regex or `port:<N>` readiness check.")]
     async fn session(
         &self,
+        ctx: rmcp::service::RequestContext<rmcp::RoleServer>,
         Parameters(args): Parameters<SessionArgs>,
     ) -> Result<CallToolResult, McpError> {
         let t0 = Instant::now();
         let action_name = args.action.clone();
         let action_cwd = args.cwd.clone();
+        if ctx.ct.is_cancelled() {
+            let elapsed_ms = t0.elapsed().as_millis() as u64;
+            let msg = format!("session request cancelled\n[{elapsed_ms}ms · error]");
+            let ev = metrics::build_session_event(
+                &self.client(),
+                &action_name,
+                action_cwd.as_deref(),
+                elapsed_ms,
+                msg.len() as u64,
+                true,
+            );
+            metrics::record_event(&ev);
+            return Ok(CallToolResult::error(vec![ContentBlock::text(msg)]));
+        }
         let sessions = self.sessions.clone();
         let root = self.root.clone();
         let res = tokio::task::spawn_blocking(move || {
@@ -409,7 +493,7 @@ impl FastshMcp {
                 Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
             }
             Ok(Err(err)) => {
-                let msg = format!("{err}\n[0ms · error]");
+                let msg = format!("{err}\n[{elapsed_ms}ms · error]");
                 let ev = metrics::build_session_event(
                     &self.client(),
                     &action_name,
@@ -422,7 +506,7 @@ impl FastshMcp {
                 Ok(CallToolResult::error(vec![ContentBlock::text(msg)]))
             }
             Err(e) => {
-                let msg = format!("session task error: {e}\n[0ms · error]");
+                let msg = format!("session task error: {e}\n[{elapsed_ms}ms · error]");
                 let ev = metrics::build_session_event(
                     &self.client(),
                     &action_name,
@@ -459,14 +543,24 @@ impl ServerHandler for FastshMcp {
     }
 }
 
-fn resolve_cli_root(root_flag: Option<String>) -> anyhow::Result<Option<PathBuf>> {
+fn resolve_cli_root_from_env(
+    root_flag: Option<String>,
+    env_res: Result<String, std::env::VarError>,
+) -> anyhow::Result<Option<PathBuf>> {
     if let Some(r) = root_flag {
         return Ok(Some(shell::resolve_root_dir(&r)?));
     }
-    match std::env::var("FASTSH_ROOT") {
+    match env_res {
         Ok(val) => Ok(Some(shell::resolve_root_dir(&val)?)),
-        Err(_) => Ok(None),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            anyhow::bail!("FASTSH_ROOT is not valid Unicode/UTF-8")
+        }
     }
+}
+
+fn resolve_cli_root(root_flag: Option<String>) -> anyhow::Result<Option<PathBuf>> {
+    resolve_cli_root_from_env(root_flag, std::env::var("FASTSH_ROOT"))
 }
 
 fn main() -> anyhow::Result<()> {
@@ -493,10 +587,12 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
-    tokio::runtime::Builder::new_multi_thread()
+    let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .build()?
-        .block_on(async_main(cli))
+        .build()?;
+    let res = rt.block_on(async_main(cli));
+    rt.shutdown_timeout(std::time::Duration::from_millis(500));
+    res
 }
 
 async fn async_main(cli: Cli) -> anyhow::Result<()> {
@@ -720,5 +816,71 @@ mod tests {
     fn empty_root_is_rejected() {
         assert!(resolve_cli_root(Some("".to_string())).is_err());
         assert!(resolve_cli_root(Some("   ".to_string())).is_err());
+    }
+
+    #[test]
+    fn resolve_cli_root_fails_closed_on_not_unicode() {
+        let res = resolve_cli_root_from_env(
+            None,
+            Err(std::env::VarError::NotUnicode(std::ffi::OsString::from("bad_root"))),
+        );
+        assert!(res.is_err());
+        assert!(resolve_cli_root_from_env(None, Err(std::env::VarError::NotPresent))
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn mcp_run_error_records_metrics_and_session_error_reports_real_elapsed_ms() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(async move {
+            let svc = FastshMcp::new(None).serve(server_io).await.unwrap();
+            let _ = svc.waiting().await;
+        });
+
+        let (r, mut w) = tokio::io::split(client_io);
+        let mut reader = BufReader::new(r);
+
+        let msgs = [
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"run","arguments":{"cmd":"echo 'unterminated"}}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"session","arguments":{"action":"bogus"}}}"#,
+        ];
+        for m in msgs {
+            w.write_all(m.as_bytes()).await.unwrap();
+            w.write_all(b"\n").await.unwrap();
+        }
+        w.flush().await.unwrap();
+
+        let mut resps = Vec::new();
+        for _ in 0..4 {
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+            resps.push(v);
+        }
+
+        let tools_resp = resps.iter().find(|v| v["id"] == 2).unwrap();
+        let tools = tools_resp["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 3);
+        let raw_tools = serde_json::to_string(tools).unwrap();
+        assert!(!raw_tools.contains("\"anyOf\""));
+        assert!(!raw_tools.contains("\"oneOf\""));
+
+        let run_resp = resps.iter().find(|v| v["id"] == 3).unwrap();
+        assert_eq!(run_resp["result"]["isError"], true);
+
+        let sess_resp = resps.iter().find(|v| v["id"] == 4).unwrap();
+        assert_eq!(sess_resp["result"]["isError"], true);
+        let sess_text = sess_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(sess_text.contains("ms · error]"), "unexpected footer: {sess_text}");
+
+        drop(w);
+        drop(reader);
+        server_task.await.unwrap();
     }
 }

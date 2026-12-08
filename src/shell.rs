@@ -65,6 +65,38 @@ impl Drop for WalkPermit {
     }
 }
 
+/// Cancellation handle wired to MCP `RequestContext.ct` or batch cancellation.
+#[derive(Clone, Default)]
+pub struct CancelHandle {
+    cancelled: Arc<AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl CancelHandle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    pub async fn cancelled(&self) {
+        loop {
+            let notified = self.notify.notified();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
 /// Execution telemetry collected during a shell run.
 #[derive(Debug, Clone)]
 pub struct SourceRef {
@@ -458,7 +490,7 @@ pub fn resolve_cwd(cwd: Option<&str>) -> anyhow::Result<PathBuf> {
         _ => base,
     };
     let abs = std::path::absolute(&target)?;
-    Ok(abs)
+    Ok(canonicalize_clean(&abs).unwrap_or_else(|_| normalize_lexical_components(&abs)))
 }
 
 pub(crate) fn resolve_arg_path(cwd: &Path, raw: &str) -> PathBuf {
@@ -722,11 +754,25 @@ fn check_redirect_within_root(
                         .to_string(),
                 );
             };
-            if raw.eq_ignore_ascii_case("NUL") {
+            if literal_argv_word(w).is_none() {
+                return Err(
+                    "[blocked by --root: glob shell redirection is not allowed under --root]"
+                        .to_string(),
+                );
+            }
+            if raw.is_empty() {
+                return Err(
+                    "[blocked by --root: empty shell redirection is not allowed under --root]"
+                        .to_string(),
+                );
+            }
+            if raw.eq_ignore_ascii_case("NUL") || raw == "/dev/null" {
                 return Ok(());
             }
             let p = normalize_windows_path(&raw);
-            let cand = if p.is_absolute() || matches!(p.components().next(), Some(std::path::Component::Prefix(_))) {
+            let is_abs = p.is_absolute()
+                || matches!(p.components().next(), Some(std::path::Component::Prefix(_)));
+            let cand = if is_abs {
                 p
             } else if let Some(cur) = sim_cwd {
                 cur.join(p)
@@ -737,9 +783,194 @@ fn check_redirect_within_root(
                 );
             };
             check_path_within_root_access(r, &cand, PathAccess::Write)?;
+
+            let p_raw = Path::new(&raw);
+            let cand_raw = if p_raw.is_absolute() {
+                p_raw.to_path_buf()
+            } else if let Some(cur) = sim_cwd {
+                cur.join(p_raw)
+            } else {
+                return Err(
+                    "[blocked by --root: relative redirection after dynamic/conditional cd is not allowed under --root]"
+                        .to_string(),
+                );
+            };
+            if cand_raw != cand {
+                check_path_within_root_access(r, &cand_raw, PathAccess::Write)?;
+            }
             Ok(())
         }
     }
+}
+
+fn expand_word_parts_for_root_glob(parts: &[WordPart]) -> Result<Vec<Vec<WordPart>>, String> {
+    const MAX_BRACE_EXPAND: usize = 256;
+    let mut results: Vec<Vec<WordPart>> = vec![Vec::new()];
+    for part in parts {
+        match part {
+            WordPart::Brace(alternatives) => {
+                let mut expanded: Vec<Vec<WordPart>> = Vec::new();
+                for word in alternatives {
+                    expanded.extend(expand_word_parts_for_root_glob(word.parts())?);
+                    if expanded.len() > MAX_BRACE_EXPAND {
+                        return Err(
+                            "[blocked by --root: complex brace glob expansion is not allowed under --root]"
+                                .to_string(),
+                        );
+                    }
+                }
+                if expanded.is_empty() {
+                    continue;
+                }
+                let mut next = Vec::with_capacity(results.len().saturating_mul(expanded.len()));
+                for prefix in &results {
+                    for alt in &expanded {
+                        if next.len() >= MAX_BRACE_EXPAND {
+                            return Err(
+                                "[blocked by --root: complex brace glob expansion is not allowed under --root]"
+                                    .to_string(),
+                            );
+                        }
+                        let mut combined = Vec::with_capacity(prefix.len() + alt.len());
+                        combined.extend(prefix.iter().cloned());
+                        combined.extend(alt.iter().cloned());
+                        next.push(combined);
+                    }
+                }
+                results = next;
+            }
+            other => {
+                for r in &mut results {
+                    r.push(other.clone());
+                }
+            }
+        }
+    }
+    Ok(results)
+}
+
+fn check_flat_glob_within_root(
+    parts: &[WordPart],
+    sim_cwd: Option<&Path>,
+    root: &Path,
+    is_cmd_head: bool,
+) -> Result<(), String> {
+    if is_cmd_head
+        && parts.len() == 1
+        && matches!(&parts[0], WordPart::Text(t) if t == "[" || t == "]")
+    {
+        return Ok(());
+    }
+    if parts.len() == 1 && matches!(&parts[0], WordPart::Text(t) if t == "[" || t == "]") {
+        return Ok(());
+    }
+
+    let has_unquoted_glob = parts.iter().any(|p| match p {
+        WordPart::Text(t) => t.bytes().any(|b| matches!(b, b'*' | b'?' | b'[')),
+        _ => false,
+    });
+    if !has_unquoted_glob {
+        return Ok(());
+    }
+
+    let mut pattern_text = String::new();
+    for p in parts {
+        match p {
+            WordPart::Text(t) => pattern_text.push_str(t),
+            WordPart::Quoted(inner) => {
+                for ip in inner {
+                    if let WordPart::Text(t) = ip {
+                        for c in t.chars() {
+                            if matches!(c, '?' | '*' | '[' | ']') {
+                                pattern_text.push('[');
+                                pattern_text.push(c);
+                                pattern_text.push(']');
+                            } else {
+                                pattern_text.push(c);
+                            }
+                        }
+                    } else {
+                        return Err(
+                            "[blocked by --root: dynamic glob expansion is not allowed under --root]"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+            WordPart::Tilde => {
+                return Err(
+                    "[blocked by --root: tilde glob expansion is not allowed under --root]"
+                        .to_string(),
+                );
+            }
+            WordPart::Variable(_) | WordPart::Command(_) => {
+                return Err(
+                    "[blocked by --root: dynamic glob expansion is not allowed under --root]"
+                        .to_string(),
+                );
+            }
+            WordPart::Brace(_) => {}
+        }
+    }
+
+    let first_glob = pattern_text
+        .find(['*', '?', '['])
+        .unwrap_or(pattern_text.len());
+    let after_glob = &pattern_text[first_glob..];
+    if pattern_text.split(['/', '\\']).any(|seg| seg == "..") {
+        return Err(
+            "[blocked by --root: parent traversal inside glob is not allowed under --root]"
+                .to_string(),
+        );
+    }
+    let _ = after_glob;
+
+    let static_prefix = &pattern_text[..first_glob];
+    let lower_prefix = static_prefix.to_ascii_lowercase();
+    if lower_prefix.starts_with("http://") || lower_prefix.starts_with("https://") {
+        if sim_cwd.is_none() {
+            return Err(
+                "[blocked by --root: URL/glob after dynamic/conditional cd is not allowed under --root]"
+                    .to_string(),
+            );
+        }
+        return Ok(());
+    }
+    let dir_prefix = match static_prefix.rfind(['/', '\\']) {
+        Some(idx) => &static_prefix[..=idx],
+        None => ".",
+    };
+    let norm_prefix = normalize_windows_path(dir_prefix);
+    let is_abs = norm_prefix.is_absolute()
+        || matches!(
+            norm_prefix.components().next(),
+            Some(std::path::Component::Prefix(_))
+        );
+    let cand = if is_abs {
+        norm_prefix
+    } else if let Some(cur) = sim_cwd {
+        cur.join(norm_prefix)
+    } else {
+        return Err(
+            "[blocked by --root: relative glob after dynamic/conditional cd is not allowed under --root]"
+                .to_string(),
+        );
+    };
+    check_path_within_root_access(root, &cand, PathAccess::Read)?;
+    Ok(())
+}
+
+fn check_word_globs_within_root(
+    word: &parser::Word,
+    sim_cwd: Option<&Path>,
+    root: &Path,
+    is_cmd_head: bool,
+) -> Result<(), String> {
+    let expanded = expand_word_parts_for_root_glob(word.parts())?;
+    for parts in expanded {
+        check_flat_glob_within_root(&parts, sim_cwd, root, is_cmd_head)?;
+    }
+    Ok(())
 }
 
 fn collect_ast_commands(
@@ -769,17 +1000,29 @@ fn collect_ast_commands(
             }
         }
     }
-    for item in &list.items {
-        collect_sequence(&item.sequence, cwd, root, info)?;
+    collect_ast_commands_inner(list, cwd, root, info, false)
+}
+
+fn collect_ast_commands_inner(
+    list: &SequentialList,
+    cwd: &Path,
+    root: Option<&Path>,
+    info: &mut AstWalkInfo,
+    may_continue_on_fail: bool,
+) -> Result<(), String> {
+    for (idx, item) in list.items.iter().enumerate() {
+        let item_may_continue = may_continue_on_fail || (idx + 1 < list.items.len());
+        collect_sequence_inner(&item.sequence, cwd, root, info, item_may_continue)?;
     }
     Ok(())
 }
 
-fn collect_sequence(
+fn collect_sequence_inner(
     seq: &Sequence,
     cwd: &Path,
     root: Option<&Path>,
     info: &mut AstWalkInfo,
+    may_continue_on_fail: bool,
 ) -> Result<(), String> {
     match seq {
         Sequence::ShellVar(ev) => {
@@ -808,18 +1051,32 @@ fn collect_sequence(
                 }
             }
             info.has_builtin = true;
+            if let Some(r) = root {
+                check_word_globs_within_root(&ev.value, info.sim_cwd.as_deref(), r, false)?;
+            }
             collect_word_subcommands(&ev.value, cwd, root, info)?;
         }
         Sequence::Pipeline(p) => collect_pipeline_inner(&p.inner, cwd, root, info)?,
         Sequence::BooleanList(b) => {
             let before = info.sim_cwd.clone();
-            collect_sequence(&b.current, cwd, root, info)?;
-            if b.op == parser::BooleanListOperator::Or && info.sim_cwd != before {
-                info.sim_cwd = None;
-            }
-            collect_sequence(&b.next, cwd, root, info)?;
-            if b.op == parser::BooleanListOperator::Or && info.sim_cwd != before {
-                info.sim_cwd = None;
+            match b.op {
+                parser::BooleanListOperator::And => {
+                    collect_sequence_inner(&b.current, cwd, root, info, false)?;
+                    collect_sequence_inner(&b.next, cwd, root, info, may_continue_on_fail)?;
+                    if may_continue_on_fail && info.sim_cwd != before {
+                        info.sim_cwd = None;
+                    }
+                }
+                parser::BooleanListOperator::Or => {
+                    collect_sequence_inner(&b.current, cwd, root, info, true)?;
+                    if info.sim_cwd != before {
+                        info.sim_cwd = None;
+                    }
+                    collect_sequence_inner(&b.next, cwd, root, info, may_continue_on_fail)?;
+                    if info.sim_cwd != before {
+                        info.sim_cwd = None;
+                    }
+                }
             }
         }
     }
@@ -848,7 +1105,8 @@ fn collect_pipeline_inner(
             collect_command(&c.inner, cwd, root, info)?;
         }
         PipelineInner::PipeSequence(ps) => {
-            check_redirect_within_root(&ps.current.redirect, info.sim_cwd.as_deref(), root)?;
+            let saved_cwd = info.sim_cwd.clone();
+            check_redirect_within_root(&ps.current.redirect, saved_cwd.as_deref(), root)?;
             if let CommandInner::Simple(s) = &ps.current.inner {
                 let first_lower = s
                     .args
@@ -867,7 +1125,9 @@ fn collect_pipeline_inner(
                 }
             }
             collect_command(&ps.current.inner, cwd, root, info)?;
+            info.sim_cwd = saved_cwd.clone();
             collect_pipeline_inner(&ps.next, cwd, root, info)?;
+            info.sim_cwd = saved_cwd;
         }
     }
     Ok(())
@@ -888,9 +1148,15 @@ fn collect_command(
                             .to_string(),
                     );
                 }
+                if let Some(r) = root {
+                    check_word_globs_within_root(&ev.value, info.sim_cwd.as_deref(), r, false)?;
+                }
                 collect_word_subcommands(&ev.value, cwd, root, info)?;
             }
-            for w in &simple.args {
+            for (idx, w) in simple.args.iter().enumerate() {
+                if let Some(r) = root {
+                    check_word_globs_within_root(w, info.sim_cwd.as_deref(), r, idx == 0)?;
+                }
                 collect_word_subcommands(w, cwd, root, info)?;
             }
             if let Some(first) = simple.args.first() {
@@ -912,6 +1178,8 @@ fn collect_command(
                                                     .to_string(),
                                             );
                                         }
+                                    } else {
+                                        info.sim_cwd = None;
                                     }
                                 }
                             } else if lower == "cd" {
@@ -924,7 +1192,11 @@ fn collect_command(
                                         } else if let Some(ref cur) = info.sim_cwd {
                                             let cand = resolve_arg_path(cur, &raw);
                                             if let Ok(ok_dir) = check_path_within_root_access(r, &cand, PathAccess::Read) {
-                                                info.sim_cwd = Some(ok_dir);
+                                                if ok_dir.is_dir() {
+                                                    info.sim_cwd = canonicalize_clean(&ok_dir).ok();
+                                                } else {
+                                                    info.sim_cwd = None;
+                                                }
                                             } else {
                                                 info.sim_cwd = None;
                                             }
@@ -947,8 +1219,38 @@ fn collect_command(
         }
         CommandInner::Subshell(sub) => {
             let saved_cwd = info.sim_cwd.clone();
-            collect_ast_commands(sub, cwd, root, info)?;
+            collect_ast_commands_inner(sub, cwd, root, info, false)?;
             info.sim_cwd = saved_cwd;
+        }
+    }
+    Ok(())
+}
+
+fn collect_word_parts_subcommands(
+    parts: &[WordPart],
+    cwd: &Path,
+    root: Option<&Path>,
+    info: &mut AstWalkInfo,
+) -> Result<(), String> {
+    for part in parts {
+        match part {
+            WordPart::Command(sub) => {
+                let saved_cwd = info.sim_cwd.clone();
+                info.subst_depth += 1;
+                let res = collect_ast_commands_inner(sub, cwd, root, info, false);
+                info.subst_depth -= 1;
+                info.sim_cwd = saved_cwd;
+                res?;
+            }
+            WordPart::Quoted(inner) => {
+                collect_word_parts_subcommands(inner, cwd, root, info)?;
+            }
+            WordPart::Brace(words) => {
+                for w in words {
+                    collect_word_subcommands(w, cwd, root, info)?;
+                }
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -960,33 +1262,7 @@ fn collect_word_subcommands(
     root: Option<&Path>,
     info: &mut AstWalkInfo,
 ) -> Result<(), String> {
-    for part in word.parts() {
-        match part {
-            WordPart::Command(sub) => {
-                info.subst_depth += 1;
-                let res = collect_ast_commands(sub, cwd, root, info);
-                info.subst_depth -= 1;
-                res?;
-            }
-            WordPart::Quoted(inner) => {
-                for p in inner {
-                    if let WordPart::Command(sub) = p {
-                        info.subst_depth += 1;
-                        let res = collect_ast_commands(sub, cwd, root, info);
-                        info.subst_depth -= 1;
-                        res?;
-                    }
-                }
-            }
-            WordPart::Brace(words) => {
-                for w in words {
-                    collect_word_subcommands(w, cwd, root, info)?;
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(())
+    collect_word_parts_subcommands(word.parts(), cwd, root, info)
 }
 
 /// `deno_task_shell` uppercases variable names on read (`get_var`) and `export`,
@@ -1022,6 +1298,48 @@ fn uppercase_pipeline(inner: &mut PipelineInner) {
             }
             uppercase_pipeline(&mut ps.next);
         }
+    }
+}
+
+const DYN_EXEC_INTERNAL: &str = "__fastsh_dyn_exec";
+
+fn rewrite_dynamic_commands(list: &mut SequentialList) {
+    for item in &mut list.items {
+        rewrite_dyn_sequence(&mut item.sequence);
+    }
+}
+
+fn rewrite_dyn_sequence(seq: &mut Sequence) {
+    match seq {
+        Sequence::ShellVar(_) => {}
+        Sequence::Pipeline(p) => rewrite_dyn_pipeline(&mut p.inner),
+        Sequence::BooleanList(b) => {
+            rewrite_dyn_sequence(&mut b.current);
+            rewrite_dyn_sequence(&mut b.next);
+        }
+    }
+}
+
+fn rewrite_dyn_pipeline(inner: &mut PipelineInner) {
+    match inner {
+        PipelineInner::Command(c) => rewrite_dyn_command(&mut c.inner),
+        PipelineInner::PipeSequence(ps) => {
+            rewrite_dyn_command(&mut ps.current.inner);
+            rewrite_dyn_pipeline(&mut ps.next);
+        }
+    }
+}
+
+fn rewrite_dyn_command(inner: &mut CommandInner) {
+    match inner {
+        CommandInner::Simple(simple) => {
+            if let Some(first) = simple.args.first() {
+                if literal_word_text(first).is_none() {
+                    simple.args.insert(0, parser::Word::new_word(DYN_EXEC_INTERNAL));
+                }
+            }
+        }
+        CommandInner::Subshell(sub) => rewrite_dynamic_commands(sub),
     }
 }
 
@@ -1101,8 +1419,17 @@ fn build_custom_commands(
     map.insert("cp".to_string(), Rc::new(GuardedCpCommand { ctx: ctx.clone() }));
     map.insert("mv".to_string(), Rc::new(GuardedMvCommand { ctx: ctx.clone() }));
     map.insert("unset".to_string(), Rc::new(WindowsUnsetCommand { stats: ctx.stats.clone() }));
+    map.insert(
+        DYN_EXEC_INTERNAL.to_string(),
+        Rc::new(DynExecCommand {
+            ctx: ctx.clone(),
+            deadline,
+        }),
+    );
     if let Some(ref root_dir) = ctx.root {
         map.insert("cd".to_string(), Rc::new(GuardedCdCommand { stats: ctx.stats.clone(), root: root_dir.clone() }));
+        map.insert("export".to_string(), Rc::new(GuardedExportCommand { stats: ctx.stats.clone() }));
+        map.insert("test".to_string(), Rc::new(GuardedTestCommand { ctx: ctx.clone() }));
     }
     for alias in &info.builtin_aliases {
         let lower = alias.to_ascii_lowercase();
@@ -1123,6 +1450,177 @@ fn build_custom_commands(
         }
     }
     map
+}
+
+struct GuardedExportCommand {
+    stats: Arc<ExecStats>,
+}
+
+impl ShellCommand for GuardedExportCommand {
+    fn execute(&self, mut context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.stats.used_builtin.store(true, Ordering::Relaxed);
+        let mut changes = Vec::new();
+        for arg in &context.args {
+            if let Some(s) = arg.to_str() {
+                if let Some((name, val)) = s.split_once('=') {
+                    if name.eq_ignore_ascii_case("PWD") {
+                        let _ = context
+                            .stderr
+                            .write_line("[blocked by --root: cannot export PWD under --root]");
+                        return Box::pin(futures::future::ready(ExecuteResult::from_exit_code(1)));
+                    }
+                    changes.push(EnvChange::SetEnvVar(name.into(), val.into()));
+                }
+            }
+        }
+        Box::pin(futures::future::ready(ExecuteResult::Continue(
+            0,
+            changes,
+            Vec::new(),
+        )))
+    }
+}
+
+fn eval_test_unary(op: &str, arg: &str, cwd: &Path, ctx: &ExecCtx) -> Result<bool, String> {
+    match op {
+        "-n" => Ok(!arg.is_empty()),
+        "-z" => Ok(arg.is_empty()),
+        "-e" | "-f" | "-d" | "-s" => {
+            let resolved = ctx.resolve_path(cwd, arg, PathAccess::Read)?;
+            let meta = fs::metadata(&resolved).ok();
+            Ok(match op {
+                "-e" => meta.is_some(),
+                "-f" => meta.is_some_and(|m| m.is_file()),
+                "-d" => meta.is_some_and(|m| m.is_dir()),
+                "-s" => meta.is_some_and(|m| m.len() > 0),
+                _ => unreachable!(),
+            })
+        }
+        _ => Err(format!("unary operator expected: {op}")),
+    }
+}
+
+fn eval_test_binary(lhs: &str, op: &str, rhs: &str) -> Result<bool, String> {
+    match op {
+        "=" => Ok(lhs == rhs),
+        "!=" => Ok(lhs != rhs),
+        "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" => {
+            let l: i64 = lhs
+                .parse()
+                .map_err(|_| format!("integer expression expected: {lhs}"))?;
+            let r: i64 = rhs
+                .parse()
+                .map_err(|_| format!("integer expression expected: {rhs}"))?;
+            Ok(match op {
+                "-eq" => l == r,
+                "-ne" => l != r,
+                "-lt" => l < r,
+                "-le" => l <= r,
+                "-gt" => l > r,
+                "-ge" => l >= r,
+                _ => unreachable!(),
+            })
+        }
+        _ => Err(format!("binary operator expected: {op}")),
+    }
+}
+
+fn run_test_sync(args: &[String], cwd: &Path, ctx: &ExecCtx, is_bracket: bool) -> (i32, String, String) {
+    let cmd_name = if is_bracket { "[" } else { "test" };
+    let slice: &[String] = if is_bracket {
+        if args.last().map(String::as_str) != Some("]") {
+            return (2, String::new(), "[: missing ']'\n".to_string());
+        }
+        &args[..args.len() - 1]
+    } else {
+        args
+    };
+    let res = match slice.len() {
+        0 => Ok(false),
+        1 => Ok(!slice[0].is_empty()),
+        2 => {
+            if slice[0] == "!" {
+                Ok(slice[1].is_empty())
+            } else {
+                eval_test_unary(&slice[0], &slice[1], cwd, ctx)
+            }
+        }
+        3 => {
+            if slice[0] == "!" {
+                eval_test_unary(&slice[1], &slice[2], cwd, ctx).map(|b| !b)
+            } else {
+                eval_test_binary(&slice[0], &slice[1], &slice[2])
+            }
+        }
+        4 if slice[0] == "!" => eval_test_binary(&slice[1], &slice[2], &slice[3]).map(|b| !b),
+        _ => Err("too many arguments".to_string()),
+    };
+    match res {
+        Ok(true) => (0, String::new(), String::new()),
+        Ok(false) => (1, String::new(), String::new()),
+        Err(msg) => {
+            if msg.starts_with("[blocked by --root") {
+                (1, String::new(), format!("{msg}\n"))
+            } else {
+                (2, String::new(), format!("{cmd_name}: {msg}\n"))
+            }
+        }
+    }
+}
+
+struct GuardedTestCommand {
+    ctx: ExecCtx,
+}
+
+impl ShellCommand for GuardedTestCommand {
+    fn execute(&self, mut context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
+        let args = arg_strings(&context.args);
+        let cwd = context.state.cwd().clone();
+        let (code, _, err) = run_test_sync(&args, &cwd, &self.ctx, false);
+        if !err.is_empty() {
+            let _ = context.stderr.write_all(err.as_bytes());
+        }
+        Box::pin(futures::future::ready(ExecuteResult::from_exit_code(code)))
+    }
+}
+
+struct DynExecCommand {
+    ctx: ExecCtx,
+    deadline: Option<Instant>,
+}
+
+impl ShellCommand for DynExecCommand {
+    fn execute(&self, mut context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        if context.args.is_empty() {
+            return Box::pin(futures::future::ready(ExecuteResult::from_exit_code(0)));
+        }
+        let cmd_os = context.args.remove(0);
+        let cmd_str = cmd_os.to_string_lossy().into_owned();
+        if cmd_str.is_empty() {
+            let _ = context.stderr.write_line("command name was empty");
+            return Box::pin(futures::future::ready(ExecuteResult::from_exit_code(1)));
+        }
+        if cmd_str == DYN_EXEC_INTERNAL {
+            let _ = context.stderr.write_line(&format!("{cmd_str}: command not found"));
+            return Box::pin(futures::future::ready(ExecuteResult::from_exit_code(127)));
+        }
+        if let Some(cmd) = context.state.resolve_custom_command(&cmd_os) {
+            return cmd.execute(context);
+        }
+        let lower = cmd_str.to_ascii_lowercase();
+        if is_builtin_name(&lower) {
+            if let Some(cmd) = context.state.resolve_custom_command(OsStr::new(&lower)) {
+                return cmd.execute(context);
+            }
+        }
+        ExternalWinCommand {
+            command_name: cmd_str,
+            ctx: self.ctx.clone(),
+            deadline: self.deadline,
+        }
+        .execute(context)
+    }
 }
 
 struct WindowsUnsetCommand {
@@ -1604,7 +2102,19 @@ pub async fn run_command_with_root(
     timeout_ms: Option<u64>,
     root: Option<&Path>,
 ) -> anyhow::Result<RunOutput> {
-    run_command_with_root_and_env(cmd, cwd, timeout_ms, root, None).await
+    run_command_with_root_cancel(cmd, cwd, timeout_ms, root, None).await
+}
+
+/// Runs a single command string with optional `--root` fence and cooperative cancellation.
+pub async fn run_command_with_root_cancel(
+    cmd: &str,
+    cwd: Option<&str>,
+    timeout_ms: Option<u64>,
+    root: Option<&Path>,
+    cancel: Option<CancelHandle>,
+) -> anyhow::Result<RunOutput> {
+    run_command_with_root_env_and_files_cancel(cmd, cwd, timeout_ms, root, None, Vec::new(), cancel)
+        .await
 }
 
 fn quick_error_output(start: Instant, msg: &str, exit_code: i32) -> RunOutput {
@@ -1630,16 +2140,6 @@ fn quick_error_output(start: Instant, msg: &str, exit_code: i32) -> RunOutput {
         web_hits: 0,
         web_cached_hits: 0,
     }
-}
-
-async fn run_command_with_root_and_env(
-    cmd: &str,
-    cwd: Option<&str>,
-    timeout_ms: Option<u64>,
-    root: Option<&Path>,
-    extra_env: Option<&HashMap<OsString, OsString>>,
-) -> anyhow::Result<RunOutput> {
-    run_command_with_root_env_and_files(cmd, cwd, timeout_ms, root, extra_env, Vec::new()).await
 }
 
 fn is_fast_builtin(name: &str) -> bool {
@@ -1716,13 +2216,13 @@ async fn try_direct_builtin(
         allowed_read_files: Arc::clone(allowed_read_files),
     };
     let (exit_code, stdout, stderr, used_external) = if is_instant_builtin(&lower) {
-        dispatch_subcommand(&lower, &args, cwd, &HashMap::new(), &ctx)
+        dispatch_subcommand(&lower, &args, cwd, &HashMap::new(), &ctx, None)
     } else {
         let cwd_owned = cwd.to_path_buf();
         let lower_owned = lower.clone();
         let ctx_owned = ctx.clone();
         tokio::task::spawn_blocking(move || {
-            dispatch_subcommand(&lower_owned, &args, &cwd_owned, &HashMap::new(), &ctx_owned)
+            dispatch_subcommand(&lower_owned, &args, &cwd_owned, &HashMap::new(), &ctx_owned, None)
         })
         .await
         .map_err(|e| anyhow::anyhow!("direct builtin task failed: {e}"))?
@@ -1745,13 +2245,14 @@ async fn try_direct_builtin(
     }))
 }
 
-async fn run_command_with_root_env_and_files(
+async fn run_command_with_root_env_and_files_cancel(
     cmd: &str,
     cwd: Option<&str>,
     timeout_ms: Option<u64>,
     root: Option<&Path>,
     extra_env: Option<&HashMap<OsString, OsString>>,
     allowed_read_files: Vec<PathBuf>,
+    cancel: Option<CancelHandle>,
 ) -> anyhow::Result<RunOutput> {
     let start = Instant::now();
     let root_owned = root
@@ -1793,12 +2294,16 @@ async fn run_command_with_root_env_and_files(
         return Ok(quick_error_output(start, &msg, 1));
     }
     let allowed_read_files = Arc::new(allowed_read_files);
-    if timeout_ms.is_none() && extra_env.is_none_or(|env| env.is_empty()) {
+    if timeout_ms.is_none()
+        && cancel.is_none()
+        && extra_env.is_none_or(|env| env.is_empty())
+    {
         if let Some(out) = try_direct_builtin(&list, &resolved_cwd, root_owned.as_deref(), &allowed_read_files, start).await? {
             return Ok(out);
         }
     }
     uppercase_var_names(&mut list);
+    rewrite_dynamic_commands(&mut list);
 
     let stats = Arc::new(ExecStats::default());
     if ast_info.has_builtin {
@@ -1808,11 +2313,7 @@ async fn run_command_with_root_env_and_files(
         stats.used_external.store(true, Ordering::Relaxed);
     }
 
-    let abort_event = if timeout_ms.is_some() {
-        runner_win::create_manual_reset_event().ok().map(Arc::new)
-    } else {
-        None
-    };
+    let abort_event = runner_win::create_manual_reset_event().ok().map(Arc::new);
 
     let mut env_vars = runner_win::cached_process_env();
     if let Some(extra) = extra_env {
@@ -1859,6 +2360,21 @@ async fn run_command_with_root_env_and_files(
             let stderr_handle = stderr_r.pipe_to_string_handle();
 
             let exec_fut = execute_with_pipes(list, state, stdin, stdout_w, stderr_w);
+            let cancel_task = cancel.as_ref().map(|c| {
+                let c = c.clone();
+                let stats_c = stats_for_thread.clone();
+                let kill_c = kill_signal.clone();
+                let ev_c = abort_event.clone();
+                tokio::task::spawn_local(async move {
+                    c.cancelled().await;
+                    stats_c.abort_flag.store(true, Ordering::Relaxed);
+                    if let Some(ref ev) = ev_c {
+                        runner_win::signal_event(ev);
+                    }
+                    kill_c.send(SignalKind::SIGKILL);
+                })
+            });
+
             let exit_code = if let Some(ms) = timeout_ms {
                 let stats_timer = stats_for_thread.clone();
                 let kill_timer = kill_signal.clone();
@@ -1874,7 +2390,9 @@ async fn run_command_with_root_env_and_files(
                 });
                 let code = match tokio::time::timeout(Duration::from_millis(ms.saturating_add(200)), exec_fut).await {
                     Ok(code) => {
-                        if stats_for_thread.timed_out.load(Ordering::Relaxed) {
+                        if stats_for_thread.timed_out.load(Ordering::Relaxed)
+                            || stats_for_thread.abort_flag.load(Ordering::Relaxed)
+                        {
                             124
                         } else {
                             code
@@ -1892,12 +2410,60 @@ async fn run_command_with_root_env_and_files(
                 };
                 timer_handle.abort();
                 code
+            } else if let Some(ref c) = cancel {
+                tokio::pin!(exec_fut);
+                tokio::select! {
+                    code = &mut exec_fut => {
+                        if stats_for_thread.abort_flag.load(Ordering::Relaxed) {
+                            124
+                        } else {
+                            code
+                        }
+                    }
+                    _ = c.cancelled() => {
+                        stats_for_thread.abort_flag.store(true, Ordering::Relaxed);
+                        if let Some(ref ev) = abort_event {
+                            runner_win::signal_event(ev);
+                        }
+                        kill_signal.send(SignalKind::SIGKILL);
+                        match tokio::time::timeout(Duration::from_millis(120), exec_fut).await {
+                            Ok(_) | Err(_) => 124,
+                        }
+                    }
+                }
             } else {
                 exec_fut.await
             };
+            if let Some(ct) = cancel_task {
+                ct.abort();
+            }
 
-            let stdout = stdout_handle.await.unwrap_or_default();
-            let stderr = stderr_handle.await.unwrap_or_default();
+            let aborted = stats_for_thread.timed_out.load(Ordering::Relaxed)
+                || stats_for_thread.abort_flag.load(Ordering::Relaxed);
+            let (stdout, stderr) = if aborted {
+                let mut stdout_handle = stdout_handle;
+                let mut stderr_handle = stderr_handle;
+                let out_s = match tokio::time::timeout(Duration::from_millis(60), &mut stdout_handle).await {
+                    Ok(res) => res.unwrap_or_default(),
+                    Err(_) => {
+                        stdout_handle.abort();
+                        String::new()
+                    }
+                };
+                let err_s = match tokio::time::timeout(Duration::from_millis(60), &mut stderr_handle).await {
+                    Ok(res) => res.unwrap_or_default(),
+                    Err(_) => {
+                        stderr_handle.abort();
+                        String::new()
+                    }
+                };
+                (out_s, err_s)
+            } else {
+                (
+                    stdout_handle.await.unwrap_or_default(),
+                    stderr_handle.await.unwrap_or_default(),
+                )
+            };
             Ok((exit_code, stdout, stderr))
         }))
     })
@@ -2021,6 +2587,17 @@ pub async fn run_batch_with_opts(
     root: Option<&Path>,
     fail_fast: bool,
 ) -> BatchOutput {
+    run_batch_with_opts_cancel(jobs, max_concurrency, root, fail_fast, None).await
+}
+
+/// Runs N commands in parallel or topological DAG order with cooperative cancellation.
+pub async fn run_batch_with_opts_cancel(
+    jobs: Vec<BatchJob>,
+    max_concurrency: Option<usize>,
+    root: Option<&Path>,
+    fail_fast: bool,
+    cancel: Option<CancelHandle>,
+) -> BatchOutput {
     let start = Instant::now();
     let default_conc = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -2036,12 +2613,19 @@ pub async fn run_batch_with_opts(
         let sem = Arc::new(tokio::sync::Semaphore::new(conc));
         let futs = jobs.into_iter().map(|job| {
             let sem = sem.clone();
+            let cancel = cancel.clone();
             async move {
+                if cancel.as_ref().is_some_and(CancelHandle::is_cancelled) {
+                    return Err("cancelled".to_string());
+                }
                 let _permit = sem
                     .acquire()
                     .await
                     .map_err(|e| format!("semaphore error: {e}"))?;
-                run_command_with_root(&job.cmd, job.cwd.as_deref(), job.timeout_ms, root)
+                if cancel.as_ref().is_some_and(CancelHandle::is_cancelled) {
+                    return Err("cancelled".to_string());
+                }
+                run_command_with_root_cancel(&job.cmd, job.cwd.as_deref(), job.timeout_ms, root, cancel)
                     .await
                     .map_err(|e| e.to_string())
             }
@@ -2086,6 +2670,7 @@ pub async fn run_batch_with_opts(
         let sem = sem.clone();
         let notify = notify.clone();
         let aborted = aborted.clone();
+        let cancel = cancel.clone();
         let id_map = id_map.clone();
         let referenced_ids = referenced_ids.clone();
         let temp_files = temp_files.clone();
@@ -2154,16 +2739,32 @@ pub async fn run_batch_with_opts(
                             break;
                         }
                     }
+                    if cancel.as_ref().is_some_and(CancelHandle::is_cancelled) {
+                        skip_reason = Some("cancelled".to_string());
+                        break;
+                    }
                     if fail_fast && !has_after_any && aborted.load(Ordering::Relaxed) {
                         skip_reason = Some("skipped: fail_fast aborted batch".to_string());
                         break;
                     }
-                    notified.await;
+                    if let Some(ref c) = cancel {
+                        tokio::select! {
+                            _ = notified => {}
+                            _ = c.cancelled() => {
+                                skip_reason = Some("cancelled".to_string());
+                                break;
+                            }
+                        }
+                    } else {
+                        notified.await;
+                    }
                 }
             }
 
             let res: Result<RunOutput, String> = if let Some(reason) = skip_reason {
                 Err(reason)
+            } else if cancel.as_ref().is_some_and(CancelHandle::is_cancelled) {
+                Err("cancelled".to_string())
             } else if fail_fast && !has_after_any && aborted.load(Ordering::Relaxed) {
                 Err("skipped: fail_fast aborted batch".to_string())
             } else {
@@ -2171,16 +2772,19 @@ pub async fn run_batch_with_opts(
                     .acquire()
                     .await
                     .map_err(|e| format!("semaphore error: {e}"))?;
-                if fail_fast && !has_after_any && aborted.load(Ordering::Relaxed) {
+                if cancel.as_ref().is_some_and(CancelHandle::is_cancelled) {
+                    Err("cancelled".to_string())
+                } else if fail_fast && !has_after_any && aborted.load(Ordering::Relaxed) {
                     Err("skipped: fail_fast aborted batch".to_string())
                 } else {
-                    run_command_with_root_env_and_files(
+                    run_command_with_root_env_and_files_cancel(
                         &job.cmd,
                         job.cwd.as_deref(),
                         job.timeout_ms,
                         root,
                         if dep_env.is_empty() { None } else { Some(&dep_env) },
                         dep_allowed_files,
+                        cancel.clone(),
                     )
                     .await
                     .map_err(|e| e.to_string())
@@ -2270,6 +2874,24 @@ pub(crate) fn format_path_display(base: &Path, path: &Path) -> String {
     if p_low.starts_with(&format!("{b_low}\\")) && p_s.is_char_boundary(b_trim.len() + 1) {
         let s = p_s[b_trim.len() + 1..].replace('\\', "/");
         return if s.is_empty() { ".".to_string() } else { s };
+    }
+    if let (Ok(cb), Ok(cp)) = (canonicalize_clean(base), canonicalize_clean(path)) {
+        if let Ok(rel) = cp.strip_prefix(&cb) {
+            let s = rel.to_string_lossy().replace('\\', "/");
+            return if s.is_empty() { ".".to_string() } else { s };
+        }
+        let cb_s = cb.to_string_lossy().replace('/', "\\");
+        let cb_trim = cb_s.trim_end_matches('\\');
+        let cp_s = cp.to_string_lossy().replace('/', "\\");
+        let cb_low = cb_trim.to_ascii_lowercase();
+        let cp_low = cp_s.to_ascii_lowercase();
+        if cp_low == cb_low {
+            return ".".to_string();
+        }
+        if cp_low.starts_with(&format!("{cb_low}\\")) && cp_s.is_char_boundary(cb_trim.len() + 1) {
+            let s = cp_s[cb_trim.len() + 1..].replace('\\', "/");
+            return if s.is_empty() { ".".to_string() } else { s };
+        }
     }
     let s = path.to_string_lossy().replace('\\', "/");
     if s.is_empty() { ".".to_string() } else { s }
@@ -2401,6 +3023,7 @@ struct SearchSink<'a> {
     out: &'a mut String,
     count: u64,
     found_any: Option<&'a AtomicBool>,
+    abort_flag: Option<&'a AtomicBool>,
     binary_offset: Option<u64>,
 }
 
@@ -2419,6 +3042,9 @@ impl Sink for SearchSink<'_> {
         _searcher: &grep_searcher::Searcher,
         mat: &SinkMatch<'_>,
     ) -> Result<bool, Self::Error> {
+        if self.abort_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            return Ok(false);
+        }
         self.count += 1;
         if let Some(flag) = self.found_any {
             flag.store(true, Ordering::Relaxed);
@@ -2520,6 +3146,7 @@ fn search_slice_matches(
         out: &mut out,
         count: 0,
         found_any: None,
+        abort_flag: None,
         binary_offset: None,
     };
     searcher
@@ -2829,8 +3456,11 @@ fn run_search_sync(
                         .map_err(|m| (path_error_code, m))
                 })
                 .collect::<Result<Vec<_>, _>>()?
-        };
-        return run_rg_files(&roots, cwd, hidden, no_ignore, max_depth, &globs, &types, stats);
+        }
+        .into_iter()
+        .map(|p| if p.is_dir() { canonicalize_clean(&p).unwrap_or(p) } else { p })
+        .collect();
+        return run_rg_files(&roots, cwd, hidden, no_ignore, max_depth, &globs, &types, ctx);
     }
 
     let roots: Vec<PathBuf> = if path_args.is_empty() && has_stdin {
@@ -2847,7 +3477,10 @@ fn run_search_sync(
                     .map_err(|m| (path_error_code, m))
             })
             .collect::<Result<Vec<_>, _>>()?
-    };
+    }
+    .into_iter()
+    .map(|p| if p.is_dir() { canonicalize_clean(&p).unwrap_or(p) } else { p })
+    .collect();
 
     let fallback_enc = if encoding_mode == EncodingMode::Auto {
         fallback_encoding_from_env_map(env)
@@ -2873,6 +3506,7 @@ fn run_search_sync(
             &types,
             has_stdin,
             stdin,
+            ctx,
         );
     }
 
@@ -2990,6 +3624,7 @@ fn run_search_sync(
                 before_ctx,
                 after_ctx,
                 max_count,
+                ctx,
             );
         }
     }
@@ -3066,6 +3701,7 @@ fn run_search_sync(
         let explicit_files = explicit_files.clone();
         let cwd_owned = cwd_owned.clone();
         let base_root = base_root.clone();
+        let ctx_worker = ctx.clone();
         let mut flush = FlushSearch {
             local: Vec::new(),
             local_tree: Vec::new(),
@@ -3121,7 +3757,9 @@ fn run_search_sync(
         };
 
         Box::new(move |entry| {
-            if quiet && found_any.load(Ordering::Relaxed) {
+            if ctx_worker.stats.abort_flag.load(Ordering::Relaxed)
+                || (quiet && found_any.load(Ordering::Relaxed))
+            {
                 return WalkState::Quit;
             }
             let entry = match entry {
@@ -3131,6 +3769,14 @@ fn run_search_sync(
                     return WalkState::Continue;
                 }
             };
+            if ctx_worker.root.is_some()
+                && entry.path_is_symlink()
+                && ctx_worker
+                    .resolve_path(&cwd_owned, &entry.path().to_string_lossy(), PathAccess::Read)
+                    .is_err()
+            {
+                return WalkState::Continue;
+            }
             let path = entry.path();
             let ft = entry.file_type();
             let is_f = ft.map(|t| t.is_file()).unwrap_or(false);
@@ -3177,6 +3823,7 @@ fn run_search_sync(
                 out: &mut file_out,
                 count: 0,
                 found_any: Some(&found_any),
+                abort_flag: Some(&ctx_worker.stats.abort_flag),
                 binary_offset: None,
             };
 
@@ -3268,13 +3915,19 @@ fn run_search_sync(
                 }
             }
 
-            if quiet && found_any.load(Ordering::Relaxed) {
+            if ctx_worker.stats.abort_flag.load(Ordering::Relaxed)
+                || (quiet && found_any.load(Ordering::Relaxed))
+            {
                 WalkState::Quit
             } else {
                 WalkState::Continue
             }
         })
     });
+
+    if stats.abort_flag.load(Ordering::Relaxed) {
+        return Ok((124, String::new(), String::new()));
+    }
 
     let err_out = errors.lock().map_err(|_| (2, "lock poisoned".to_string()))?.concat();
     let code = search_exit_code(
@@ -3284,7 +3937,7 @@ fn run_search_sync(
     );
 
     // A failed walk may have omitted a directory from the snapshot.
-    if let Some(ticket) = walk_ticket.filter(|_| err_out.is_empty()) {
+    if let Some(ticket) = walk_ticket.filter(|_| err_out.is_empty() && !stats.abort_flag.load(Ordering::Relaxed)) {
         let tree_vec = std::mem::take(&mut *collected_tree.lock().unwrap_or_else(|e| e.into_inner()));
         cache.put_tree(
             &roots[0],
@@ -3384,7 +4037,11 @@ fn search_cached_tree(
     before_ctx: usize,
     after_ctx: usize,
     max_count: Option<u64>,
+    ctx: &ExecCtx,
 ) -> Result<(i32, String, String), (i32, String)> {
+    if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+        return Ok((124, String::new(), String::new()));
+    }
     if entries.is_empty() {
         return Ok((1, String::new(), String::new()));
     }
@@ -3430,10 +4087,18 @@ fn search_cached_tree(
                     None
                 };
                 for e in chunk {
-                    if quiet && found_any_ref.load(Ordering::Relaxed) {
+                    if ctx.stats.abort_flag.load(Ordering::Relaxed)
+                        || (quiet && found_any_ref.load(Ordering::Relaxed))
+                    {
                         break;
                     }
                     if !e.is_file {
+                        continue;
+                    }
+                    if ctx.root.is_some()
+                        && e.is_symlink
+                        && ctx.resolve_path(cwd, &e.abs_path.to_string_lossy(), PathAccess::Read).is_err()
+                    {
                         continue;
                     }
                     let display = format_path_display(cwd, &e.abs_path);
@@ -3454,6 +4119,7 @@ fn search_cached_tree(
                         out: &mut file_out,
                         count: 0,
                         found_any: Some(found_any_ref),
+                        abort_flag: Some(&ctx.stats.abort_flag),
                         binary_offset: None,
                     };
                     let result = match cached_search_bytes(&e.abs_path, text_mode) {
@@ -3524,6 +4190,9 @@ fn search_cached_tree(
         }
     });
 
+    if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+        return Ok((124, String::new(), String::new()));
+    }
     let err_out = errors.into_inner().map_err(|_| (2, "lock poisoned".to_string()))?.concat();
     let code = search_exit_code(found_any.load(Ordering::Relaxed), quiet, !err_out.is_empty());
     if quiet {
@@ -3556,6 +4225,7 @@ fn run_rg_counts(
     types: &[String],
     has_stdin: bool,
     stdin: &mut ShellPipeReader,
+    ctx: &ExecCtx,
 ) -> Result<(i32, String, String), (i32, String)> {
     let mut counts = vec![0usize; patterns.len()];
     let all_lower = !patterns.iter().any(|p| p.chars().any(|c| c.is_uppercase()));
@@ -3663,7 +4333,16 @@ fn run_rg_counts(
                         let mut local = vec![0usize; n_pats];
                         let mut seen = vec![false; n_pats];
                         for e in chunk {
+                            if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                                break;
+                            }
                             if !e.is_file || !matches_type_and_glob(&e.abs_path, &e.rel_path, types, globs) {
+                                continue;
+                            }
+                            if ctx.root.is_some()
+                                && e.is_symlink
+                                && ctx.resolve_path(cwd, &e.abs_path.to_string_lossy(), PathAccess::Read).is_err()
+                            {
                                 continue;
                             }
                             let result = match cached_search_bytes(&e.abs_path, text_mode) {
@@ -3762,6 +4441,8 @@ fn run_rg_counts(
             let ac = ac.clone();
             let matchers = matchers.clone();
             let base_root = base_root.clone();
+            let ctx_worker = ctx.clone();
+            let cwd_owned = cwd.to_path_buf();
             let errors = &errors;
             let mut flush = FlushCounts {
                 local: vec![0usize; n_pats],
@@ -3774,6 +4455,9 @@ fn run_rg_counts(
             };
             let mut seen = vec![false; n_pats];
             Box::new(move |entry| {
+                if ctx_worker.stats.abort_flag.load(Ordering::Relaxed) {
+                    return WalkState::Quit;
+                }
                 let e = match entry {
                     Ok(e) => e,
                     Err(err) => {
@@ -3783,6 +4467,14 @@ fn run_rg_counts(
                         return WalkState::Continue;
                     }
                 };
+                if ctx_worker.root.is_some()
+                    && e.path_is_symlink()
+                    && ctx_worker
+                        .resolve_path(&cwd_owned, &e.path().to_string_lossy(), PathAccess::Read)
+                        .is_err()
+                {
+                    return WalkState::Continue;
+                }
                 let ft = e.file_type();
                 let is_f = ft.map(|t| t.is_file()).unwrap_or(false);
                 let is_d = ft.map(|t| t.is_dir()).unwrap_or(false);
@@ -3875,14 +4567,21 @@ fn run_rg_counts(
             })
         });
 
+        if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+            return Ok((124, String::new(), String::new()));
+        }
         let had_errors = !errors.lock().map_err(|_| (2, "lock poisoned".to_string()))?.is_empty();
-        if let Some(ticket) = walk_ticket.filter(|_| !had_errors) {
+        if let Some(ticket) = walk_ticket.filter(|_| !had_errors && !ctx.stats.abort_flag.load(Ordering::Relaxed)) {
             let t = std::mem::take(&mut *tree_entries.lock().unwrap_or_else(|e| e.into_inner()));
             cache.put_tree(&roots[0], hidden, no_ignore, max_depth, t, 0, Some(ticket));
             let b = std::mem::take(&mut *bytes_shared.lock().unwrap_or_else(|e| e.into_inner()));
             cache.put_file_bytes_batch(b);
         }
         counts = std::mem::take(&mut *counts_shared.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
+    if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+        return Ok((124, String::new(), String::new()));
     }
 
     let mut out = String::new();
@@ -3903,16 +4602,30 @@ fn run_rg_files(
     max_depth: Option<usize>,
     globs: &[(bool, Pattern)],
     types: &[String],
-    stats: &ExecStats,
+    ctx: &ExecCtx,
 ) -> Result<(i32, String, String), (i32, String)> {
+    let stats = &ctx.stats;
     if roots.len() == 1 && roots[0].is_dir() {
         if let Some(tree) = workspace_cache::global().get_tree(&roots[0], hidden, no_ignore, max_depth) {
-            let mut list: Vec<String> = tree
-                .entries
-                .iter()
-                .filter(|e| e.is_file && matches_type_and_glob(&e.abs_path, &format_path_display(cwd, &e.abs_path), types, globs))
-                .map(|e| format_path_display(cwd, &e.abs_path))
-                .collect();
+            let mut list: Vec<String> = Vec::new();
+            for e in tree.entries.iter() {
+                if stats.abort_flag.load(Ordering::Relaxed) {
+                    return Ok((124, String::new(), String::new()));
+                }
+                if !e.is_file {
+                    continue;
+                }
+                if ctx.root.is_some()
+                    && e.is_symlink
+                    && ctx.resolve_path(cwd, &e.abs_path.to_string_lossy(), PathAccess::Read).is_err()
+                {
+                    continue;
+                }
+                let disp = format_path_display(cwd, &e.abs_path);
+                if matches_type_and_glob(&e.abs_path, &disp, types, globs) {
+                    list.push(disp);
+                }
+            }
             list.sort();
             emit_skipped_hint(stats, tree.skipped_ignored, "--hidden --no-ignore");
             let code = if list.is_empty() { 1 } else { 0 };
@@ -3979,6 +4692,7 @@ fn run_rg_files(
         let types = types.clone();
         let cwd_owned = cwd_owned.clone();
         let base_root = base_root.clone();
+        let ctx_worker = ctx.clone();
         let mut flush = FlushFiles {
             local: Vec::new(),
             local_tree: Vec::new(),
@@ -3986,8 +4700,19 @@ fn run_rg_files(
             shared_tree: tree_entries,
         };
         Box::new(move |entry| {
+            if ctx_worker.stats.abort_flag.load(Ordering::Relaxed) {
+                return WalkState::Quit;
+            }
             match entry {
                 Ok(e) => {
+                    if ctx_worker.root.is_some()
+                        && e.path_is_symlink()
+                        && ctx_worker
+                            .resolve_path(&cwd_owned, &e.path().to_string_lossy(), PathAccess::Read)
+                            .is_err()
+                    {
+                        return WalkState::Continue;
+                    }
                     let ft = e.file_type();
                     let is_f = ft.map(|t| t.is_file()).unwrap_or(false);
                     let is_d = ft.map(|t| t.is_dir()).unwrap_or(false);
@@ -4024,8 +4749,11 @@ fn run_rg_files(
         })
     });
 
+    if stats.abort_flag.load(Ordering::Relaxed) {
+        return Ok((124, String::new(), String::new()));
+    }
     let err_out = errors.lock().map_err(|_| (2, "lock poisoned".to_string()))?.concat();
-    if let Some(ticket) = walk_ticket.filter(|_| err_out.is_empty()) {
+    if let Some(ticket) = walk_ticket.filter(|_| err_out.is_empty() && !stats.abort_flag.load(Ordering::Relaxed)) {
         let t = std::mem::take(&mut *tree_entries.lock().unwrap_or_else(|e| e.into_inner()));
         cache.put_tree(&roots[0], hidden, no_ignore, max_depth, t, 0, Some(ticket));
     }
@@ -4287,6 +5015,10 @@ fn run_fd_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> Result<(i32, Strin
         };
         (Some(pat), roots)
     };
+    let roots: Vec<PathBuf> = roots
+        .into_iter()
+        .map(|p| if p.is_dir() { canonicalize_clean(&p).unwrap_or(p) } else { p })
+        .collect();
 
     let glob_pat = if glob_mode {
         match &pattern_opt {
@@ -4349,14 +5081,22 @@ fn run_fd_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> Result<(i32, Strin
     // Hot cache fast path when scanning a single watched directory
     if roots.len() == 1 && roots[0].is_dir() {
         if let Some(tree) = workspace_cache::global().get_tree(&roots[0], hidden, no_ignore, max_depth) {
-            let mut list: Vec<String> = tree
-                .entries
-                .iter()
-                .filter_map(|e| {
-                    let rel = format_path_display(cwd, &e.abs_path);
-                    match_entry(&e.abs_path, &rel, &e.file_name, &e.ext_lower, e.is_file, e.is_dir, e.is_symlink)
-                })
-                .collect();
+            let mut list: Vec<String> = Vec::new();
+            for e in tree.entries.iter() {
+                if stats.abort_flag.load(Ordering::Relaxed) {
+                    return Ok((124, String::new()));
+                }
+                if ctx.root.is_some()
+                    && e.is_symlink
+                    && ctx.resolve_path(cwd, &e.abs_path.to_string_lossy(), PathAccess::Read).is_err()
+                {
+                    continue;
+                }
+                let rel = format_path_display(cwd, &e.abs_path);
+                if let Some(hit) = match_entry(&e.abs_path, &rel, &e.file_name, &e.ext_lower, e.is_file, e.is_dir, e.is_symlink) {
+                    list.push(hit);
+                }
+            }
             list.sort();
             emit_skipped_hint(stats, tree.skipped_ignored, "-HI");
             let mut out = if null_sep { list.join("\0") } else { list.join("\n") };
@@ -4419,6 +5159,7 @@ fn run_fd_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> Result<(i32, Strin
         let base_root = base_root.clone();
         let glob_pat = glob_pat.clone();
         let regex_matcher = regex_matcher.clone();
+        let ctx_worker = ctx.clone();
         let mut flush = FlushFd {
             local: Vec::new(),
             local_tree: Vec::new(),
@@ -4427,6 +5168,9 @@ fn run_fd_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> Result<(i32, Strin
         };
 
         Box::new(move |entry| {
+            if ctx_worker.stats.abort_flag.load(Ordering::Relaxed) {
+                return WalkState::Quit;
+            }
             let e = match entry {
                 Ok(e) => e,
                 Err(_) => {
@@ -4435,6 +5179,14 @@ fn run_fd_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> Result<(i32, Strin
                 }
             };
             if e.depth() == 0 {
+                return WalkState::Continue;
+            }
+            if ctx_worker.root.is_some()
+                && e.path_is_symlink()
+                && ctx_worker
+                    .resolve_path(&cwd_owned, &e.path().to_string_lossy(), PathAccess::Read)
+                    .is_err()
+            {
                 return WalkState::Continue;
             }
             let path = e.path();
@@ -4506,6 +5258,10 @@ fn run_fd_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> Result<(i32, Strin
         })
     });
 
+    if stats.abort_flag.load(Ordering::Relaxed) {
+        return Ok((124, String::new()));
+    }
+
     // Quick root check for skipped hidden/ignored notice when !hidden && !no_ignore
     let skipped_note = if !hidden && !no_ignore && roots.len() == 1 && roots[0].is_dir() {
         let mut hidden_root_count = 0usize;
@@ -4522,7 +5278,9 @@ fn run_fd_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> Result<(i32, Strin
         0
     };
 
-    if let Some(ticket) = walk_ticket.filter(|_| !walk_failed.load(Ordering::Relaxed)) {
+    if let Some(ticket) = walk_ticket.filter(|_| {
+        !walk_failed.load(Ordering::Relaxed) && !stats.abort_flag.load(Ordering::Relaxed)
+    }) {
         let t = std::mem::take(&mut *tree_entries.lock().unwrap_or_else(|e| e.into_inner()));
         cache.put_tree(&roots[0], hidden, no_ignore, max_depth, t, skipped_note, Some(ticket));
     }
@@ -4600,6 +5358,10 @@ fn run_find_sync(
     if roots.is_empty() {
         roots.push(ctx.resolve_path(cwd, ".", PathAccess::Read)?);
     }
+    let roots: Vec<PathBuf> = roots
+        .into_iter()
+        .map(|p| if p.is_dir() { canonicalize_clean(&p).unwrap_or(p) } else { p })
+        .collect();
 
     let mut max_depth: Option<usize> = None;
     let mut min_depth: usize = 0;
@@ -4731,17 +5493,29 @@ fn run_find_sync(
         let name_filters = name_filters.clone();
         let path_filters = path_filters.clone();
         let cwd_owned = cwd_owned.clone();
+        let ctx_worker = ctx.clone();
         let mut flush = FlushFind {
             local: Vec::new(),
             shared: out_paths,
         };
 
         Box::new(move |entry| {
+            if ctx_worker.stats.abort_flag.load(Ordering::Relaxed) {
+                return WalkState::Quit;
+            }
             let e = match entry {
                 Ok(e) => e,
                 Err(_) => return WalkState::Continue,
             };
             if e.depth() < min_depth {
+                return WalkState::Continue;
+            }
+            if ctx_worker.root.is_some()
+                && e.path_is_symlink()
+                && ctx_worker
+                    .resolve_path(&cwd_owned, &e.path().to_string_lossy(), PathAccess::Read)
+                    .is_err()
+            {
                 return WalkState::Continue;
             }
             let path = e.path();
@@ -4784,6 +5558,9 @@ fn run_find_sync(
         })
     });
 
+    if stats.abort_flag.load(Ordering::Relaxed) {
+        return Ok((124, String::new(), String::new()));
+    }
     let mut list = out_paths.lock().map_err(|_| "lock poisoned".to_string())?;
     list.sort();
 
@@ -4809,7 +5586,7 @@ fn run_find_sync(
                 full_args.extend(list.iter().cloned());
             }
             let (code, o, e, used_ext) =
-                dispatch_subcommand(&prog, &full_args, cwd, env, ctx);
+                dispatch_subcommand(&prog, &full_args, cwd, env, ctx, None);
             if used_ext {
                 stats.used_external.store(true, Ordering::Relaxed);
             }
@@ -4818,9 +5595,12 @@ fn run_find_sync(
             all_err.push_str(&e);
         } else {
             for item in list.iter() {
+                if stats.abort_flag.load(Ordering::Relaxed) {
+                    return Ok((124, all_out, all_err));
+                }
                 let full_args: Vec<String> = tpl.iter().map(|t| t.replace("{}", item)).collect();
                 let (code, o, e, used_ext) =
-                    dispatch_subcommand(&prog, &full_args, cwd, env, ctx);
+                    dispatch_subcommand(&prog, &full_args, cwd, env, ctx, None);
                 if used_ext {
                     stats.used_external.store(true, Ordering::Relaxed);
                 }
@@ -5450,6 +6230,9 @@ fn run_head_or_tail_sync(
     let mut exit_code = 0;
 
     for (idx, path_str) in files.iter().enumerate() {
+        if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+            return 124;
+        }
         let mut reader: Box<dyn BufRead> = if path_str == "-" {
             Box::new(BufReader::with_capacity(64 * 1024, PipeReadAdapter(stdin.clone())))
         } else {
@@ -5483,6 +6266,9 @@ fn run_head_or_tail_sync(
             (SliceCount::Lines(n), true) => {
                 let mut line = Vec::new();
                 for _ in 0..*n {
+                    if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                        return 124;
+                    }
                     line.clear();
                     match reader.read_until(b'\n', &mut line) {
                         Ok(0) => break,
@@ -5501,6 +6287,9 @@ fn run_head_or_tail_sync(
                 let mut remaining = *n;
                 let mut buf = [0u8; 8192];
                 while remaining > 0 {
+                    if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                        return 124;
+                    }
                     let to_read = remaining.min(buf.len());
                     match reader.read(&mut buf[..to_read]) {
                         Ok(0) => break,
@@ -5523,6 +6312,9 @@ fn run_head_or_tail_sync(
                 let mut ring: VecDeque<Vec<u8>> = VecDeque::with_capacity((*n).min(1024));
                 let mut line = Vec::new();
                 loop {
+                    if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                        return 124;
+                    }
                     line.clear();
                     match reader.read_until(b'\n', &mut line) {
                         Ok(0) => break,
@@ -5540,6 +6332,9 @@ fn run_head_or_tail_sync(
                     }
                 }
                 for l in ring {
+                    if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                        return 124;
+                    }
                     let _ = stdout.write_all(&l);
                 }
             }
@@ -5547,6 +6342,9 @@ fn run_head_or_tail_sync(
                 let mut cur = 1usize;
                 let mut line = Vec::new();
                 loop {
+                    if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                        return 124;
+                    }
                     line.clear();
                     match reader.read_until(b'\n', &mut line) {
                         Ok(0) => break,
@@ -5571,6 +6369,9 @@ fn run_head_or_tail_sync(
                 let mut ring: VecDeque<u8> = VecDeque::with_capacity((*n).min(65536));
                 let mut buf = [0u8; 8192];
                 loop {
+                    if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                        return 124;
+                    }
                     match reader.read(&mut buf) {
                         Ok(0) => break,
                         Ok(got) => {
@@ -5700,9 +6501,13 @@ fn run_wc_sync(
             for c in files.chunks(files.len().div_ceil(n)) {
                 jobs.push(scope.spawn(|| {
                     c.iter().map(|f| -> Result<WcCounts, String> {
+                        if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                            return Err("wc: aborted".to_string());
+                        }
                         let full = ctx.resolve_path(cwd, f, PathAccess::Read)?;
                         let data = workspace_cache::global().read_file_verified(&full).map_err(|e| format!("wc: {f}: {e}"))?;
-                        Ok(count_wc(&data, show_w, show_m, show_max))
+                        count_wc(&data, show_w, show_m, show_max, Some(&ctx.stats.abort_flag))
+                            .ok_or_else(|| "wc: aborted".to_string())
                     }).collect::<Vec<_>>()
                 }));
             }
@@ -5710,6 +6515,9 @@ fn run_wc_sync(
                 loaded.extend(job.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
             }
         });
+        if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+            return 124;
+        }
         for (f, res) in files.iter().zip(loaded) {
             match res {
                 Ok(c) => {
@@ -5723,12 +6531,26 @@ fn run_wc_sync(
     }
     if !parallel {
     for f in &files {
+        if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+            return 124;
+        }
         let mut owned_buf = Vec::new();
         let data_slice: Arc<Vec<u8>> = if f == "-" {
-            if let Err(e) = stdin.clone().pipe_to(&mut owned_buf) {
-                let _ = stderr.write_line(&format!("wc: {f}: {e}"));
-                exit_code = 1;
-                continue;
+            let mut r = stdin.clone();
+            let mut chunk = [0u8; 8192];
+            loop {
+                if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                    return 124;
+                }
+                match r.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(got) => owned_buf.extend_from_slice(&chunk[..got]),
+                    Err(e) => {
+                        let _ = stderr.write_line(&format!("wc: {f}: {e}"));
+                        exit_code = 1;
+                        break;
+                    }
+                }
             }
             Arc::new(owned_buf)
         } else {
@@ -5749,7 +6571,9 @@ fn run_wc_sync(
                 }
             }
         };
-        let counts = count_wc(&data_slice, show_w, show_m, show_max);
+        let Some(counts) = count_wc(&data_slice, show_w, show_m, show_max, Some(&ctx.stats.abort_flag)) else {
+            return 124;
+        };
         total.lines += counts.lines;
         total.words += counts.words;
         total.bytes += counts.bytes;
@@ -5787,7 +6611,16 @@ fn run_wc_sync(
     exit_code
 }
 
-fn count_wc(data: &[u8], need_words: bool, need_chars: bool, need_max: bool) -> WcCounts {
+fn count_wc(
+    data: &[u8],
+    need_words: bool,
+    need_chars: bool,
+    need_max: bool,
+    abort_flag: Option<&AtomicBool>,
+) -> Option<WcCounts> {
+    if abort_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+        return None;
+    }
     let lines = memchr::memchr_iter(b'\n', data).count();
     let mut words = 0usize;
     let mut max_line = 0usize;
@@ -5795,21 +6628,26 @@ fn count_wc(data: &[u8], need_words: bool, need_chars: bool, need_max: bool) -> 
     if need_words || need_max {
         let mut in_word = false;
         let mut cur_line_len = 0usize;
-        for &b in data {
-            if need_max {
-                if b == b'\n' {
-                    max_line = max_line.max(cur_line_len);
-                    cur_line_len = 0;
-                } else if b != b'\r' {
-                    cur_line_len += 1;
-                }
+        for chunk in data.chunks(65_536) {
+            if abort_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                return None;
             }
-            if need_words {
-                if b.is_ascii_whitespace() {
-                    in_word = false;
-                } else if !in_word {
-                    in_word = true;
-                    words += 1;
+            for &b in chunk {
+                if need_max {
+                    if b == b'\n' {
+                        max_line = max_line.max(cur_line_len);
+                        cur_line_len = 0;
+                    } else if b != b'\r' {
+                        cur_line_len += 1;
+                    }
+                }
+                if need_words {
+                    if b.is_ascii_whitespace() {
+                        in_word = false;
+                    } else if !in_word {
+                        in_word = true;
+                        words += 1;
+                    }
                 }
             }
         }
@@ -5818,18 +6656,21 @@ fn count_wc(data: &[u8], need_words: bool, need_chars: bool, need_max: bool) -> 
         }
     }
 
+    if abort_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+        return None;
+    }
     let chars = if need_chars {
         String::from_utf8_lossy(data).chars().count()
     } else {
         0
     };
-    WcCounts {
+    Some(WcCounts {
         lines,
         words,
         bytes: data.len(),
         chars,
         max_line,
-    }
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6051,6 +6892,19 @@ fn run_rm_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, String, Stri
                 continue;
             }
         };
+        let canon_clean = if meta.file_type().is_symlink() {
+            clean
+                .parent()
+                .and_then(|p| canonicalize_clean(p).ok())
+                .and_then(|cp| clean.file_name().map(|n| cp.join(n)))
+                .unwrap_or_else(|| normalize_lexical_components(&clean))
+        } else {
+            canonicalize_clean(&clean).unwrap_or_else(|_| normalize_lexical_components(&clean))
+        };
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            workspace_cache::global().unwatch_root(&canon_clean);
+        }
+        workspace_cache::global().invalidate_file_mutation(&canon_clean, true);
         let res = if meta.file_type().is_symlink() {
             // Never recurse through a symlink/junction target; remove only the link itself.
             fs::remove_file(&clean).or_else(|_| fs::remove_dir(&clean))
@@ -6071,7 +6925,7 @@ fn run_rm_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, String, Stri
             err.push_str(&format!("rm: {raw}: {e}\n"));
             code = 1;
         } else {
-            workspace_cache::global().invalidate_file_mutation(&clean, true);
+            workspace_cache::global().invalidate_file_mutation(&canon_clean, true);
         }
     }
     (code, String::new(), err)
@@ -6177,7 +7031,7 @@ fn run_cp_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, String, Stri
         }
         let res = if src.is_dir() {
             if recursive {
-                copy_dir_recursive(&src, &target)
+                copy_dir_recursive(&src, &target, ctx.root.as_deref())
             } else {
                 Err(io::Error::new(io::ErrorKind::InvalidInput, "omitting directory (pass -r)"))
             }
@@ -6207,19 +7061,76 @@ impl ShellCommand for GuardedCpCommand {
     }
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
+fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path, root: Option<&Path>) -> io::Result<()> {
+    if let Some(r) = root {
+        check_path_within_root_access(r, src, PathAccess::Read)
+            .map_err(|m| io::Error::new(io::ErrorKind::PermissionDenied, m))?;
+        check_path_within_root_access(r, dst, PathAccess::Write)
+            .map_err(|m| io::Error::new(io::ErrorKind::PermissionDenied, m))?;
+    }
+    if let Ok(dst_meta) = fs::symlink_metadata(dst) {
+        if is_reparse_or_symlink(&dst_meta) {
+            if let Some(r) = root {
+                if check_path_within_root_access(r, dst, PathAccess::Write).is_err() {
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, blocked_root_err()));
+                }
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refusing to write through destination symlink/junction",
+            ));
+        }
+    }
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
-        let ty = entry.file_type()?;
-        if ty.is_symlink() {
+        let entry_path = entry.path();
+        let meta = fs::symlink_metadata(&entry_path)?;
+        if is_reparse_or_symlink(&meta) {
+            if let Some(r) = root {
+                match canonicalize_clean(&entry_path) {
+                    Ok(canon) if check_path_within_root_access(r, &canon, PathAccess::Read).is_ok() => {}
+                    _ => {
+                        return Err(io::Error::new(io::ErrorKind::PermissionDenied, blocked_root_err()));
+                    }
+                }
+            }
             continue;
         }
         let out_path = dst.join(entry.file_name());
-        if ty.is_dir() {
-            copy_dir_recursive(&entry.path(), &out_path)?;
+        if let Some(r) = root {
+            check_path_within_root_access(r, &entry_path, PathAccess::Read)
+                .map_err(|m| io::Error::new(io::ErrorKind::PermissionDenied, m))?;
+            check_path_within_root_access(r, &out_path, PathAccess::Write)
+                .map_err(|m| io::Error::new(io::ErrorKind::PermissionDenied, m))?;
+        }
+        if meta.is_dir() {
+            copy_dir_recursive(&entry_path, &out_path, root)?;
         } else {
-            fs::copy(entry.path(), &out_path)?;
+            if let Ok(out_meta) = fs::symlink_metadata(&out_path) {
+                if is_reparse_or_symlink(&out_meta) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        blocked_root_err(),
+                    ));
+                }
+            }
+            fs::copy(&entry_path, &out_path)?;
         }
     }
     Ok(())
@@ -6296,12 +7207,32 @@ fn run_mv_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, String, Stri
                 }
             }
         }
+        let src_is_sym = fs::symlink_metadata(&src)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
+        let canon_src = if src_is_sym {
+            src.parent()
+                .and_then(|p| canonicalize_clean(p).ok())
+                .and_then(|cp| src.file_name().map(|n| cp.join(n)))
+                .unwrap_or_else(|| normalize_lexical_components(&src))
+        } else {
+            canonicalize_clean(&src).unwrap_or_else(|_| normalize_lexical_components(&src))
+        };
+        let canon_target = target
+            .parent()
+            .and_then(|p| canonicalize_clean(p).ok())
+            .and_then(|cp| target.file_name().map(|n| cp.join(n)))
+            .unwrap_or_else(|| normalize_lexical_components(&target));
+        if src.is_dir() && !src_is_sym {
+            workspace_cache::global().unwatch_root(&canon_src);
+        }
+        workspace_cache::global().invalidate_file_mutation(&canon_src, true);
         if let Err(e) = fs::rename(&src, &target) {
             err.push_str(&format!("mv: {src_raw}: {e}\n"));
             code = 1;
         } else {
-            workspace_cache::global().invalidate_file_mutation(&src, true);
-            workspace_cache::global().invalidate_file_mutation(&target, true);
+            workspace_cache::global().invalidate_file_mutation(&canon_src, true);
+            workspace_cache::global().invalidate_file_mutation(&canon_target, true);
         }
     }
     (code, String::new(), err)
@@ -7505,17 +8436,23 @@ fn run_diff_sync(
     1
 }
 
-fn run_with_captured_pipes<F>(f: F) -> (i32, String, String)
+fn run_with_captured_pipes<F>(
+    stdin_opt: Option<ShellPipeReader>,
+    f: F,
+) -> (i32, String, String)
 where
     F: FnOnce(ShellPipeReader, &mut ShellPipeWriter, &mut ShellPipeWriter) -> i32,
 {
-    let stdin = match File::open("NUL") {
-        Ok(f) => ShellPipeReader::from_std(f),
-        Err(_) => {
-            let (r, w) = pipe();
-            drop(w);
-            r
-        }
+    let stdin = match stdin_opt {
+        Some(r) => r,
+        None => match File::open("NUL") {
+            Ok(f) => ShellPipeReader::from_std(f),
+            Err(_) => {
+                let (r, w) = pipe();
+                drop(w);
+                r
+            }
+        },
     };
     let (out_r, mut out_w) = pipe();
     let (err_r, mut err_w) = pipe();
@@ -7544,6 +8481,18 @@ where
     })
 }
 
+fn block_on_tokio_future<F: std::future::Future>(fut: F) -> F::Output {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.block_on(fut)
+    } else {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("create fallback tokio runtime")
+            .block_on(fut)
+    }
+}
+
 /// Shared subcommand dispatcher for `xargs`, `env`, and `find -exec` (direct zero-injection fast path).
 pub(crate) fn dispatch_subcommand(
     cmd_name: &str,
@@ -7551,6 +8500,7 @@ pub(crate) fn dispatch_subcommand(
     cwd: &Path,
     env: &HashMap<OsString, OsString>,
     ctx: &ExecCtx,
+    stdin_opt: Option<ShellPipeReader>,
 ) -> (i32, String, String, bool) {
     let lower = cmd_name.to_ascii_lowercase();
     match lower.as_str() {
@@ -7564,16 +8514,21 @@ pub(crate) fn dispatch_subcommand(
         "pwd" => {
             return (0, format!("{}\n", cwd.display()), String::new(), false);
         }
+        "test" | "[" => {
+            let (c, o, e) = run_test_sync(args, cwd, ctx, lower == "[");
+            return (c, o, e, false);
+        }
         "wc" => {
-            let (c, o, e) = run_with_captured_pipes(|stdin, stdout, stderr| {
+            let (c, o, e) = run_with_captured_pipes(stdin_opt, |stdin, stdout, stderr| {
                 run_wc_sync(args, cwd, ctx, stdin, stdout, stderr)
             });
             return (c, o, e, false);
         }
         "rg" | "grep" => {
             let is_rg = lower == "rg";
-            let (c, o, e) = run_with_captured_pipes(|mut stdin, _stdout, _stderr| {
-                match run_search_sync(is_rg, args, cwd, false, &mut stdin, Some(env), ctx) {
+            let has_stdin = stdin_opt.as_ref().is_some_and(stdin_is_connected);
+            let (c, o, e) = run_with_captured_pipes(stdin_opt, |mut stdin, _stdout, _stderr| {
+                match run_search_sync(is_rg, args, cwd, has_stdin, &mut stdin, Some(env), ctx) {
                     Ok((code, out, err)) => {
                         if !out.is_empty() {
                             let _ = _stdout.write_all(out.as_bytes());
@@ -7602,6 +8557,17 @@ pub(crate) fn dispatch_subcommand(
                 ),
             };
         }
+        "find" => {
+            return match run_find_sync(args, cwd, env, ctx) {
+                Ok((code, out, err)) => (code, out, err, false),
+                Err(e) => (
+                    if e.starts_with("[blocked by --root") { 1 } else { 2 },
+                    String::new(),
+                    format!("find: {e}\n"),
+                    false,
+                ),
+            };
+        }
         "ls" => {
             return match run_ls_sync(args, cwd, ctx) {
                 Ok((code, out, err)) => (code, out, err, false),
@@ -7614,38 +8580,38 @@ pub(crate) fn dispatch_subcommand(
             };
         }
         "cat" => {
-            let (c, o, e) = run_with_captured_pipes(|stdin, stdout, stderr| {
+            let (c, o, e) = run_with_captured_pipes(stdin_opt, |stdin, stdout, stderr| {
                 run_cat_sync(args, cwd, ctx, stdin, stdout, stderr)
             });
             return (c, o, e, false);
         }
         "head" | "tail" => {
             let is_head = lower == "head";
-            let (c, o, e) = run_with_captured_pipes(|stdin, stdout, stderr| {
+            let (c, o, e) = run_with_captured_pipes(stdin_opt, |stdin, stdout, stderr| {
                 run_head_or_tail_sync(is_head, args, cwd, ctx, stdin, stdout, stderr)
             });
             return (c, o, e, false);
         }
         "sort" => {
-            let (c, o, e) = run_with_captured_pipes(|stdin, stdout, stderr| {
+            let (c, o, e) = run_with_captured_pipes(stdin_opt, |stdin, stdout, stderr| {
                 run_sort_sync(args, cwd, ctx, stdin, stdout, stderr)
             });
             return (c, o, e, false);
         }
         "uniq" => {
-            let (c, o, e) = run_with_captured_pipes(|stdin, stdout, stderr| {
+            let (c, o, e) = run_with_captured_pipes(stdin_opt, |stdin, stdout, stderr| {
                 run_uniq_sync(args, cwd, ctx, stdin, stdout, stderr)
             });
             return (c, o, e, false);
         }
         "sed" => {
-            let (c, o, e) = run_with_captured_pipes(|stdin, stdout, stderr| {
+            let (c, o, e) = run_with_captured_pipes(stdin_opt, |stdin, stdout, stderr| {
                 run_sed_sync(args, cwd, ctx, stdin, stdout, stderr)
             });
             return (c, o, e, false);
         }
         "diff" => {
-            let (c, o, e) = run_with_captured_pipes(|_stdin, stdout, stderr| {
+            let (c, o, e) = run_with_captured_pipes(stdin_opt, |_stdin, stdout, stderr| {
                 run_diff_sync(args, cwd, ctx, stdout, stderr)
             });
             return (c, o, e, false);
@@ -7675,37 +8641,43 @@ pub(crate) fn dispatch_subcommand(
             return (c, o, e, false);
         }
         "jq" => {
-            let (c, o, e) = run_with_captured_pipes(|stdin, stdout, stderr| {
+            let (c, o, e) = run_with_captured_pipes(stdin_opt, |stdin, stdout, stderr| {
                 crate::builtins_code::run_jq_sync(args, cwd, ctx, stdin, stdout, stderr)
             });
             return (c, o, e, false);
         }
         "iconv" => {
-            let (c, o, e) = run_with_captured_pipes(|stdin, stdout, stderr| {
+            let (c, o, e) = run_with_captured_pipes(stdin_opt, |stdin, stdout, stderr| {
                 crate::encoding::run_iconv_sync(args, cwd, ctx, stdin, stdout, stderr)
             });
             return (c, o, e, false);
         }
         "cut" => {
-            let (c, o, e) = run_with_captured_pipes(|stdin, stdout, stderr| {
+            let (c, o, e) = run_with_captured_pipes(stdin_opt, |stdin, stdout, stderr| {
                 crate::builtins_text::run_cut_sync(args, cwd, ctx, stdin, stdout, stderr)
             });
             return (c, o, e, false);
         }
         "tr" => {
-            let (c, o, e) = run_with_captured_pipes(|stdin, stdout, stderr| {
+            let (c, o, e) = run_with_captured_pipes(stdin_opt, |stdin, stdout, stderr| {
                 crate::builtins_text::run_tr_sync(args, stdin, stdout, stderr)
             });
             return (c, o, e, false);
         }
         "tee" => {
-            let (c, o, e) = run_with_captured_pipes(|stdin, stdout, stderr| {
+            let (c, o, e) = run_with_captured_pipes(stdin_opt, |stdin, stdout, stderr| {
                 crate::builtins_text::run_tee_sync(args, cwd, ctx, stdin, stdout, stderr)
             });
             return (c, o, e, false);
         }
+        "xargs" => {
+            let (c, o, e) = run_with_captured_pipes(stdin_opt, |stdin, stdout, stderr| {
+                crate::builtins_text::run_xargs_sync(args, cwd, env, ctx, stdin, stdout, stderr)
+            });
+            return (c, o, e, false);
+        }
         "nl" => {
-            let (c, o, e) = run_with_captured_pipes(|stdin, stdout, stderr| {
+            let (c, o, e) = run_with_captured_pipes(stdin_opt, |stdin, stdout, stderr| {
                 crate::builtins_text::run_nl_sync(args, cwd, ctx, stdin, stdout, stderr)
             });
             return (c, o, e, false);
@@ -7743,28 +8715,72 @@ pub(crate) fn dispatch_subcommand(
             return (c, o, e, false);
         }
         "fold" => {
-            let (c, o, e) = run_with_captured_pipes(|stdin, stdout, stderr| {
+            let (c, o, e) = run_with_captured_pipes(stdin_opt, |stdin, stdout, stderr| {
                 crate::builtins_text::run_fold_sync(args, cwd, ctx, stdin, stdout, stderr)
             });
             return (c, o, e, false);
         }
         "compact" => {
-            let (c, o, e) = run_with_captured_pipes(|stdin, stdout, stderr| {
+            let (c, o, e) = run_with_captured_pipes(stdin_opt, |stdin, stdout, stderr| {
                 crate::builtins_text::run_compact_sync(args, cwd, ctx, stdin, stdout, stderr)
             });
             return (c, o, e, false);
         }
         "awk" => {
-            let (c, o, e) = run_with_captured_pipes(|stdin, stdout, stderr| {
+            let (c, o, e) = run_with_captured_pipes(stdin_opt, |stdin, stdout, stderr| {
                 crate::builtins_text::run_awk_sync(args, cwd, ctx, stdin, stdout, stderr)
             });
             return (c, o, e, false);
         }
         "env" => {
-            let (c, o, e) = run_with_captured_pipes(|_stdin, stdout, stderr| {
-                crate::builtins_text::run_env_sync(args, cwd, env, ctx, stdout, stderr)
+            let (c, o, e) = run_with_captured_pipes(stdin_opt, |stdin, stdout, stderr| {
+                let s_opt = if stdin_is_connected(&stdin) {
+                    Some(stdin)
+                } else {
+                    None
+                };
+                crate::builtins_text::run_env_sync(args, cwd, env, ctx, s_opt, stdout, stderr)
             });
             return (c, o, e, false);
+        }
+        "fetch" => {
+            let opts = match parse_fetch_args(args, cwd, None, ctx) {
+                Ok(o) => o,
+                Err(msg) => {
+                    let code = if msg.starts_with("[blocked by --root") { 1 } else { 2 };
+                    return (code, String::new(), format!("{msg}\n"), false);
+                }
+            };
+            let out_saved = opts.out_file.clone();
+            let res = block_on_tokio_future(web::fetch_url(opts));
+            if let Some(p) = out_saved {
+                if res.exit_code == 0 {
+                    workspace_cache::global().invalidate_file_mutation(&p, true);
+                }
+            }
+            if let Ok(mut tag) = ctx.stats.web_tag.lock() {
+                *tag = Some(res.web_tag);
+            }
+            ctx.stats.web_hits.fetch_add(1, Ordering::Relaxed);
+            ctx.stats.web_raw_bytes.fetch_add(res.original_bytes, Ordering::Relaxed);
+            if res.from_cache {
+                ctx.stats.web_cached_hits.fetch_add(1, Ordering::Relaxed);
+            }
+            return (res.exit_code, res.stdout, res.stderr, false);
+        }
+        "websearch" => {
+            let opts = match parse_websearch_args(args) {
+                Ok(o) => o,
+                Err(msg) => return (2, String::new(), format!("{msg}\n"), false),
+            };
+            let res = block_on_tokio_future(web::run_websearch_with_env(opts, env));
+            if let Ok(mut tag) = ctx.stats.web_tag.lock() {
+                *tag = Some(res.web_tag);
+            }
+            ctx.stats.web_hits.fetch_add(res.fetched_pages.max(1), Ordering::Relaxed);
+            ctx.stats.web_raw_bytes.fetch_add(res.original_bytes, Ordering::Relaxed);
+            ctx.stats.web_cached_hits.fetch_add(res.cached_hits, Ordering::Relaxed);
+            return (res.exit_code, res.stdout, res.stderr, false);
         }
         _ => {}
     }
@@ -7781,12 +8797,13 @@ pub(crate) fn dispatch_subcommand(
         }
     };
     let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
-    match runner_win::run_external::<std::io::Empty>(
+    let ext_stdin = stdin_opt.map(PipeReadAdapter);
+    match runner_win::run_external(
         &exe,
         &os_args,
         cwd,
         env,
-        None,
+        ext_stdin,
         None,
         &ctx.stats.abort_flag,
         ctx.abort_event.as_deref(),
@@ -8342,10 +9359,16 @@ mod tests {
             is_symlink: false,
         }];
         let matcher = RegexMatcherBuilder::new().build("needle").unwrap();
+        let ctx = ExecCtx {
+            stats: Arc::new(ExecStats::default()),
+            root: None,
+            abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
+        };
         for quiet in [false, true] {
             let (code, stdout, stderr) = search_cached_tree(
                 true, &entries, &base, &matcher, &[], &[], false, false, quiet, false, false,
-                true, true, false, EncodingMode::Auto, None, 0, 0, None,
+                true, true, false, EncodingMode::Auto, None, 0, 0, None, &ctx,
             )
             .unwrap();
             assert_eq!(code, 2, "quiet={quiet}: {stderr}");
@@ -9204,6 +10227,271 @@ mod tests {
             .unwrap();
         assert_eq!(r_after.exit_code, 0, "stderr: {}", r_after.stderr);
         assert!(r_after.stdout.contains("確定申告ライン"), "stdout: {}", r_after.stdout);
+
+        workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn root_fence_blocks_sim_cwd_desyncs_export_test_globs_and_cp_junction() {
+        let base = std::env::temp_dir().join(format!("fastsh_root_desync_junc_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("root");
+        let outside = base.join("outside");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::create_dir_all(outside.join("secret_dir")).unwrap();
+        fs::write(root.join("local.txt"), "ok\n").unwrap();
+        fs::write(root.join("sub").join("inside.txt"), "inside\n").unwrap();
+        fs::write(outside.join("secret_dir").join("secret.txt"), "secret\n").unwrap();
+        let root_str = root.to_string_lossy().into_owned();
+
+        // 1. Failed `cd` desync (cd sub/nonexistent; echo > ../../outside/pwn.txt)
+        for cmd in [
+            "cd sub/nonexistent; echo pwn > ../../outside/pwn.txt",
+            "cd nope && echo pwn > ../outside/pwn.txt",
+            // 2. Boolean list && / || desync
+            "false && cd sub; echo pwn > ../outside/pwn.txt",
+            "true || cd sub; echo pwn > ../outside/pwn.txt",
+            // 3. Pipeline desync (cd in pipeline never mutates outer cwd)
+            "cd sub | echo hi; echo pwn > ../../outside/pwn.txt",
+            "cd sub | cat > ../../outside/pwn.txt",
+            // 4. Command substitution $(...) desync
+            "echo $(cd sub; pwd) > ../../outside/pwn.txt",
+            "cd nope; echo $(true) > ../outside/pwn.txt",
+            // 5. Dynamic export PWD mutation
+            "V='PWD=../outside'; export $V && pwd",
+            "V='PWD=../outside'; export $V; echo pwn > pwn.txt",
+            "K='PWD=C:/Windows'; export $K && echo pwn > pwn.txt",
+            // Dynamic / glob redirects
+            "F='../outside/pwn.txt'; echo pwn > $F",
+            "echo pwn > sub/*.txt",
+            // Outside / dynamic globs
+            "echo ../*",
+            "echo ../outside/*.txt",
+            "echo {..,sub}/*.txt",
+            "X=..; echo $X/*",
+            // test / [ under --root
+            "test -e ../outside/secret_dir/secret.txt",
+            "[ -f ../outside/secret_dir/secret.txt ]",
+            "[ ! -e ../outside/secret_dir/secret.txt ]",
+            "test -d ../outside",
+        ] {
+            let r = run_command_with_root(cmd, Some(&root_str), None, Some(&root))
+                .await
+                .unwrap();
+            assert_ne!(r.exit_code, 0, "expected non-zero for `{cmd}` (stdout={})", r.stdout);
+            assert!(
+                r.stderr.contains("[blocked by --root"),
+                "expected --root block for `{cmd}`, got stderr=`{}` stdout=`{}`",
+                r.stderr,
+                r.stdout
+            );
+        }
+        assert!(!outside.join("pwn.txt").exists());
+
+        // Valid inside-root operations still work
+        let ok_test = run_command_with_root(
+            "test -f local.txt && [ -e sub/inside.txt ] && cd sub && echo ok > ok.txt",
+            Some(&root_str),
+            None,
+            Some(&root),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok_test.exit_code, 0, "stderr: {}", ok_test.stderr);
+        assert!(root.join("sub").join("ok.txt").is_file());
+
+        // NTFS junction escape inside `cp -r` must be rejected under --root
+        #[cfg(windows)]
+        {
+            let src_dir = root.join("src_tree");
+            fs::create_dir_all(&src_dir).unwrap();
+            let junc_path = src_dir.join("escape_junc");
+            let junc_out = std::process::Command::new("cmd")
+                .args([
+                    "/c",
+                    "mklink",
+                    "/J",
+                    &junc_path.to_string_lossy(),
+                    &outside.join("secret_dir").to_string_lossy(),
+                ])
+                .output();
+            if junc_out.is_ok_and(|o| o.status.success()) {
+                let cp_res = run_command_with_root(
+                    "cp -r src_tree dst_tree",
+                    Some(&root_str),
+                    None,
+                    Some(&root),
+                )
+                .await
+                .unwrap();
+                assert_ne!(cp_res.exit_code, 0, "cp -r must reject escaping junction");
+                assert!(
+                    cp_res.stderr.contains("blocked by --root"),
+                    "stderr: {}",
+                    cp_res.stderr
+                );
+                assert!(!root.join("dst_tree").join("escape_junc").join("secret.txt").exists());
+
+                // Also reject destination junction pointing outside root
+                let dst_junc = root.join("dst_junc");
+                let _ = std::process::Command::new("cmd")
+                    .args([
+                        "/c",
+                        "mklink",
+                        "/J",
+                        &dst_junc.to_string_lossy(),
+                        &outside.join("secret_dir").to_string_lossy(),
+                    ])
+                    .output();
+                let cp_dst = run_command_with_root(
+                    "cp -r sub dst_junc",
+                    Some(&root_str),
+                    None,
+                    Some(&root),
+                )
+                .await
+                .unwrap();
+                assert_ne!(cp_dst.exit_code, 0, "cp -r must reject escaping dst junction");
+                assert!(!outside.join("secret_dir").join("inside.txt").exists());
+                let _ = fs::remove_dir(&junc_path);
+                let _ = fs::remove_dir(&dst_junc);
+            }
+        }
+
+        workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn dynamic_cmd_routes_through_runner_win() {
+        let r = run_command("X=cmd; $X /c echo dyn_win_ok", None, None)
+            .await
+            .unwrap();
+        assert_eq!(r.exit_code, 0, "stderr: {}", r.stderr);
+        assert!(r.used_external, "dynamic $cmd must route through ExternalWinCommand/runner_win");
+        assert!(r.stdout.contains("dyn_win_ok"), "stdout: {}", r.stdout);
+    }
+
+    #[tokio::test]
+    async fn timeout_and_cancel_abort_slow_builtins_promptly_without_deadlock() {
+        let t0 = Instant::now();
+        let timed = run_command("awk 'BEGIN { while (1) {} }'", None, Some(50))
+            .await
+            .unwrap();
+        let elapsed = t0.elapsed();
+        assert_eq!(timed.exit_code, 124, "stderr: {}", timed.stderr);
+        assert!(timed.timed_out);
+        assert!(elapsed < Duration::from_secs(2), "timed out took too long: {elapsed:?}");
+
+        let cancel = CancelHandle::new();
+        let cancel_trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            cancel_trigger.cancel();
+        });
+        let t1 = Instant::now();
+        let cancelled = run_command_with_root_cancel(
+            "awk 'BEGIN { while (1) {} }'",
+            None,
+            None,
+            None,
+            Some(cancel),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cancelled.exit_code, 124, "stderr: {}", cancelled.stderr);
+        assert!(t1.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn env_preserves_piped_stdin_and_dispatches_all_builtins_in_process() {
+        let base = std::env::temp_dir().join(format!("fastsh_env_pipe_dispatch_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("sample.txt"), "alpha\nbeta\n").unwrap();
+        let cwd_str = base.to_string_lossy().into_owned();
+
+        let r_cat = run_command("echo hello_env | env FOO=1 cat", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(r_cat.exit_code, 0, "stderr: {}", r_cat.stderr);
+        assert_eq!(r_cat.stdout.trim(), "hello_env");
+        assert!(!r_cat.used_external);
+
+        let r_jq = run_command(r#"echo '{"k":77}' | env FOO=1 jq .k"#, Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(r_jq.exit_code, 0, "stderr: {}", r_jq.stderr);
+        assert_eq!(r_jq.stdout.trim(), "77");
+        assert!(!r_jq.used_external);
+
+        let r_rg = run_command("printf 'one\\ntwo\\n' | env FOO=1 rg two", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(r_rg.exit_code, 0, "stderr: {}", r_rg.stderr);
+        assert_eq!(r_rg.stdout.trim(), "two");
+        assert!(!r_rg.used_external);
+
+        let r_find = run_command("env find . -maxdepth 1 -name '*.txt'", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(r_find.exit_code, 0, "stderr: {}", r_find.stderr);
+        assert!(r_find.stdout.contains("sample.txt"));
+        assert!(!r_find.used_external, "env find must not spawn System32\\find.exe");
+
+        let r_xargs = run_command("echo x1 x2 | env xargs echo", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(r_xargs.exit_code, 0, "stderr: {}", r_xargs.stderr);
+        assert_eq!(r_xargs.stdout.trim(), "x1 x2");
+        assert!(!r_xargs.used_external);
+
+        let r_test = run_command("env test -f sample.txt && env [ -f sample.txt ]", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(r_test.exit_code, 0, "stderr: {}", r_test.stderr);
+        assert!(!r_test.used_external);
+
+        workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn cwd_canonicalization_and_rm_mv_unwatch_prevent_drift_and_stale_cache() {
+        let base = std::env::temp_dir().join(format!("fastsh_canon_unwatch_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("dir_a")).unwrap();
+        fs::create_dir_all(base.join("dir_b")).unwrap();
+        fs::write(base.join("dir_a").join("needle.txt"), "needle_a\n").unwrap();
+        fs::write(base.join("dir_b").join("needle.txt"), "needle_b\n").unwrap();
+
+        // Non-canonical cwd (`base/dir_a/..`) must resolve canonically and yield identical cold/warm display
+        let non_canon_cwd = base.join("dir_a").join("..").to_string_lossy().into_owned();
+        let resolved = resolve_cwd(Some(&non_canon_cwd)).unwrap();
+        assert_eq!(resolved, canonicalize_clean(&base).unwrap());
+
+        let cold = run_command("rg --files", Some(&non_canon_cwd), None).await.unwrap();
+        assert_eq!(cold.exit_code, 0, "stderr: {}", cold.stderr);
+        let warm = run_command("rg --files", Some(&base.to_string_lossy()), None).await.unwrap();
+        assert_eq!(warm.exit_code, 0);
+        assert_eq!(cold.stdout, warm.stdout);
+
+        // `rm -r dir_a` and `mv dir_b dir_c` while watched must unwatch cleanly without Windows handle lock
+        let cwd_str = resolved.to_string_lossy().into_owned();
+        let r_rm = run_command("rm -r dir_a", Some(&cwd_str), None).await.unwrap();
+        assert_eq!(r_rm.exit_code, 0, "stderr: {}", r_rm.stderr);
+        assert!(!base.join("dir_a").exists());
+
+        let r_mv = run_command("mv dir_b dir_c", Some(&cwd_str), None).await.unwrap();
+        assert_eq!(r_mv.exit_code, 0, "stderr: {}", r_mv.stderr);
+        assert!(!base.join("dir_b").exists());
+        assert!(base.join("dir_c").join("needle.txt").is_file());
+
+        let after = run_command("rg needle", Some(&cwd_str), None).await.unwrap();
+        assert_eq!(after.exit_code, 0, "stderr: {}", after.stderr);
+        assert!(!after.stdout.contains("needle_a"), "stale cache returned deleted dir_a: {}", after.stdout);
+        assert!(after.stdout.contains("needle_b"), "stdout: {}", after.stdout);
 
         workspace_cache::global().unwatch_root(&base);
         let _ = fs::remove_dir_all(&base);
