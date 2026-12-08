@@ -169,6 +169,39 @@ fn is_boilerplate_heading(heading_text: &str) -> bool {
         || low.starts_with("auto trait implementations")
 }
 
+fn is_yaml_kv_line(tr: &str) -> bool {
+    if tr.starts_with('#') {
+        return false;
+    }
+    let body = tr.strip_prefix("- ").unwrap_or(tr).trim_start();
+    let Some((k, v)) = body.split_once(':') else {
+        return false;
+    };
+    let k = k.trim();
+    !k.is_empty()
+        && k.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        && (v.is_empty() || v.starts_with(' '))
+}
+
+fn is_shell_construct_line(tr: &str) -> bool {
+    tr.starts_with("export ")
+        || tr.starts_with("set -")
+        || tr.starts_with("local ")
+        || tr.starts_with("readonly ")
+        || tr.starts_with("source ")
+        || tr.starts_with("alias ")
+        || tr == "fi"
+        || tr == "done"
+        || tr == "esac"
+        || tr.starts_with("if [")
+        || tr.starts_with("if [[")
+}
+
+fn is_source_comment_line(tr: &str) -> bool {
+    tr.starts_with("//") || tr.starts_with("/*") || tr.starts_with("* ")
+}
+
 pub(crate) fn classify_doc(text: &str, kind_hint: Option<&str>) -> DocKind {
     let trimmed = text.trim_start();
     if trimmed.is_empty() {
@@ -204,7 +237,11 @@ pub(crate) fn classify_doc(text: &str, kind_hint: Option<&str>) -> DocKind {
     let mut warn_cnt = 0usize;
     let mut structured_err_cnt = 0usize;
     let mut heading_cnt = 0usize;
+    let mut h2_plus_cnt = 0usize;
     let mut code_sym_cnt = 0usize;
+    let mut yaml_kv_cnt = 0usize;
+    let mut shell_kw_cnt = 0usize;
+    let mut has_shebang = false;
     let mut pipe_rows = 0usize;
     let mut csv_cols: HashMap<usize, usize> = HashMap::new();
     let mut has_diff_git = false;
@@ -221,19 +258,25 @@ pub(crate) fn classify_doc(text: &str, kind_hint: Option<&str>) -> DocKind {
             continue;
         }
         non_empty_cnt += 1;
+        if idx == 0 && tr.starts_with("#!") {
+            has_shebang = true;
+        }
 
-        if output::is_build_chatter(tr) || output::is_passing_test_line(tr) {
-            chatter_or_pass += 1;
-        } else {
-            match output::classify_signal_line(tr) {
-                output::SignalLevel::Error => {
-                    hard_err_cnt += 1;
-                    if output::is_structured_error_line(tr) {
-                        structured_err_cnt += 1;
+        let skip_log_signals = kind_hint != Some("log") && is_source_comment_line(tr);
+        if !skip_log_signals {
+            if output::is_build_chatter(tr) || output::is_passing_test_line(tr) {
+                chatter_or_pass += 1;
+            } else {
+                match output::classify_signal_line(tr) {
+                    output::SignalLevel::Error => {
+                        hard_err_cnt += 1;
+                        if output::is_structured_error_line(tr) {
+                            structured_err_cnt += 1;
+                        }
                     }
+                    output::SignalLevel::Warning => warn_cnt += 1,
+                    output::SignalLevel::None => {}
                 }
-                output::SignalLevel::Warning => warn_cnt += 1,
-                output::SignalLevel::None => {}
             }
         }
 
@@ -251,10 +294,21 @@ pub(crate) fn classify_doc(text: &str, kind_hint: Option<&str>) -> DocKind {
 
         let in_fence = ft.feed_line(line);
         if !in_fence {
-            if parse_atx_heading(line).is_some() {
+            if let Some((lvl, _)) = parse_atx_heading(line) {
                 heading_cnt += 1;
-            } else if idx < 300 && builtins_code::looks_like_code_symbol(line) {
-                code_sym_cnt += 1;
+                if lvl >= 2 {
+                    h2_plus_cnt += 1;
+                }
+            } else if idx < 300 {
+                if builtins_code::looks_like_code_symbol(line) {
+                    code_sym_cnt += 1;
+                }
+                if is_yaml_kv_line(tr) {
+                    yaml_kv_cnt += 1;
+                }
+                if is_shell_construct_line(tr) {
+                    shell_kw_cnt += 1;
+                }
             }
             if idx < 200 {
                 if tr.starts_with('|') && tr.ends_with('|') && tr.matches('|').count() >= 3 {
@@ -269,17 +323,21 @@ pub(crate) fn classify_doc(text: &str, kind_hint: Option<&str>) -> DocKind {
         }
     }
 
+    // 1. Diffs must beat BuildLog even if diff lines contain +error: / +Compiling
+    if has_diff_git || (has_diff_minus && has_diff_plus && has_diff_hunk) {
+        return DocKind::Diff;
+    }
+
+    // 2. Strong BuildLog signals (or explicit log hint)
     let crit_cnt = hard_err_cnt + warn_cnt;
     if chatter_or_pass >= 5 || (crit_cnt >= 2 && chatter_or_pass >= 2) {
         return DocKind::BuildLog;
-    }
-    if has_diff_git || (has_diff_minus && has_diff_plus && has_diff_hunk) {
-        return DocKind::Diff;
     }
     if kind_hint == Some("log") && (hard_err_cnt >= 1 || warn_cnt >= 2 || chatter_or_pass >= 1) {
         return DocKind::BuildLog;
     }
 
+    // 3. Tables
     let sample_non_empty = non_empty_cnt.min(200);
     let max_csv = csv_cols.values().copied().max().unwrap_or(0);
     if kind_hint == Some("csv")
@@ -288,53 +346,166 @@ pub(crate) fn classify_doc(text: &str, kind_hint: Option<&str>) -> DocKind {
     {
         return DocKind::Table;
     }
-    if heading_cnt >= 2 {
-        return DocKind::Markdown;
-    }
-    if kind_hint.is_none() && structured_err_cnt >= 2 {
-        return DocKind::BuildLog;
-    }
+
+    // 4. Source code beats `# comments` -> Markdown and `" error "` comments -> BuildLog
     if code_sym_cnt >= 3 && kind_hint != Some("md") {
         return DocKind::Code;
     }
+    if kind_hint != Some("md")
+        && h2_plus_cnt == 0
+        && (has_shebang || code_sym_cnt >= 1 || yaml_kv_cnt >= 3 || shell_kw_cnt >= 2)
+    {
+        return if code_sym_cnt >= 1 {
+            DocKind::Code
+        } else {
+            DocKind::Flat
+        };
+    }
+
+    // 5. Markdown
+    if heading_cnt >= 2 {
+        return DocKind::Markdown;
+    }
+
+    // 6. Fallback BuildLog when no code/markdown structure matched
+    if kind_hint.is_none() && structured_err_cnt >= 2 {
+        return DocKind::BuildLog;
+    }
     DocKind::Flat
 }
+
+const MAX_MD_LINK_DEPTH: usize = 8;
 
 fn is_anchor_glyph(s: &str) -> bool {
     matches!(s.trim(), "§" | "¶" | "#" | "🔗")
 }
 
-/// Strips inline Markdown links `[label](url) -> label` (handling backtick labels and balanced
-/// parens/brackets) and optionally removes bare anchor glyph links such as `[§](#...)`.
-fn strip_md_links_inline(s: &str, drop_bare_anchors: bool) -> String {
-    let bytes = s.as_bytes();
-    let mut out = String::with_capacity(s.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'!' && bytes.get(i + 1) == Some(&b'[') {
-            if let Some((_alt, next_i)) = parse_md_link_at(s, i + 1) {
-                i = next_i;
-                continue;
+struct MdDelimiters {
+    match_bracket: Vec<usize>,
+    match_paren: Vec<usize>,
+}
+
+fn precompute_md_delimiters(line: &str) -> MdDelimiters {
+    let bytes = line.as_bytes();
+    let n = bytes.len();
+    let mut match_bracket = vec![usize::MAX; n];
+    let mut match_paren = vec![usize::MAX; n];
+    let mut bracket_stack: Vec<usize> = Vec::new();
+    let mut paren_stack: Vec<usize> = Vec::new();
+    let mut i = 0usize;
+    let mut in_tick = 0usize;
+
+    while i < n {
+        if bytes[i] == b'`' {
+            let run = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            if in_tick == 0 {
+                in_tick = run;
+            } else if in_tick == run {
+                in_tick = 0;
+            }
+            i += run;
+            continue;
+        }
+        if in_tick == 0 {
+            match bytes[i] {
+                b'[' => bracket_stack.push(i),
+                b']' => {
+                    if let Some(open) = bracket_stack.pop() {
+                        match_bracket[open] = i;
+                    }
+                }
+                b'(' => paren_stack.push(i),
+                b')' => {
+                    if let Some(open) = paren_stack.pop() {
+                        match_paren[open] = i;
+                    }
+                }
+                _ => {}
             }
         }
-        if bytes[i] == b'[' {
-            if let Some((label, next_i)) = parse_md_link_at(s, i) {
-                if drop_bare_anchors && is_anchor_glyph(label) {
-                    i = next_i;
+        i += 1;
+    }
+
+    MdDelimiters {
+        match_bracket,
+        match_paren,
+    }
+}
+
+fn scan_md_links_line(
+    line: &str,
+    strip_images: bool,
+    rewrite: &mut impl FnMut(&str, &str) -> String,
+) -> String {
+    let bytes = line.as_bytes();
+    let delim = precompute_md_delimiters(line);
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0usize;
+    let mut in_tick = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let run = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            out.push_str(&line[i..i + run]);
+            if in_tick == 0 {
+                in_tick = run;
+            } else if in_tick == run {
+                in_tick = 0;
+            }
+            i += run;
+            continue;
+        }
+        if in_tick == 0 && strip_images && bytes[i] == b'!' && bytes.get(i + 1) == Some(&b'[') {
+            let j = delim.match_bracket[i + 1];
+            if j != usize::MAX && bytes.get(j + 1) == Some(&b'(') {
+                let k = delim.match_paren[j + 1];
+                if k != usize::MAX {
+                    i = k + 1;
                     continue;
                 }
-                if label.contains("](") {
-                    out.push_str(&strip_md_links_inline(label, drop_bare_anchors));
-                } else {
-                    out.push_str(label);
-                }
-                i = next_i;
-                continue;
             }
         }
-        let ch = s[i..].chars().next().unwrap();
+        if in_tick == 0 && bytes[i] == b'[' && (i == 0 || bytes[i - 1] != b'!') {
+            let j = delim.match_bracket[i];
+            if j != usize::MAX && bytes.get(j + 1) == Some(&b'(') {
+                let k = delim.match_paren[j + 1];
+                if k != usize::MAX {
+                    let label = &line[i + 1..j];
+                    let target = line[j + 2..k].trim();
+                    let url_only = target.split_whitespace().next().unwrap_or("");
+                    out.push_str(&rewrite(label, url_only));
+                    i = k + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = line[i..].chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
+    }
+    out
+}
+
+pub(crate) fn rewrite_md_links_line(
+    line: &str,
+    rewrite: &mut impl FnMut(&str, &str) -> String,
+) -> String {
+    scan_md_links_line(line, false, rewrite)
+}
+
+fn strip_md_links_inline_depth(s: &str, drop_bare_anchors: bool, depth: usize) -> String {
+    let out = scan_md_links_line(s, true, &mut |label, _url| {
+        if drop_bare_anchors && is_anchor_glyph(label) {
+            return String::new();
+        }
+        if depth < MAX_MD_LINK_DEPTH && label.contains("](") {
+            strip_md_links_inline_depth(label, drop_bare_anchors, depth + 1)
+        } else {
+            label.to_string()
+        }
+    });
+    if depth > 0 {
+        return out;
     }
     let mut collapsed = out.split_whitespace().collect::<Vec<_>>().join(" ");
     if drop_bare_anchors {
@@ -353,57 +524,10 @@ fn strip_md_links_inline(s: &str, drop_bare_anchors: bool) -> String {
     collapsed
 }
 
-fn parse_md_link_at(s: &str, start_bracket: usize) -> Option<(&str, usize)> {
-    let bytes = s.as_bytes();
-    if bytes.get(start_bracket) != Some(&b'[') {
-        return None;
-    }
-    let mut depth = 1usize;
-    let mut inner_tick = 0usize;
-    let mut j = start_bracket + 1;
-    while j < bytes.len() && depth > 0 {
-        if bytes[j] == b'`' {
-            let run = bytes[j..].iter().take_while(|&&b| b == b'`').count();
-            if inner_tick == 0 {
-                inner_tick = run;
-            } else if inner_tick == run {
-                inner_tick = 0;
-            }
-            j += run;
-            continue;
-        }
-        if inner_tick == 0 {
-            if bytes[j] == b'[' {
-                depth += 1;
-            } else if bytes[j] == b']' {
-                depth -= 1;
-                if depth == 0 {
-                    break;
-                }
-            }
-        }
-        j += 1;
-    }
-    if inner_tick != 0 || depth != 0 || bytes.get(j + 1) != Some(&b'(') {
-        return None;
-    }
-    let mut k = j + 2;
-    let mut p_depth = 1usize;
-    while k < bytes.len() && p_depth > 0 {
-        if bytes[k] == b'(' {
-            p_depth += 1;
-        } else if bytes[k] == b')' {
-            p_depth -= 1;
-            if p_depth == 0 {
-                break;
-            }
-        }
-        k += 1;
-    }
-    if p_depth != 0 {
-        return None;
-    }
-    Some((&s[start_bracket + 1..j], k + 1))
+/// Strips inline Markdown links `[label](url) -> label` (handling backtick labels and balanced
+/// parens/brackets) and optionally removes bare anchor glyph links such as `[§](#...)`.
+fn strip_md_links_inline(s: &str, drop_bare_anchors: bool) -> String {
+    strip_md_links_inline_depth(s, drop_bare_anchors, 0)
 }
 
 fn is_preview_noise_line(raw_trimmed: &str, cleaned: &str) -> bool {
@@ -866,19 +990,71 @@ fn push_ident_parts(raw: &str, out: &mut Vec<String>) {
     flush_part(&mut part, out);
 }
 
+fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3040..=0x309F
+            | 0x30A0..=0x30FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0x20000..=0x2FA1F
+    )
+}
+
+fn push_cjk_ngrams(cjk_run: &str, out: &mut Vec<String>) {
+    let chars: Vec<char> = cjk_run.chars().collect();
+    if chars.is_empty() {
+        return;
+    }
+    for &c in &chars {
+        out.push(c.to_string());
+    }
+    for pair in chars.windows(2) {
+        let mut bg = String::with_capacity(pair[0].len_utf8() + pair[1].len_utf8());
+        bg.push(pair[0]);
+        bg.push(pair[1]);
+        out.push(bg);
+    }
+    if chars.len() >= 3 {
+        out.push(cjk_run.to_string());
+    }
+}
+
 pub(crate) fn tokenize_bm25(text: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut run = String::new();
+    let mut cjk_run = String::new();
     for ch in text.chars() {
-        if ch.is_alphanumeric() || ch == '_' {
+        if is_cjk_char(ch) {
+            if !run.is_empty() {
+                push_ident_parts(&run, &mut tokens);
+                run.clear();
+            }
+            cjk_run.push(ch);
+        } else if ch.is_alphanumeric() || ch == '_' {
+            if !cjk_run.is_empty() {
+                push_cjk_ngrams(&cjk_run, &mut tokens);
+                cjk_run.clear();
+            }
             run.push(ch);
-        } else if !run.is_empty() {
-            push_ident_parts(&run, &mut tokens);
-            run.clear();
+        } else {
+            if !run.is_empty() {
+                push_ident_parts(&run, &mut tokens);
+                run.clear();
+            }
+            if !cjk_run.is_empty() {
+                push_cjk_ngrams(&cjk_run, &mut tokens);
+                cjk_run.clear();
+            }
         }
     }
     if !run.is_empty() {
         push_ident_parts(&run, &mut tokens);
+    }
+    if !cjk_run.is_empty() {
+        push_cjk_ngrams(&cjk_run, &mut tokens);
     }
     tokens
 }
@@ -1468,6 +1644,8 @@ fn is_error_continuation(raw_line: &str) -> bool {
         || tr.starts_with("hint:")
         || tr.starts_with("E   ")
         || tr.starts_with(">   ")
+        || tr.starts_with("→ ")
+        || tr.starts_with("❯ ")
         || tr.starts_with("goroutine ")
         || tr.starts_with("at ")
         || tr.starts_with("File \"")
@@ -1531,10 +1709,14 @@ fn extract_diagnostic_blocks(lines: &[&str]) -> (Vec<DiagBlock>, Vec<DiagBlock>,
                 let start_lower = lines[i].trim().to_ascii_lowercase();
                 let is_trace_header = start_lower.contains("traceback")
                     || start_lower.contains("stack trace")
-                    || start_lower.contains("thread '");
+                    || start_lower.contains("thread '")
+                    || start_lower.starts_with("panic:")
+                    || start_lower.starts_with("goroutine ")
+                    || start_lower.contains("exception in thread");
                 let mut end = i;
                 let mut saw_indented = false;
-                let limit = (i + 9).min(lines.len());
+                let max_cont = if is_trace_header { 64 } else { 9 };
+                let limit = (i + max_cont).min(lines.len());
                 let mut next = i + 1;
                 while next < limit {
                     let nline = lines[next];
@@ -1673,6 +1855,13 @@ fn format_diagnostic_blocks_budgeted(
 
     if blocks.len() == 1 {
         let formatted = format_diag_block(lines, &blocks[0], line_offset, max_line_bytes);
+        if formatted.len() > budget && formatted.lines().count() > 6 && budget >= 160 {
+            let mut cut = output::truncate_head_tail_strict(&formatted, budget.saturating_sub(1), "");
+            if !cut.is_empty() && !cut.ends_with('\n') && cut.len() < budget {
+                cut.push('\n');
+            }
+            return (cut, 0, blocks[0].end_idx);
+        }
         let mut cut = truncate_utf8_fence_safe(&formatted, budget.saturating_sub(1));
         if !cut.is_empty() && !cut.ends_with('\n') && cut.len() < budget {
             cut.push('\n');
@@ -2374,7 +2563,11 @@ pub fn smart_digest(
     let first_line = text
         .lines()
         .find(|l| !l.trim().is_empty())
-        .map(|l| strip_md_links_inline(l.trim(), true))
+        .map(|l| {
+            let tr = l.trim();
+            let bound = &tr[..output::floor_char_boundary(tr, 512)];
+            strip_md_links_inline(bound, true)
+        })
         .unwrap_or_else(|| "(empty)".to_string());
     let title = if first_line.is_empty() {
         "(empty)".to_string()
@@ -2564,8 +2757,16 @@ mod tests {
         let p2 = out.find("## Limits").unwrap();
         assert!(p1 < p2, "chunks must be sorted in document order");
 
-        let cjk_out = extract_query_chunks(doc, "测试中文", 1000, Some("md"), 0, &JumpHint::None);
-        assert!(cjk_out.contains("支持测试中文检索"));
+        let cjk_doc = format!(
+            "# Sys\n\n{}\n\n## CJK\n支持测试中文检索。\n",
+            "Filler intro paragraph for budget sizing. ".repeat(30)
+        );
+        let cjk_budget = cjk_doc.len() / 2;
+        assert!(cjk_budget < cjk_doc.len());
+        let cjk_out = extract_query_chunks(&cjk_doc, "测试中文", cjk_budget, Some("md"), 0, &JumpHint::None);
+        assert!(!cjk_out.contains("no matches"), "CJK BM25 should match:\n{cjk_out}");
+        assert!(cjk_out.contains("支持测试中文检索"), "missing CJK hit:\n{cjk_out}");
+        assert!(cjk_out.len() <= cjk_budget, "exceeded budget: {}", cjk_out.len());
 
         let miss = extract_query_chunks(doc, "nonexistentterm", 800, Some("md"), 0, &JumpHint::None);
         assert!(miss.contains("no matches for query"));
@@ -2895,5 +3096,99 @@ mod tests {
         assert!(d.contains("error[E0001]"), "first error missing:\n{d}");
         assert!(d.contains("error[E0035]"), "last error missing:\n{d}");
         assert!(d.contains("omitted"), "omission marker missing:\n{d}");
+    }
+
+    #[test]
+    fn classify_doc_handles_comments_code_and_diffs_cleanly() {
+        let py_src = "# Initialize worker pool\n# Configure timeout bounds\ndef start_pool():\n    pass\n\ndef stop_pool():\n    pass\n\nclass Worker:\n    pass\n";
+        assert_eq!(classify_doc(py_src, None), DocKind::Code);
+
+        let sh_src = "#!/usr/bin/env bash\n# Step 1: setup\n# Step 2: run\nset -euo pipefail\nexport APP_MODE=prod\necho ok\n";
+        assert_ne!(classify_doc(sh_src, None), DocKind::Markdown);
+
+        let yml_src = "# Server config\n# Database settings\nserver:\n  host: 127.0.0.1\n  port: 8080\ndb:\n  pool: 16\n";
+        assert_ne!(classify_doc(yml_src, None), DocKind::Markdown);
+
+        let rs_src = "// handle error when socket disconnects\n// log error if retry limit exceeded\npub fn connect() -> Result<(), ()> { Ok(()) }\npub fn disconnect() {}\npub fn retry() {}\n";
+        assert_eq!(classify_doc(rs_src, None), DocKind::Code);
+
+        let ts_src = "// report error when token expires\n// surface error on invalid signature\nexport function verify() {}\nexport function sign() {}\nexport interface Claims { sub: string }\n";
+        assert_eq!(classify_doc(ts_src, None), DocKind::Code);
+
+        let go_src = "// return error on invalid header\n// wrap error with context\nfunc Parse() error { return nil }\nfunc Validate() error { return nil }\ntype Config struct { Port int }\n";
+        assert_eq!(classify_doc(go_src, None), DocKind::Code);
+
+        let diff_with_log_lines = "diff --git a/build.log b/build.log\n--- a/build.log\n+++ b/build.log\n@@ -1,3 +1,8 @@\n+   Compiling alpha v0.1.0\n+   Compiling beta v0.1.0\n+   Compiling gamma v0.1.0\n+   Compiling delta v0.1.0\n+   Compiling eps v0.1.0\n+error: old error line\n";
+        assert_eq!(classify_doc(diff_with_log_lines, None), DocKind::Diff);
+    }
+
+    #[test]
+    fn traceback_past_eight_frames_preserves_closing_exception_and_go_jest() {
+        let mut lines = Vec::new();
+        for i in 0..80 {
+            lines.push(format!("INFO request tick {i}"));
+        }
+        lines.push("Traceback (most recent call last):".to_string());
+        for f in 0..12 {
+            lines.push(format!("  File \"pkg/mod_{f}.py\", line {}, in call_{f}", f + 10));
+            lines.push(format!("    step_{f}()"));
+        }
+        lines.push("ValueError: deep failure past 8 frames".to_string());
+        for i in 80..160 {
+            lines.push(format!("INFO cleanup tick {i}"));
+        }
+        let py_log = lines.join("\n");
+        let py_digest = smart_digest(&py_log, 2200, None, 0, &JumpHint::None);
+        assert!(py_digest.len() <= 2200, "exceeded 2200B: {}", py_digest.len());
+        assert!(py_digest.contains("Traceback (most recent call last):"), "{py_digest}");
+        assert!(
+            py_digest.contains("ValueError: deep failure past 8 frames"),
+            "closing exception past 8 frames was lost:\n{py_digest}"
+        );
+
+        let mut go_lines = vec!["=== RUN   TestRouter".to_string()];
+        for i in 0..40 {
+            go_lines.push(format!("--- PASS: TestOk_{i:02} (0.00s)"));
+        }
+        go_lines.push("--- FAIL: TestAuthMiddleware (0.02s)".to_string());
+        go_lines.push("    auth_test.go:44: expected 401, got 200".to_string());
+        go_lines.push("FAIL\texample.com/router\t0.045s".to_string());
+        let go_log = go_lines.join("\n");
+        let go_digest = smart_digest(&go_log, 700, Some("log"), 0, &JumpHint::None);
+        assert!(go_digest.contains("--- FAIL: TestAuthMiddleware"), "{go_digest}");
+        assert!(go_digest.contains("auth_test.go:44"), "{go_digest}");
+        assert!(go_digest.contains("FAIL\texample.com/router"), "{go_digest}");
+    }
+
+    #[test]
+    fn linear_md_link_scanner_and_bounded_first_line_title() {
+        let start = std::time::Instant::now();
+        let unclosed_brackets = format!("{}[ok](https://example.test)", "[".repeat(80_000));
+        let out1 = strip_md_links_inline(&unclosed_brackets, true);
+        assert!(out1.ends_with("ok"));
+
+        let unclosed_parens = format!("{}[ok](https://example.test)", "[a](".repeat(40_000));
+        let out2 = strip_md_links_inline(&unclosed_parens, true);
+        assert!(out2.ends_with("ok"));
+
+        let deeply_nested = format!(
+            "{}inner{}",
+            "[".repeat(1_000),
+            "](https://x.test)".repeat(1_000)
+        );
+        let out3 = strip_md_links_inline(&deeply_nested, true);
+        assert!(out3.contains("inner"));
+
+        let huge_first_line = format!(
+            "# {}[Title](https://example.test)\n\n## Body\nNormal text.\n",
+            "[".repeat(300_000)
+        );
+        let d = smart_digest(&huge_first_line, 240, Some("md"), 0, &JumpHint::None);
+        assert!(d.len() <= 240);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "quadratic link scanner regression: took {:?}",
+            start.elapsed()
+        );
     }
 }
