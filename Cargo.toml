@@ -2,6 +2,7 @@
 name = "fastsh"
 version = "1.3.0"
 edition = "2021"
+rust-version = "1.88"
 license = "MIT"
 description = "Fast native Windows 10/11 command runner, web distiller, and MCP server"
 repository = "https://github.com/QwinkleTee/fastsh"
