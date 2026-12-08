@@ -19,6 +19,7 @@ use crate::workspace_cache;
 
 const MAX_SESSION_BUF_BYTES: usize = 1024 * 1024;
 const EOF_DRAIN_GRACE_MS: u64 = 100;
+const MAX_SESSIONS: usize = 32;
 
 fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -97,10 +98,13 @@ struct Session {
     threads: Vec<JoinHandle<()>>,
 }
 
+type SessionSnapshotRow = (String, u32, Arc<(Mutex<SessionOutputState>, Condvar)>);
+
 /// Manages long-running background sessions separately from one-shot `run` / `run_batch`.
 pub struct SessionManager {
     sessions: Mutex<HashMap<String, Session>>,
     next_id: AtomicU64,
+    max_sessions: usize,
 }
 
 impl Default for SessionManager {
@@ -109,12 +113,122 @@ impl Default for SessionManager {
     }
 }
 
+fn shutdown_session(mut sess: Session) {
+    runner_win::terminate_job(&sess.job, 1);
+    drop(lock_unpoisoned(&sess.stdin_write).take());
+    drop(sess.job);
+    for handle in sess.threads.drain(..) {
+        let _ = handle.join();
+    }
+}
+
+fn is_loopback_port_listening(port: u16, probe_timeout: Duration) -> bool {
+    let addr_v4 = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let addr_v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, port));
+    TcpStream::connect_timeout(&addr_v4, probe_timeout).is_ok()
+        || TcpStream::connect_timeout(&addr_v6, probe_timeout).is_ok()
+}
+
 impl SessionManager {
     pub fn new() -> Self {
         Self {
             sessions: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
+            max_sessions: MAX_SESSIONS,
         }
+    }
+
+    #[cfg(test)]
+    fn with_max_sessions(max_sessions: usize) -> Self {
+        Self {
+            sessions: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(1),
+            max_sessions: max_sessions.max(1),
+        }
+    }
+
+    fn reap_exited_locked(guard: &mut HashMap<String, Session>) -> Vec<Session> {
+        let exited_ids: Vec<String> = guard
+            .iter()
+            .filter_map(|(id, sess)| {
+                let (lock, _) = &*sess.shared;
+                let st = lock_unpoisoned(lock);
+                if st.exited {
+                    Some(id.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut reaped = Vec::with_capacity(exited_ids.len());
+        for id in exited_ids {
+            if let Some(sess) = guard.remove(&id) {
+                reaped.push(sess);
+            }
+        }
+        reaped
+    }
+
+    fn ensure_capacity_before_spawn(&self) -> Result<(), String> {
+        let reaped = {
+            let mut guard = lock_unpoisoned(&self.sessions);
+            if guard.len() < self.max_sessions {
+                return Ok(());
+            }
+            let reaped = Self::reap_exited_locked(&mut guard);
+            if guard.len() >= self.max_sessions {
+                drop(guard);
+                for sess in reaped {
+                    shutdown_session(sess);
+                }
+                return Err(format!(
+                    "maximum active sessions ({}) reached; kill or wait for an existing session first",
+                    self.max_sessions
+                ));
+            }
+            reaped
+        };
+        for sess in reaped {
+            shutdown_session(sess);
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn list(&self) -> Result<String, String> {
+        let t0 = Instant::now();
+        let snap: Vec<SessionSnapshotRow> = {
+            let guard = lock_unpoisoned(&self.sessions);
+            guard
+                .iter()
+                .map(|(id, s)| (id.clone(), s.pid, s.shared.clone()))
+                .collect()
+        };
+        let mut rows: Vec<(u64, String, u32, bool, Option<i32>, usize)> =
+            Vec::with_capacity(snap.len());
+        for (id, pid, shared) in snap {
+            let num = id.strip_prefix('s').and_then(|n| n.parse::<u64>().ok()).unwrap_or(u64::MAX);
+            let (lock, _) = &*shared;
+            let st = lock_unpoisoned(lock);
+            rows.push((num, id, pid, st.exited, st.exit_code, st.buf.len()));
+        }
+        rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let ms = t0.elapsed().as_millis();
+        if rows.is_empty() {
+            return Ok(format!("no active sessions\n[{ms}ms · 0 sessions]"));
+        }
+        let mut out = String::new();
+        for (_, id, pid, exited, exit_code, buf_len) in &rows {
+            let status = if *exited {
+                format!("exited {}", exit_code.unwrap_or(1))
+            } else {
+                "running".to_string()
+            };
+            out.push_str(&format!("{id} · pid {pid} · {status} · buffered {buf_len}B\n"));
+        }
+        let plural = if rows.len() == 1 { "" } else { "s" };
+        out.push_str(&format!("[{ms}ms · {} session{plural}]", rows.len()));
+        Ok(out)
     }
 
     #[allow(dead_code)]
@@ -161,6 +275,16 @@ impl SessionManager {
             None => None,
         };
 
+        if let Some(WaitForSpec::Port(port)) = wait_spec.as_ref() {
+            if is_loopback_port_listening(*port, Duration::from_millis(12)) {
+                return Err(format!(
+                    "port {port} already has an active listener before session start"
+                ));
+            }
+        }
+
+        self.ensure_capacity_before_spawn()?;
+
         let env = runner_win::cached_process_env();
         let launch = resolve_session_command(cmd, &resolved_cwd, &env)?;
 
@@ -206,6 +330,38 @@ impl SessionManager {
         });
 
         let id = format!("s{}", self.next_id.fetch_add(1, Ordering::Relaxed));
+        let session = Session {
+            pid,
+            job: spawned.job,
+            stdin_write: Arc::new(Mutex::new(Some(stdin_h))),
+            shared: shared.clone(),
+            threads: vec![out_thread, err_thread, watch_thread],
+        };
+
+        // Register session BEFORE `wait_for` so concurrent list/drop/capacity checks see it.
+        let mut reaped_for_cap = Vec::new();
+        let rejected_session: Option<Session> = {
+            let mut guard = lock_unpoisoned(&self.sessions);
+            if guard.len() >= self.max_sessions {
+                reaped_for_cap = Self::reap_exited_locked(&mut guard);
+            }
+            if guard.len() >= self.max_sessions {
+                Some(session)
+            } else {
+                guard.insert(id.clone(), session);
+                None
+            }
+        };
+        for old_sess in reaped_for_cap {
+            shutdown_session(old_sess);
+        }
+        if let Some(rejected) = rejected_session {
+            shutdown_session(rejected);
+            return Err(format!(
+                "maximum active sessions ({}) reached; kill or wait for an existing session first",
+                self.max_sessions
+            ));
+        }
 
         let (initial_output, exited, exit_code, matched) = if let Some(spec) = wait_spec.as_ref() {
             let cap_ms = timeout_ms.unwrap_or(10_000).clamp(50, 30_000);
@@ -214,16 +370,6 @@ impl SessionManager {
             let cap_ms = timeout_ms.unwrap_or(50).min(5_000);
             wait_until_output_or_exit(&shared, cap_ms)
         };
-
-        let session = Session {
-            pid,
-            job: spawned.job,
-            stdin_write: Arc::new(Mutex::new(Some(stdin_h))),
-            shared,
-            threads: vec![out_thread, err_thread, watch_thread],
-        };
-
-        lock_unpoisoned(&self.sessions).insert(id.clone(), session);
 
         let ms = t0.elapsed().as_millis();
         let status = match (exited, exit_code, wait_for.is_some() && !matched) {
@@ -512,12 +658,37 @@ fn wait_for_session_condition(
             let addr_v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, *port));
             let mut connected = false;
             loop {
-                let rem = deadline.saturating_duration_since(Instant::now());
-                let probe_timeout = rem.min(Duration::from_millis(60)).max(Duration::from_millis(1));
-                if TcpStream::connect_timeout(&addr_v4, probe_timeout).is_ok()
-                    || TcpStream::connect_timeout(&addr_v6, probe_timeout).is_ok()
+                // Check exited state BEFORE probing loopback so a process that died on EADDRINUSE
+                // cannot match a pre-existing or external listener.
                 {
-                    connected = true;
+                    let guard = lock_unpoisoned(lock);
+                    if guard.exited {
+                        break;
+                    }
+                }
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let probe_timeout = rem.min(Duration::from_millis(10)).max(Duration::from_millis(1));
+                let v4_ok = TcpStream::connect_timeout(&addr_v4, probe_timeout).is_ok();
+                let v6_ok = if !v4_ok {
+                    let rem_v6 = deadline.saturating_duration_since(Instant::now());
+                    let exited = lock_unpoisoned(lock).exited;
+                    if exited || rem_v6.is_zero() {
+                        false
+                    } else {
+                        let t6 = rem_v6.min(Duration::from_millis(10)).max(Duration::from_millis(1));
+                        TcpStream::connect_timeout(&addr_v6, t6).is_ok()
+                    }
+                } else {
+                    false
+                };
+                if v4_ok || v6_ok {
+                    let guard = lock_unpoisoned(lock);
+                    if !guard.exited {
+                        connected = true;
+                    }
                     break;
                 }
                 let rem = deadline.saturating_duration_since(Instant::now());
@@ -528,7 +699,7 @@ fn wait_for_session_condition(
                 if guard.exited {
                     break;
                 }
-                let wait_step = rem.min(Duration::from_millis(40));
+                let wait_step = rem.min(Duration::from_millis(25));
                 let (ng, _) = wait_timeout_unpoisoned(cvar, guard, wait_step);
                 guard = ng;
                 if guard.exited || Instant::now() >= deadline {
@@ -591,11 +762,12 @@ fn wait_for_session_condition(
 
 impl Drop for SessionManager {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.sessions.lock() {
-            for (_, sess) in guard.drain() {
-                runner_win::terminate_job(&sess.job, 1);
-                drop(lock_unpoisoned(&sess.stdin_write).take());
-            }
+        let drained: Vec<Session> = {
+            let mut guard = lock_unpoisoned(&self.sessions);
+            guard.drain().map(|(_, s)| s).collect()
+        };
+        for sess in drained {
+            shutdown_session(sess);
         }
     }
 }
@@ -911,5 +1083,112 @@ mod tests {
         );
         let write_res = writer_handle.join().unwrap();
         assert!(write_res.is_err(), "expected blocked write to fail once killed");
+    }
+
+    #[test]
+    fn wait_for_port_rejects_preexisting_listener_and_exited_process_never_false_matches() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mgr = SessionManager::new();
+
+        // Pre-existing listener must fail before spawning.
+        let err = mgr
+            .start_with_root_opts(
+                "cmd /c echo should_not_run",
+                None,
+                None,
+                Some(&format!("port:{port}")),
+                Some(1000),
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("already has an active listener"),
+            "unexpected error: {err}"
+        );
+        drop(listener);
+
+        // Exited process must NOT false-positive match even if a listener appears right after exit,
+        // and must return exited promptly without 120ms/iter loopback SYN stalls.
+        let t0 = Instant::now();
+        let out = mgr
+            .start_with_root_opts(
+                "cmd /c exit 7",
+                None,
+                None,
+                Some(&format!("port:{port}")),
+                Some(2000),
+            )
+            .unwrap();
+        assert!(out.contains("exited 7"), "expected exited 7, got: {out}");
+        assert!(
+            t0.elapsed() < Duration::from_millis(900),
+            "port wait on exited process took too long: {:?}",
+            t0.elapsed()
+        );
+    }
+
+    #[test]
+    fn max_sessions_enforced_auto_reaps_exited_and_list_works() {
+        let mgr = SessionManager::with_max_sessions(2);
+        assert!(mgr.list().unwrap().contains("0 sessions"));
+
+        let s1 = mgr
+            .start_with_root_opts("cmd /c ping -n 5 127.0.0.1 >nul", None, None, None, Some(20))
+            .unwrap();
+        let id1 = s1.split_whitespace().nth(1).unwrap().to_string();
+        let s2 = mgr
+            .start_with_root_opts("cmd /c ping -n 5 127.0.0.1 >nul", None, None, None, Some(20))
+            .unwrap();
+        let id2 = s2.split_whitespace().nth(1).unwrap().to_string();
+
+        let listed = mgr.list().unwrap();
+        assert!(listed.contains(&id1) && listed.contains(&id2) && listed.contains("running"));
+        assert!(listed.contains("2 sessions"));
+
+        // 3rd live session must fail with MAX_SESSIONS limit.
+        let err = mgr
+            .start_with_root_opts("cmd /c ping -n 5 127.0.0.1 >nul", None, None, None, Some(20))
+            .unwrap_err();
+        assert!(err.contains("maximum active sessions"), "got: {err}");
+
+        mgr.kill(&id1).unwrap();
+        mgr.kill(&id2).unwrap();
+
+        // Start 2 short-lived sessions that exit quickly, then start a 3rd: auto-reap must free slots!
+        let _ = mgr
+            .start_with_root_opts("cmd /c exit 0", None, None, None, Some(200))
+            .unwrap();
+        let _ = mgr
+            .start_with_root_opts("cmd /c exit 0", None, None, None, Some(200))
+            .unwrap();
+        // Wait briefly for watch_threads to record exit.
+        let dl = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < dl {
+            if mgr.list().map(|l| l.contains("exited 0")).unwrap_or(false) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        let s5 = mgr
+            .start_with_root_opts("cmd /c exit 0", None, None, None, Some(200))
+            .unwrap();
+        assert!(s5.contains("started"));
+    }
+
+    #[test]
+    fn session_manager_drop_handles_poisoned_mutex_without_panic() {
+        let mgr = Arc::new(SessionManager::new());
+        let _ = mgr
+            .start_with_root_opts("cmd /c ping -n 5 127.0.0.1 >nul", None, None, None, Some(20))
+            .unwrap();
+        let mgr_poison = mgr.clone();
+        let _ = thread::spawn(move || {
+            let _guard = mgr_poison.sessions.lock().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+        assert!(mgr.sessions.is_poisoned());
+        // Dropping mgr must terminate child job via lock_unpoisoned without panicking.
+        drop(mgr);
     }
 }
