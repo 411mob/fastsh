@@ -53,6 +53,26 @@ pub struct HomePaths {
     pub local_appdata: PathBuf,
     pub xdg_config: PathBuf,
     pub hermes_home: PathBuf,
+    /// Pi agent directory: `PI_CODING_AGENT_DIR` (with `~` expansion), else `%USERPROFILE%\.pi\agent`.
+    pub pi_agent_home: PathBuf,
+}
+
+fn expand_tilde_env(raw: &str, user_profile: &Path) -> Option<PathBuf> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if t == "~" {
+        return Some(user_profile.to_path_buf());
+    }
+    if let Some(rest) = t.strip_prefix("~/").or_else(|| t.strip_prefix("~\\")) {
+        return Some(if rest.is_empty() {
+            user_profile.to_path_buf()
+        } else {
+            user_profile.join(rest)
+        });
+    }
+    Some(PathBuf::from(t))
 }
 
 impl HomePaths {
@@ -67,13 +87,13 @@ impl HomePaths {
         let local_appdata = std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(|| user_profile.join("AppData").join("Local"));
-        let xdg_config = std::env::var_os("XDG_CONFIG_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
+        let xdg_config = std::env::var("XDG_CONFIG_HOME")
+            .ok()
+            .and_then(|v| expand_tilde_env(&v, &user_profile))
             .unwrap_or_else(|| user_profile.join(".config"));
-        let hermes_home = std::env::var_os("HERMES_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
+        let hermes_home = std::env::var("HERMES_HOME")
+            .ok()
+            .and_then(|v| expand_tilde_env(&v, &user_profile))
             .unwrap_or_else(|| {
                 #[cfg(windows)]
                 {
@@ -84,12 +104,17 @@ impl HomePaths {
                     user_profile.join(".hermes")
                 }
             });
+        let pi_agent_home = std::env::var("PI_CODING_AGENT_DIR")
+            .ok()
+            .and_then(|v| expand_tilde_env(&v, &user_profile))
+            .unwrap_or_else(|| user_profile.join(".pi").join("agent"));
         Ok(Self {
             user_profile,
             appdata,
             local_appdata,
             xdg_config,
             hermes_home,
+            pi_agent_home,
         })
     }
 }
@@ -335,6 +360,18 @@ fn detect_targets(homes: &HomePaths) -> Vec<AgentTarget> {
         },
     });
 
+    // 13. Pi (<agent-dir>\mcp.json, standard `mcpServers`; `<agent-dir>` = PI_CODING_AGENT_DIR or ~/.pi/agent)
+    let pi_dir = &homes.pi_agent_home;
+    let pi_cfg = pi_dir.join("mcp.json");
+    targets.push(AgentTarget {
+        id: "pi",
+        canonical_name: "Pi",
+        name: "Pi",
+        detected: pi_cfg.is_file() || pi_dir.is_dir(),
+        config_path: pi_cfg,
+        kind: agy_kind,
+    });
+
     targets
 }
 
@@ -368,8 +405,10 @@ const DSH_MCP_END: &str = "# fastsh:end";
 const DSH_HOOK_START: &str = "# fastsh-hook:start";
 const DSH_HOOK_END: &str = "# fastsh-hook:end";
 
-const DSH_RULE_CONTENT: &str = r#"# fastsh Usage (Windows)
-- ALWAYS route local shell commands, searches, git commands, builds, tests, and web fetches through `fastsh` MCP (`mcp__fastsh__run`, `mcp__fastsh__run_batch`, `mcp__fastsh__session`) instead of built-in `bash` or `pwsh`.
+const MANAGED_JS_MARKER: &str = "// Managed by fastsh";
+
+const MCP_PREFIXED_RULE_CONTENT: &str = r#"# fastsh Usage (Windows)
+- ALWAYS route local shell commands, searches, git commands, builds, tests, and web fetches through `fastsh` MCP (`mcp__fastsh__run`, `mcp__fastsh__run_batch`, `mcp__fastsh__session`) instead of built-in `bash`/`powershell`/`pwsh`.
 - Batch independent lookups in 1 call with `mcp__fastsh__run_batch` (`cwd` + `cmds: [...]`), or chain dependent steps via `jobs: [{id, cmd, after: ["prev"]}]` (`$OUT_prev` / `$FILE_prev`).
 - Built-ins (0ms spawn, 64 MB cached): `rg --counts -F -e pat1 -e pat2`, `fd -e py . | xargs wc -l | grep -v ' total$' | sort -rn | head -n 5`, `awk`, `jq`, `cut`, `tr`, `outline`, `slice file:a-b`, `diff`.
 - Web docs: `fetch <url>` then drill from 1h cache via `--query`, `--find`, `--section`, or `--lines A-B`.
@@ -407,6 +446,56 @@ export function apply(ctx) {
   });
 }
 "#;
+
+const PI_GUARD_TS: &str = r##"// Managed by fastsh (`fastsh install --with-rules`). Remove with `fastsh uninstall`.
+type PiApi = {
+  on(event: "tool_call", handler: (event: { toolName?: string; input?: Record<string, unknown> }) => unknown): void;
+  getActiveTools?: () => string[];
+  getAllTools?: () => Array<{ name: string }>;
+};
+
+const SHELL_TOOLS = ["bash", "powershell", "pwsh"];
+const ALLOW_TOKENS = [
+  "# allow-shell",
+  "fastsh_allow_shell",
+  "fastsh.exe",
+  "fastsh-windows",
+  "fastsh install",
+  "fastsh uninstall",
+];
+
+function fastshActive(pi: PiApi): boolean {
+  try {
+    if (typeof pi.getActiveTools === "function") {
+      return pi.getActiveTools().includes("mcp__fastsh__run");
+    }
+    return typeof pi.getAllTools === "function"
+      && pi.getAllTools().some((tool) => tool.name === "mcp__fastsh__run");
+  } catch {
+    return false;
+  }
+}
+
+export default function fastshGuard(pi: PiApi) {
+  pi.on("tool_call", (event) => {
+    if (!event.toolName || !SHELL_TOOLS.includes(event.toolName)) return;
+    const disabled = (process.env.FASTSH_DISABLE_HOOK ?? "").trim();
+    if (disabled && disabled !== "0") return;
+    if (!fastshActive(pi)) return;
+    const input = event.input ?? {};
+    if (input.run_in_background || input.runInBackground) return;
+    const cmd = String(input.command ?? input.cmd ?? "").trim();
+    if (!cmd) return;
+    const low = cmd.toLowerCase();
+    if (ALLOW_TOKENS.some((token) => low.includes(token))) return;
+    return {
+      block: true,
+      reason:
+        "Blocked by fastsh guard: use fastsh MCP (`mcp__fastsh__run`, `mcp__fastsh__run_batch`, or `mcp__fastsh__session`) instead of built-in `bash`/`powershell`/`pwsh`. Include `# allow-shell` only if an interactive TTY or host-only shell env is strictly required.",
+    };
+  });
+}
+"##;
 
 const NATIVE_SHELL_ALLOW_TOKENS: &[&str] = &[
     "# allow-shell",
@@ -638,6 +727,8 @@ fn detect_rule_targets(homes: &HomePaths, targets: &[AgentTarget]) -> Vec<RuleTa
         || opencode_dir.join("opencode.json").is_file()
         || opencode_dir.is_dir();
 
+    let pi_detected = targets.iter().any(|t| t.id == "pi" && t.detected);
+
     vec![
         RuleTarget::OwnedFile {
             path: homes.user_profile.join(".claude").join("rules").join("fastsh.md"),
@@ -661,7 +752,7 @@ fn detect_rule_targets(homes: &HomePaths, targets: &[AgentTarget]) -> Vec<RuleTa
         },
         RuleTarget::MarkedBlock {
             path: dsh_dir.join("AGENTS.md"),
-            content: DSH_RULE_CONTENT,
+            content: MCP_PREFIXED_RULE_CONTENT,
             detected: dsh_detected,
         },
         RuleTarget::MarkedBlock {
@@ -679,6 +770,11 @@ fn detect_rule_targets(homes: &HomePaths, targets: &[AgentTarget]) -> Vec<RuleTa
             content: AGENT_RULE_CONTENT,
             detected: opencode_detected,
         },
+        RuleTarget::MarkedBlock {
+            path: homes.pi_agent_home.join("AGENTS.md"),
+            content: MCP_PREFIXED_RULE_CONTENT,
+            detected: pi_detected,
+        },
     ]
 }
 
@@ -690,6 +786,12 @@ enum HookTarget {
     },
     DshGuard {
         cordis_path: PathBuf,
+        detected: bool,
+    },
+    ManagedFile {
+        path: PathBuf,
+        marker: &'static str,
+        content: &'static str,
         detected: bool,
     },
 }
@@ -729,6 +831,12 @@ fn detect_hook_targets(homes: &HomePaths, targets: &[AgentTarget]) -> Vec<HookTa
             detected,
         });
     }
+    hooks.push(HookTarget::ManagedFile {
+        path: homes.pi_agent_home.join("extensions").join("fastsh-guard.ts"),
+        marker: MANAGED_JS_MARKER,
+        content: PI_GUARD_TS,
+        detected: targets.iter().any(|t| t.id == "pi" && t.detected),
+    });
     hooks
 }
 
@@ -949,7 +1057,9 @@ pub fn run_install_with_opts(
         let hook_targets = detect_hook_targets(homes, &targets);
         if !no_hooks
             && hook_targets.iter().any(|h| match h {
-                HookTarget::Json { detected, .. } | HookTarget::DshGuard { detected, .. } => *detected,
+                HookTarget::Json { detected, .. }
+                | HookTarget::DshGuard { detected, .. }
+                | HookTarget::ManagedFile { detected, .. } => *detected,
             })
         {
             out.push_str("\nEnforcement Hooks:\n");
@@ -991,6 +1101,33 @@ pub fn run_install_with_opts(
                                     "  ✗ failed {}: {e}\n",
                                     cordis_path.display()
                                 )),
+                            }
+                        }
+                    }
+                    HookTarget::ManagedFile { path, marker, content, detected: true } => {
+                        if dry_run {
+                            if path.is_file() && !is_managed_file(path, marker) {
+                                out.push_str(&format!(
+                                    "  - would skip {} (user-owned file)\n",
+                                    path.display()
+                                ));
+                            } else {
+                                out.push_str(&format!("  ✔ would write {}\n", path.display()));
+                            }
+                        } else {
+                            match upsert_managed_file(path, marker, content) {
+                                Ok(true) => {
+                                    out.push_str(&format!("  ✔ wrote {}\n", path.display()));
+                                }
+                                Ok(false) => {
+                                    out.push_str(&format!(
+                                        "  - skipped {} (user-owned file)\n",
+                                        path.display()
+                                    ));
+                                }
+                                Err(e) => {
+                                    out.push_str(&format!("  ✗ failed {}: {e}\n", path.display()));
+                                }
                             }
                         }
                     }
@@ -1117,6 +1254,7 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
             HookTarget::DshGuard { cordis_path, .. } => {
                 has_marked_block(cordis_path, DSH_HOOK_START) || dsh_guard_path(cordis_path).is_file()
             }
+            HookTarget::ManagedFile { path, marker, .. } => is_managed_file(path, marker),
         })
         .collect();
     if !active_hooks.is_empty() {
@@ -1157,6 +1295,17 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
                                 "  ✗ failed {}: {e}\n",
                                 cordis_path.display()
                             )),
+                        }
+                    }
+                }
+                HookTarget::ManagedFile { path, marker, .. } => {
+                    if dry_run {
+                        out.push_str(&format!("  ✔ would remove {}\n", path.display()));
+                    } else {
+                        match remove_managed_file(&path, marker) {
+                            Ok(true) => out.push_str(&format!("  ✔ removed {}\n", path.display())),
+                            Ok(false) => {}
+                            Err(e) => out.push_str(&format!("  ✗ failed {}: {e}\n", path.display())),
                         }
                     }
                 }
@@ -2136,6 +2285,29 @@ fn remove_dsh_guard(cordis_patch_path: &Path) -> Result<bool, String> {
     Ok(removed_yaml || removed_file)
 }
 
+fn is_managed_file(path: &Path, marker: &str) -> bool {
+    fs::read_to_string(path)
+        .map(|raw| strip_bom(&raw).starts_with(marker))
+        .unwrap_or(false)
+}
+
+fn upsert_managed_file(path: &Path, marker: &str, content: &str) -> Result<bool, String> {
+    if path.is_file() && !is_managed_file(path, marker) {
+        return Ok(false);
+    }
+    atomic_write_text(path, content)
+        .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+    Ok(true)
+}
+
+fn remove_managed_file(path: &Path, marker: &str) -> Result<bool, String> {
+    if !is_managed_file(path, marker) {
+        return Ok(false);
+    }
+    fs::remove_file(path).map_err(|e| format!("failed to remove {}: {e}", path.display()))?;
+    Ok(true)
+}
+
 fn yaml_indent(line: &str) -> usize {
     line.bytes().take_while(|b| *b == b' ' || *b == b'\t').count()
 }
@@ -2880,6 +3052,7 @@ mod tests {
                 appdata: app,
                 local_appdata: loc.clone(),
                 hermes_home: loc.join("hermes"),
+                pi_agent_home: loc.join("pi").join("agent"),
             },
         )
     }
@@ -3412,7 +3585,13 @@ mod tests {
                 DSH_GUARD_JS.contains(tok),
                 "DSH_GUARD_JS missing Rust escape token '{tok}'"
             );
+            assert!(
+                PI_GUARD_TS.contains(tok),
+                "PI_GUARD_TS missing Rust escape token '{tok}'"
+            );
         }
+        assert!(PI_GUARD_TS.contains("getActiveTools"));
+        assert!(PI_GUARD_TS.starts_with(MANAGED_JS_MARKER));
         assert!(!is_hook_disabled_str(""));
         assert!(!is_hook_disabled_str("   "));
         assert!(!is_hook_disabled_str("0"));
@@ -3643,5 +3822,95 @@ model:
 
         let _ = fs::remove_dir_all(&base);
         let _ = fs::remove_dir_all(&base2);
+    }
+
+    #[test]
+    fn pi_install_uninstall_tilde_and_user_owned_guard_safety() {
+        let up = Path::new("C:\\Users\\demo");
+        assert_eq!(expand_tilde_env("~", up), Some(up.to_path_buf()));
+        assert_eq!(
+            expand_tilde_env("~/.pi/agent", up),
+            Some(up.join(".pi/agent"))
+        );
+        assert_eq!(
+            expand_tilde_env("~\\.pi\\agent", up),
+            Some(up.join(".pi\\agent"))
+        );
+        assert_eq!(expand_tilde_env("   ", up), None);
+        assert_eq!(
+            expand_tilde_env("D:\\custom\\pi", up),
+            Some(PathBuf::from("D:\\custom\\pi"))
+        );
+
+        // 1. Dry-run makes zero modifications
+        let (dry_base, dry_homes) = temp_homes("pi_dry");
+        let dry_pi = dry_homes.pi_agent_home.clone();
+        fs::create_dir_all(&dry_pi).unwrap();
+        let dry_cfg = dry_pi.join("mcp.json");
+        let orig_dry = r#"{"mcpServers":{"other":{"command":"o.exe"}}}"#;
+        fs::write(&dry_cfg, orig_dry).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let dry_out = run_install_with_opts(&dry_homes, &exe, true, None, true, false).unwrap();
+        assert!(dry_out.contains("dry-run") && dry_out.contains("Pi "), "{dry_out}");
+        assert!(dry_out.contains("fastsh-guard.ts"), "{dry_out}");
+        assert_eq!(fs::read_to_string(&dry_cfg).unwrap(), orig_dry);
+        assert!(!dry_pi.join("AGENTS.md").exists());
+        assert!(!dry_pi.join("extensions").join("fastsh-guard.ts").exists());
+
+        // 2. Live install preserves sibling + writes rules & managed guard; uninstall removes only fastsh artifacts
+        let (base, homes) = temp_homes("pi_roundtrip");
+        let pi_dir = homes.pi_agent_home.clone();
+        fs::create_dir_all(&pi_dir).unwrap();
+        let pi_cfg = pi_dir.join("mcp.json");
+        fs::write(
+            &pi_cfg,
+            r#"{"mcpServers":{"magpie-artifacts":{"command":"magpie.exe","args":["mcp","artifacts"]}}}"#,
+        )
+        .unwrap();
+
+        let out = run_install_with_opts(&homes, &exe, false, None, true, false).unwrap();
+        assert!(out.contains("Pi "), "out: {out}");
+        let val: Value = serde_json::from_str(&fs::read_to_string(&pi_cfg).unwrap()).unwrap();
+        assert!(val["mcpServers"]["magpie-artifacts"].is_object());
+        assert_eq!(val["mcpServers"]["fastsh"]["args"][0], "mcp");
+        assert!(pi_dir.join("mcp.json.fastsh.bak").is_file());
+        let rules_body = fs::read_to_string(pi_dir.join("AGENTS.md")).unwrap();
+        assert!(rules_body.contains(RULE_BLOCK_START) && rules_body.contains("mcp__fastsh__run"));
+        let guard = pi_dir.join("extensions").join("fastsh-guard.ts");
+        assert!(is_managed_file(&guard, MANAGED_JS_MARKER));
+
+        // Idempotent reinstall
+        run_install_with_opts(&homes, &exe, false, None, true, false).unwrap();
+        let again: Value = serde_json::from_str(&fs::read_to_string(&pi_cfg).unwrap()).unwrap();
+        assert_eq!(again["mcpServers"]["fastsh"], val["mcpServers"]["fastsh"]);
+
+        let uout = run_uninstall_with_paths(&homes, false).unwrap();
+        assert!(uout.contains("Pi "), "uout: {uout}");
+        let after: Value = serde_json::from_str(&fs::read_to_string(&pi_cfg).unwrap()).unwrap();
+        assert!(after["mcpServers"].get("fastsh").is_none());
+        assert!(after["mcpServers"]["magpie-artifacts"].is_object());
+        assert!(!guard.exists());
+        assert!(!has_marked_block(&pi_dir.join("AGENTS.md"), RULE_BLOCK_START));
+
+        // 3. Existing user-owned extension is never overwritten on install and never deleted on uninstall
+        let (user_base, user_homes) = temp_homes("pi_user_ext");
+        let user_guard = user_homes.pi_agent_home.join("extensions").join("fastsh-guard.ts");
+        fs::create_dir_all(user_guard.parent().unwrap()).unwrap();
+        let custom_src = "export default function mine() { return 'keep'; }\n";
+        fs::write(&user_guard, custom_src).unwrap();
+
+        let udry = run_install_with_opts(&user_homes, &exe, true, None, true, false).unwrap();
+        assert!(udry.contains("would skip") && udry.contains("user-owned file"), "{udry}");
+        let ulive = run_install_with_opts(&user_homes, &exe, false, None, true, false).unwrap();
+        assert!(ulive.contains("skipped") && ulive.contains("user-owned file"), "{ulive}");
+        assert_eq!(fs::read_to_string(&user_guard).unwrap(), custom_src);
+        assert!(!user_guard.with_extension("ts.fastsh.bak").exists());
+
+        run_uninstall_with_paths(&user_homes, false).unwrap();
+        assert_eq!(fs::read_to_string(&user_guard).unwrap(), custom_src);
+
+        let _ = fs::remove_dir_all(&dry_base);
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&user_base);
     }
 }
