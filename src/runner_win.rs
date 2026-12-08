@@ -40,6 +40,9 @@ use windows_sys::Win32::System::Threading::{
 const WAIT_TIMEOUT_WIN32: u32 = 0x0000_0102;
 
 const ORPHAN_DRAIN_MS: u64 = 150;
+const MAX_PIPE_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_WIN32_CMDLINE_UTF16: usize = 32_767;
+const MAX_CMD_EXE_CHARS: usize = 8_191;
 
 /// Safe RAII wrapper around a Win32 `HANDLE`.
 pub struct OwnedHandle(pub HANDLE);
@@ -176,7 +179,16 @@ pub struct ExternalResult {
     pub timed_out: bool,
 }
 
-type PathCacheMap = HashMap<(u64, String, String), PathBuf>;
+#[derive(Clone)]
+struct CachedPathEntry {
+    resolved: PathBuf,
+    /// Directories checked (in search order up to and including the directory containing `resolved`)
+    /// paired with their observed modification timestamp (ns) to detect shadowing/staleness.
+    prefix_dirs: Vec<(PathBuf, Option<u128>)>,
+}
+
+type PathCacheKey = (u64, String, String, String);
+type PathCacheMap = HashMap<PathCacheKey, CachedPathEntry>;
 
 static PATH_CACHE: OnceLock<Mutex<PathCacheMap>> = OnceLock::new();
 static ENV_CACHE: OnceLock<HashMap<OsString, OsString>> = OnceLock::new();
@@ -194,12 +206,21 @@ fn hash_os_str(s: &OsStr) -> u64 {
     h.finish()
 }
 
+fn is_win32_runnable_ext(ext_with_dot_lower: &str) -> bool {
+    matches!(ext_with_dot_lower, ".com" | ".exe" | ".bat" | ".cmd")
+}
+
 fn pathext_candidates(env: &HashMap<OsString, OsString>) -> Vec<String> {
-    let raw = env
+    let raw_opt = env
         .iter()
         .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case("PATHEXT"))
-        .map(|(_, v)| v.to_string_lossy().into_owned())
-        .unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".to_string());
+        .map(|(_, v)| v.to_string_lossy().into_owned());
+    let Some(raw) = raw_opt else {
+        return vec![".com".into(), ".exe".into(), ".bat".into(), ".cmd".into()];
+    };
+    if raw.trim().is_empty() {
+        return vec![".com".into(), ".exe".into(), ".bat".into(), ".cmd".into()];
+    }
     let mut exts = Vec::new();
     for part in raw.split(';') {
         let trimmed = part.trim();
@@ -211,14 +232,55 @@ fn pathext_candidates(env: &HashMap<OsString, OsString>) -> Vec<String> {
         } else {
             format!(".{}", trimmed.to_ascii_lowercase())
         };
-        if !exts.contains(&dot) {
+        if is_win32_runnable_ext(&dot) && !exts.contains(&dot) {
             exts.push(dot);
         }
     }
-    if exts.is_empty() {
-        exts.extend([".com".into(), ".exe".into(), ".bat".into(), ".cmd".into()]);
-    }
     exts
+}
+
+fn dir_mtime_ns(dir: &Path) -> Option<u128> {
+    std::fs::metadata(dir)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|st| st.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+}
+
+fn resolve_candidate_in_dir(candidate: &Path, exts: &[String]) -> Option<PathBuf> {
+    let ext_lower = candidate
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| format!(".{}", e.to_ascii_lowercase()));
+
+    match ext_lower.as_deref() {
+        Some(ext) if is_win32_runnable_ext(ext) => {
+            if candidate.is_file() {
+                return Some(candidate.to_path_buf());
+            }
+            for pathext in exts {
+                let with_ext = PathBuf::from(format!("{}{}", candidate.display(), pathext));
+                if with_ext.is_file() {
+                    return Some(with_ext);
+                }
+            }
+            None
+        }
+        _ => {
+            // Extensionless or dotted non-runnable stem (e.g. `foo.bar` -> `foo.bar.cmd`):
+            // check runnable PATHEXT targets before extensionless fallback.
+            for pathext in exts {
+                let with_ext = PathBuf::from(format!("{}{}", candidate.display(), pathext));
+                if with_ext.is_file() {
+                    return Some(with_ext);
+                }
+            }
+            if ext_lower.is_none() && candidate.is_file() {
+                return Some(candidate.to_path_buf());
+            }
+            None
+        }
+    }
 }
 
 /// Resolves an external executable name (respecting `PATH`, `PATHEXT`, and `cwd`) with caching.
@@ -228,46 +290,26 @@ pub fn resolve_executable(
     env: &HashMap<OsString, OsString>,
 ) -> Result<PathBuf, String> {
     let raw = cmd_name.to_string_lossy();
+    if raw.is_empty() || raw.contains('\0') {
+        return Err(format!("{}: command not found", raw));
+    }
     let has_sep = raw.contains('/') || raw.contains('\\') || raw.contains(':');
     let exts = pathext_candidates(env);
     if has_sep {
         let p = PathBuf::from(raw.replace('/', "\\"));
         let candidate = if p.is_absolute() { p } else { cwd.join(p) };
-        if candidate.extension().is_none() {
-            // Prefer runnable PATHEXT targets (e.g. node_modules/.bin/tsc.cmd) before extensionless shims.
-            for ext in &exts {
-                let with_ext = PathBuf::from(format!("{}{}", candidate.display(), ext));
-                if with_ext.is_file() {
-                    return Ok(with_ext);
-                }
-            }
-            if candidate.is_file() {
-                return Ok(candidate);
-            }
-        } else {
-            if candidate.is_file() {
-                return Ok(candidate);
-            }
-            for ext in &exts {
-                let with_ext = PathBuf::from(format!("{}{}", candidate.display(), ext));
-                if with_ext.is_file() {
-                    return Ok(with_ext);
-                }
-            }
+        if let Some(hit) = resolve_candidate_in_dir(&candidate, &exts) {
+            return Ok(hit);
         }
-        return Err(format!("{}: command not found", cmd_name.to_string_lossy()));
+        return Err(format!("{}: command not found", raw));
     }
 
     let path_var = env
         .iter()
         .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case("PATH"))
         .map(|(_, v)| v.as_os_str());
-    let pathext_var = env
-        .iter()
-        .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case("PATHEXT"))
-        .map(|(_, v)| v.as_os_str());
-    let path_hash = path_var.map(hash_os_str).unwrap_or(0)
-        ^ pathext_var.map(hash_os_str).unwrap_or(0).rotate_left(17);
+    let path_hash = path_var.map(hash_os_str).unwrap_or(0);
+    let pathext_key = exts.join(";");
     let path_has_relative = path_var
         .map(|pv| {
             std::env::split_paths(pv)
@@ -277,24 +319,83 @@ pub fn resolve_executable(
     let cwd_key = cwd.to_string_lossy().to_ascii_lowercase();
     let cmd_key = raw.to_ascii_lowercase();
     let cache = PATH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock() {
+    if let Ok(mut guard) = cache.lock() {
         // Check cwd-specific hit BEFORE global entry so local tools shadow PATH.
-        if let Some(hit) = guard.get(&(path_hash, cwd_key.clone(), cmd_key.clone())) {
-            if hit.is_file() {
-                return Ok(hit.clone());
+        let hit_key = if let Some(entry) = guard.get(&(
+            path_hash,
+            pathext_key.clone(),
+            cwd_key.clone(),
+            cmd_key.clone(),
+        )) {
+            Some((
+                (
+                    path_hash,
+                    pathext_key.clone(),
+                    cwd_key.clone(),
+                    cmd_key.clone(),
+                ),
+                entry.clone(),
+            ))
+        } else if !path_has_relative {
+            guard
+                .get(&(
+                    path_hash,
+                    pathext_key.clone(),
+                    String::new(),
+                    cmd_key.clone(),
+                ))
+                .map(|entry| {
+                    (
+                        (
+                            path_hash,
+                            pathext_key.clone(),
+                            String::new(),
+                            cmd_key.clone(),
+                        ),
+                        entry.clone(),
+                    )
+                })
+        } else {
+            None
+        };
+        if let Some((full_key, entry)) = hit_key {
+            let dirs_fresh = entry
+                .prefix_dirs
+                .iter()
+                .all(|(dir, old_mt)| dir_mtime_ns(dir) == *old_mt);
+            if dirs_fresh && entry.resolved.is_file() {
+                return Ok(entry.resolved);
             }
+            guard.remove(&full_key);
         }
-        if !path_has_relative {
-            if let Some(hit) = guard.get(&(path_hash, String::new(), cmd_key.clone())) {
-                if hit.is_file() {
-                    return Ok(hit.clone());
-                }
+    }
+
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    search_dirs.push(cwd.to_path_buf());
+    if let Some(pv) = path_var {
+        for seg in std::env::split_paths(pv) {
+            if seg.as_os_str().is_empty() {
+                continue;
+            }
+            let dir = if seg.is_absolute() { seg } else { cwd.join(seg) };
+            if !search_dirs.iter().any(|d| d == &dir) {
+                search_dirs.push(dir);
             }
         }
     }
 
-    let resolved = which::which_in(cmd_name, path_var, cwd)
-        .map_err(|e| format!("{}: command not found ({})", cmd_name.to_string_lossy(), e))?;
+    let mut prefix_dirs: Vec<(PathBuf, Option<u128>)> = Vec::new();
+    let mut found: Option<PathBuf> = None;
+    for dir in &search_dirs {
+        prefix_dirs.push((dir.clone(), dir_mtime_ns(dir)));
+        let candidate = dir.join(cmd_name);
+        if let Some(hit) = resolve_candidate_in_dir(&candidate, &exts) {
+            found = Some(hit);
+            break;
+        }
+    }
+
+    let resolved = found.ok_or_else(|| format!("{}: command not found", raw))?;
 
     if let Ok(mut guard) = cache.lock() {
         if guard.len() >= 256 {
@@ -305,7 +406,13 @@ pub fn resolve_executable(
         } else {
             String::new()
         };
-        guard.insert((path_hash, store_cwd, cmd_key), resolved.clone());
+        guard.insert(
+            (path_hash, pathext_key, store_cwd, cmd_key),
+            CachedPathEntry {
+                resolved: resolved.clone(),
+                prefix_dirs,
+            },
+        );
     }
     Ok(resolved)
 }
@@ -346,34 +453,46 @@ fn append_quoted_arg(out: &mut String, arg: &OsStr) {
     out.push('"');
 }
 
-fn build_command_line(program: &Path, args: &[OsString]) -> Vec<u16> {
+fn has_embedded_nul(s: &OsStr) -> bool {
+    s.encode_wide().any(|u| u == 0)
+}
+
+fn build_command_line(program: &Path, args: &[OsString]) -> Result<Vec<u16>, String> {
+    if has_embedded_nul(program.as_os_str()) {
+        return Err("program path contains embedded NUL".to_string());
+    }
     let mut cmdline = String::new();
     append_quoted_arg(&mut cmdline, program.as_os_str());
     for a in args {
+        if has_embedded_nul(a.as_os_str()) {
+            return Err("process argument contains embedded NUL".to_string());
+        }
         cmdline.push(' ');
         append_quoted_arg(&mut cmdline, a);
     }
-    cmdline.encode_utf16().chain(std::iter::once(0)).collect()
+    let wide: Vec<u16> = cmdline.encode_utf16().chain(std::iter::once(0)).collect();
+    if wide.len() > MAX_WIN32_CMDLINE_UTF16 {
+        return Err(format!(
+            "command line exceeds Win32 32,767 UTF-16 limit ({} units)",
+            wide.len()
+        ));
+    }
+    Ok(wide)
 }
 
 fn append_cmd_batch_arg(out: &mut String, arg: &OsStr) -> Result<(), String> {
-    let s = arg.to_string_lossy();
-    if s.contains(['\r', '\n', '\0']) {
-        return Err("batch script argument contains unsupported control newline/NUL".to_string());
+    if has_embedded_nul(arg) {
+        return Err("batch script argument contains embedded NUL".to_string());
     }
-    let has_quote = s.contains('"');
+    let s = arg.to_string_lossy();
+    if s.contains(['"', '\r', '\n', '\0']) {
+        return Err(
+            "batch script argument contains unsupported quote, newline, or NUL".to_string(),
+        );
+    }
     let has_cmd_meta = s
         .chars()
         .any(|c| matches!(c, '&' | '|' | '<' | '>' | '(' | ')' | '^' | '%' | '!'));
-    if has_quote && has_cmd_meta {
-        return Err(
-            "batch script argument contains unsafe quote and shell metacharacter".to_string(),
-        );
-    }
-    if has_quote {
-        append_quoted_arg(out, arg);
-        return Ok(());
-    }
     let needs_quotes = s.is_empty()
         || has_cmd_meta
         || s.chars().any(|c| matches!(c, ' ' | '\t' | ';' | ',' | '='));
@@ -386,6 +505,13 @@ fn append_cmd_batch_arg(out: &mut String, arg: &OsStr) -> Result<(), String> {
     for ch in s.chars() {
         if ch == '\\' {
             backslashes += 1;
+        } else if ch == '%' {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            // Neutralize %VAR% expansion inside cmd.exe /d /s /c without altering downstream argv.
+            out.push_str("%%cd:~,%");
         } else {
             for _ in 0..backslashes {
                 out.push('\\');
@@ -406,14 +532,27 @@ fn build_cmd_batch_command_line(
     script: &Path,
     args: &[OsString],
 ) -> Result<Vec<u16>, String> {
+    if has_embedded_nul(comspec.as_os_str()) || has_embedded_nul(script.as_os_str()) {
+        return Err("batch script or comspec path contains embedded NUL".to_string());
+    }
+    let comspec_s = comspec.as_os_str().to_string_lossy();
+    if comspec_s.contains(['"', '\r', '\n', '\0']) {
+        return Err("comspec path contains invalid characters".to_string());
+    }
     let script_s = script.as_os_str().to_string_lossy();
     if script_s.contains(['"', '\r', '\n', '\0']) {
         return Err("batch script path contains invalid characters".to_string());
     }
     let mut inner = String::new();
-    inner.push('"');
-    inner.push_str(&script_s);
-    inner.push('"');
+    append_cmd_batch_arg(&mut inner, script.as_os_str())?;
+    if !inner.starts_with('"') {
+        // Always quote the batch script path in the inner command line.
+        let mut quoted = String::with_capacity(inner.len() + 2);
+        quoted.push('"');
+        quoted.push_str(&inner);
+        quoted.push('"');
+        inner = quoted;
+    }
     for a in args {
         inner.push(' ');
         append_cmd_batch_arg(&mut inner, a)?;
@@ -424,7 +563,20 @@ fn build_cmd_batch_command_line(
     cmdline.push_str(" /d /s /c \"");
     cmdline.push_str(&inner);
     cmdline.push('"');
-    Ok(cmdline.encode_utf16().chain(std::iter::once(0)).collect())
+    let utf16_chars = cmdline.encode_utf16().count();
+    if utf16_chars > MAX_CMD_EXE_CHARS {
+        return Err(format!(
+            "batch command line exceeds cmd.exe 8,191-char limit ({utf16_chars} chars)"
+        ));
+    }
+    let wide: Vec<u16> = cmdline.encode_utf16().chain(std::iter::once(0)).collect();
+    if wide.len() > MAX_WIN32_CMDLINE_UTF16 {
+        return Err(format!(
+            "batch command line exceeds Win32 32,767 UTF-16 limit ({} units)",
+            wide.len()
+        ));
+    }
+    Ok(wide)
 }
 
 fn build_env_block(env: &HashMap<OsString, OsString>) -> Vec<u16> {
@@ -514,7 +666,7 @@ pub fn spawn_isolated(
         let cmdline = build_cmd_batch_command_line(&comspec, program, args)?;
         (comspec, cmdline)
     } else {
-        (program.to_path_buf(), build_command_line(program, args))
+        (program.to_path_buf(), build_command_line(program, args)?)
     };
     spawn_win32_process(&actual_prog, cmdline_w, cwd, env)
 }
@@ -529,12 +681,29 @@ pub fn spawn_cmd_raw(
         return Err("raw cmd command contains unsupported control newline/NUL".to_string());
     }
     let comspec = resolve_comspec(env);
+    if has_embedded_nul(comspec.as_os_str())
+        || comspec.to_string_lossy().contains(['"', '\r', '\n'])
+    {
+        return Err("comspec path contains invalid characters".to_string());
+    }
     let mut cmdline = String::new();
     append_quoted_arg(&mut cmdline, comspec.as_os_str());
     cmdline.push_str(" /d /s /c \"");
     cmdline.push_str(command);
     cmdline.push('"');
+    let utf16_chars = cmdline.encode_utf16().count();
+    if utf16_chars > MAX_CMD_EXE_CHARS {
+        return Err(format!(
+            "raw cmd command exceeds cmd.exe 8,191-char limit ({utf16_chars} chars)"
+        ));
+    }
     let cmdline_w: Vec<u16> = cmdline.encode_utf16().chain(std::iter::once(0)).collect();
+    if cmdline_w.len() > MAX_WIN32_CMDLINE_UTF16 {
+        return Err(format!(
+            "raw cmd command exceeds Win32 32,767 UTF-16 limit ({} units)",
+            cmdline_w.len()
+        ));
+    }
     spawn_win32_process(&comspec, cmdline_w, cwd, env)
 }
 
@@ -690,8 +859,12 @@ fn spawn_win32_process(
     })
 }
 
-/// Reads all bytes from a Win32 pipe handle until EOF or error.
+/// Reads bytes from a Win32 pipe handle up to `MAX_PIPE_CAPTURE_BYTES`, draining any excess until EOF.
 pub fn read_pipe_to_end(handle: OwnedHandle) -> Vec<u8> {
+    read_pipe_to_end_with_cap(handle, MAX_PIPE_CAPTURE_BYTES)
+}
+
+fn read_pipe_to_end_with_cap(handle: OwnedHandle, max_bytes: usize) -> Vec<u8> {
     let mut out = Vec::new();
     let mut buf = [0u8; 16 * 1024];
     loop {
@@ -708,7 +881,12 @@ pub fn read_pipe_to_end(handle: OwnedHandle) -> Vec<u8> {
         if ok == 0 || read_bytes == 0 {
             break;
         }
-        out.extend_from_slice(&buf[..read_bytes as usize]);
+        let n = read_bytes as usize;
+        if out.len() < max_bytes {
+            let take = n.min(max_bytes - out.len());
+            out.extend_from_slice(&buf[..take]);
+        }
+        // Keep draining excess bytes until EOF so the child process does not block on WriteFile.
     }
     out
 }
@@ -949,11 +1127,7 @@ pub fn run_external<R: Read + Send + 'static>(
 
         let surviving = count_surviving_helpers(&spawned.job, spawned.pid);
         if !pipes_closed || surviving > 0 {
-            reaped_helpers = if !pipes_closed {
-                surviving.max(1)
-            } else {
-                surviving
-            };
+            reaped_helpers = surviving;
             unsafe {
                 TerminateJobObject(spawned.job.raw(), 1);
             }
@@ -1112,5 +1286,130 @@ mod tests {
         assert_eq!(compute_wait_ms(Some(sub_ms), now), 1);
         assert_eq!(compute_wait_ms(Some(now), now), 0);
         assert_eq!(compute_wait_ms(None, now), INFINITE);
+    }
+
+    #[test]
+    fn cmd_batch_blocks_cross_arg_batbadbut_neutralizes_percent_and_enforces_bounds() {
+        let comspec = Path::new(r"C:\Windows\System32\cmd.exe");
+        let script = Path::new(r"C:\tools\demo.cmd");
+
+        // Cross-argument BatBadBut: arg1 ends with `"`, arg2 starts with `&`.
+        let cross_arg = vec![OsString::from("foo\""), OsString::from("&calc.exe")];
+        assert!(build_cmd_batch_command_line(comspec, script, &cross_arg).is_err());
+
+        // Embedded NUL rejected in both batch and regular command lines.
+        let mut nul_os = OsString::from("abc");
+        nul_os.push("\0def");
+        assert!(build_cmd_batch_command_line(comspec, script, std::slice::from_ref(&nul_os)).is_err());
+        assert!(build_command_line(Path::new(r"C:\Windows\System32\cmd.exe"), &[nul_os]).is_err());
+
+        // Neutralize %VAR% expansion inside cmd.exe /d /s /c.
+        let pct_args = vec![OsString::from("%OS%")];
+        let wide = build_cmd_batch_command_line(comspec, script, &pct_args).unwrap();
+        let text = String::from_utf16_lossy(&wide[..wide.len() - 1]);
+        assert!(!text.contains("\"%OS%\""), "unneutralized %OS% in {text}");
+        assert!(text.contains("%%cd:~,%OS%%cd:~,%"), "expected %%cd:~,% neutralization in {text}");
+
+        // Enforce cmd.exe 8,191-char bound and Win32 32,767 UTF-16 bound.
+        let too_long_cmd = vec![OsString::from("a".repeat(8_200))];
+        assert!(build_cmd_batch_command_line(comspec, script, &too_long_cmd).is_err());
+        let too_long_win32 = vec![OsString::from("a".repeat(32_800))];
+        assert!(build_command_line(Path::new(r"C:\tools\app.exe"), &too_long_win32).is_err());
+    }
+
+    #[test]
+    fn cmd_batch_shim_executes_without_expanding_percent_vars() {
+        let base = std::env::temp_dir().join(format!("fastsh_rw_pct_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let bat = base.join("echo_arg.cmd");
+        std::fs::write(&bat, "@echo off\r\necho ARG=%1\r\n").unwrap();
+
+        let env = cached_process_env();
+        let abort = AtomicBool::new(false);
+        let res = run_external::<std::io::Empty>(
+            &bat,
+            &[OsString::from("%OS%")],
+            &base,
+            &env,
+            None,
+            Some(Instant::now() + Duration::from_secs(5)),
+            &abort,
+            None,
+        )
+        .unwrap();
+        let stdout = String::from_utf8_lossy(&res.stdout);
+        assert_eq!(res.exit_code, 0);
+        assert!(
+            stdout.contains("%OS%") && !stdout.contains("Windows_NT"),
+            "expected literal %OS% without expansion, got: {stdout:?}"
+        );
+        assert_eq!(res.reaped_helpers, 0);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn read_pipe_to_end_caps_buffer_and_drains_excess_cleanly() {
+        let (read_h, write_h) = create_pipe_pair().unwrap();
+        let writer = thread::spawn(move || {
+            let chunk = vec![b'Z'; 4096];
+            for _ in 0..8 {
+                write_all_handle(&write_h, &chunk).unwrap();
+            }
+            drop(write_h);
+        });
+        let captured = read_pipe_to_end_with_cap(read_h, 1024);
+        writer.join().expect("writer should finish draining without broken pipe");
+        assert_eq!(captured.len(), 1024);
+        assert!(captured.iter().all(|&b| b == b'Z'));
+    }
+
+    #[test]
+    fn resolve_executable_filters_non_exec_honors_env_pathext_dotted_and_stale_cache() {
+        let base = std::env::temp_dir().join(format!("fastsh_rw_res_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir1 = base.join("d1");
+        let dir2 = base.join("d2");
+        std::fs::create_dir_all(&dir1).unwrap();
+        std::fs::create_dir_all(&dir2).unwrap();
+
+        // Non-executable .js/.vbs must be skipped even if listed in PATHEXT.
+        std::fs::write(dir2.join("widget.js"), "console.log(1);\n").unwrap();
+        std::fs::write(dir2.join("widget.vbs"), "WScript.Echo 1\n").unwrap();
+        std::fs::write(dir2.join("widget.cmd"), "@echo ok\r\n").unwrap();
+
+        // Dotted shim foo.bar.cmd
+        std::fs::write(dir2.join("foo.bar.cmd"), "@echo dotted\r\n").unwrap();
+
+        // Both .exe and .cmd in dir2 to test per-command PATHEXT precedence
+        std::fs::write(dir2.join("dual.exe"), b"MZ").unwrap();
+        std::fs::write(dir2.join("dual.cmd"), "@echo cmd\r\n").unwrap();
+
+        let path_val = std::env::join_paths([&dir1, &dir2]).unwrap();
+        let mut env = HashMap::new();
+        env.insert(OsString::from("PATH"), path_val.clone());
+        env.insert(OsString::from("PATHEXT"), OsString::from(".JS;.VBS;.CMD;.EXE"));
+
+        let w = resolve_executable(OsStr::new("widget"), &base, &env).unwrap();
+        assert_eq!(w.file_name().unwrap().to_string_lossy().to_ascii_lowercase(), "widget.cmd");
+
+        let d = resolve_executable(OsStr::new("foo.bar"), &base, &env).unwrap();
+        assert_eq!(d.file_name().unwrap().to_string_lossy().to_ascii_lowercase(), "foo.bar.cmd");
+
+        let dual_cmd = resolve_executable(OsStr::new("dual"), &base, &env).unwrap();
+        assert_eq!(dual_cmd.file_name().unwrap().to_string_lossy().to_ascii_lowercase(), "dual.cmd");
+
+        // Flip per-command PATHEXT to .EXE;.CMD -> must resolve dual.exe instead of dual.cmd
+        env.insert(OsString::from("PATHEXT"), OsString::from(".EXE;.CMD"));
+        let dual_exe = resolve_executable(OsStr::new("dual"), &base, &env).unwrap();
+        assert_eq!(dual_exe.file_name().unwrap().to_string_lossy().to_ascii_lowercase(), "dual.exe");
+
+        // Now shadow widget.cmd in earlier PATH dir1 and ensure stale PATH_CACHE is invalidated.
+        thread::sleep(Duration::from_millis(20));
+        std::fs::write(dir1.join("widget.cmd"), "@echo shadowed\r\n").unwrap();
+        let w_shadowed = resolve_executable(OsStr::new("widget"), &base, &env).unwrap();
+        assert_eq!(w_shadowed, dir1.join("widget.cmd"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

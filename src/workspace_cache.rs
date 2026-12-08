@@ -1,8 +1,9 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::OsString;
 use std::fs;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::path::{Path, PathBuf};
+use std::os::windows::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, OnceLock};
@@ -65,12 +66,17 @@ pub struct TreeKey {
 struct FileContentEntry {
     size: u64,
     mtime_ns: u128,
+    watcher_id: u64,
+    content_epoch: u64,
     gen_num: u64,
+    referenced: AtomicBool,
     bytes: Arc<Vec<u8>>,
 }
 
+type PeekedContentEntry = (u64, u64, u64, u128, Arc<Vec<u8>>);
+
 struct ContentLru {
-    map: HashMap<String, FileContentEntry>,
+    map: BTreeMap<String, FileContentEntry>,
     order: VecDeque<(String, u64)>,
     next_gen: u64,
     total_bytes: usize,
@@ -81,7 +87,7 @@ struct ContentLru {
 impl ContentLru {
     fn new(max_bytes: usize) -> Self {
         Self {
-            map: HashMap::new(),
+            map: BTreeMap::new(),
             order: VecDeque::new(),
             next_gen: 0,
             total_bytes: 0,
@@ -97,7 +103,16 @@ impl ContentLru {
         }
     }
 
-    fn insert(&mut self, key: String, size: u64, mtime_ns: u128, bytes: Arc<Vec<u8>>) {
+    #[allow(clippy::too_many_arguments)]
+    fn insert(
+        &mut self,
+        key: String,
+        size: u64,
+        mtime_ns: u128,
+        watcher_id: u64,
+        content_epoch: u64,
+        bytes: Arc<Vec<u8>>,
+    ) {
         let blen = bytes.len();
         if blen > MAX_SINGLE_CACHED_FILE_BYTES || blen > self.max_bytes {
             return;
@@ -105,19 +120,32 @@ impl ContentLru {
         if let Some(old) = self.map.remove(&key) {
             self.total_bytes = self.total_bytes.saturating_sub(old.bytes.len());
         }
+        // Clock / Second-Chance LRU eviction: give referenced entries one second chance.
+        let mut spins = 0usize;
+        let max_spins = self.order.len().saturating_mul(2).saturating_add(4);
         while self.total_bytes + blen > self.max_bytes {
+            if spins >= max_spins {
+                break;
+            }
+            spins += 1;
             let Some((evict_key, evict_gen)) = self.order.pop_front() else {
                 break;
             };
-            if self
+            let should_requeue = self
                 .map
                 .get(&evict_key)
-                .map(|e| e.gen_num == evict_gen)
-                .unwrap_or(false)
-            {
-                if let Some(removed) = self.map.remove(&evict_key) {
-                    self.total_bytes = self.total_bytes.saturating_sub(removed.bytes.len());
+                .filter(|e| e.gen_num == evict_gen)
+                .map(|e| e.referenced.swap(false, Ordering::Relaxed));
+            match should_requeue {
+                Some(true) => {
+                    self.order.push_back((evict_key, evict_gen));
                 }
+                Some(false) => {
+                    if let Some(removed) = self.map.remove(&evict_key) {
+                        self.total_bytes = self.total_bytes.saturating_sub(removed.bytes.len());
+                    }
+                }
+                None => {}
             }
         }
         self.next_gen = self.next_gen.wrapping_add(1);
@@ -129,7 +157,10 @@ impl ContentLru {
             FileContentEntry {
                 size,
                 mtime_ns,
+                watcher_id,
+                content_epoch,
                 gen_num,
+                referenced: AtomicBool::new(false),
                 bytes,
             },
         );
@@ -139,14 +170,56 @@ impl ContentLru {
     fn get_if_matching(&self, key: &str, size: u64, mtime_ns: u128) -> Option<Arc<Vec<u8>>> {
         let hit = self.map.get(key)?;
         if hit.size == size && hit.mtime_ns == mtime_ns {
+            hit.referenced.store(true, Ordering::Relaxed);
             Some(hit.bytes.clone())
         } else {
             None
         }
     }
 
+    /// Never serves unwatched entries (`watcher_id == 0`).
     fn get_unchecked(&self, key: &str) -> Option<Arc<Vec<u8>>> {
-        self.map.get(key).map(|e| e.bytes.clone())
+        let hit = self.map.get(key)?;
+        if hit.watcher_id == 0 {
+            return None;
+        }
+        hit.referenced.store(true, Ordering::Relaxed);
+        Some(hit.bytes.clone())
+    }
+
+    fn get_checked_watched(
+        &self,
+        key: &str,
+        watcher_id: u64,
+        content_epoch: u64,
+    ) -> Option<Arc<Vec<u8>>> {
+        if watcher_id == 0 {
+            return None;
+        }
+        let hit = self.map.get(key)?;
+        if hit.watcher_id == watcher_id && hit.content_epoch == content_epoch {
+            hit.referenced.store(true, Ordering::Relaxed);
+            Some(hit.bytes.clone())
+        } else {
+            None
+        }
+    }
+
+    fn peek_entry(&self, key: &str) -> Option<PeekedContentEntry> {
+        let hit = self.map.get(key)?;
+        Some((
+            hit.watcher_id,
+            hit.content_epoch,
+            hit.size,
+            hit.mtime_ns,
+            hit.bytes.clone(),
+        ))
+    }
+
+    fn mark_referenced(&self, key: &str) {
+        if let Some(hit) = self.map.get(key) {
+            hit.referenced.store(true, Ordering::Relaxed);
+        }
     }
 
     fn remove(&mut self, key: &str) {
@@ -157,16 +230,58 @@ impl ContentLru {
     }
 
     fn remove_under(&mut self, prefix: &str) {
-        let slash_prefix = format!("{}\\", prefix.trim_end_matches('\\'));
-        let to_remove: Vec<String> = self
-            .map
-            .keys()
-            .filter(|k| k.as_str() == prefix || k.starts_with(&slash_prefix))
-            .cloned()
-            .collect();
-        for k in to_remove {
-            self.remove(&k);
+        let clean = prefix.trim_end_matches('\\');
+        if clean.is_empty() {
+            return;
         }
+        let slash_prefix = format!("{clean}\\");
+        let mut to_remove = Vec::new();
+        if self.map.contains_key(clean) {
+            to_remove.push(clean.to_string());
+        }
+        for (k, _) in self.map.range(slash_prefix.clone()..) {
+            if !k.starts_with(&slash_prefix) {
+                break;
+            }
+            to_remove.push(k.clone());
+        }
+        for k in to_remove {
+            if let Some(removed) = self.map.remove(&k) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes.len());
+            }
+        }
+        self.compact_if_needed();
+    }
+
+    fn apply_invalidation_batch(&mut self, files: &[String], prefixes: &[String]) {
+        for f in files {
+            if let Some(removed) = self.map.remove(f.as_str()) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes.len());
+            }
+        }
+        for p in prefixes {
+            let clean = p.trim_end_matches('\\');
+            if clean.is_empty() {
+                continue;
+            }
+            let slash_prefix = format!("{clean}\\");
+            let mut to_remove = Vec::new();
+            if self.map.contains_key(clean) {
+                to_remove.push(clean.to_string());
+            }
+            for (k, _) in self.map.range(slash_prefix.clone()..) {
+                if !k.starts_with(&slash_prefix) {
+                    break;
+                }
+                to_remove.push(k.clone());
+            }
+            for k in to_remove {
+                if let Some(removed) = self.map.remove(&k) {
+                    self.total_bytes = self.total_bytes.saturating_sub(removed.bytes.len());
+                }
+            }
+        }
+        self.compact_if_needed();
     }
 
     fn clear(&mut self) {
@@ -176,12 +291,16 @@ impl ContentLru {
     }
 }
 
+static NEXT_WATCHER_ID: AtomicU64 = AtomicU64::new(1);
+
 pub struct DirWatcher {
+    pub(crate) id: u64,
     active: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     pub(crate) tree_epoch: Arc<AtomicU64>,
     pub(crate) content_epoch: Arc<AtomicU64>,
     stop_event: Option<Arc<OwnedHandle>>,
+    thread_handle: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
 impl DirWatcher {
@@ -192,6 +311,16 @@ impl DirWatcher {
                 unsafe {
                     SetEvent(evt.raw());
                 }
+            }
+        }
+    }
+
+    fn stop_and_join(&self) {
+        self.stop();
+        let handle = self.thread_handle.lock().take();
+        if let Some(h) = handle {
+            if h.thread().id() != thread::current().id() {
+                let _ = h.join();
             }
         }
     }
@@ -244,9 +373,80 @@ fn with_lru_key<T>(p: &Path, f: impl FnOnce(&str) -> T) -> T {
     LRU_KEY_SCRATCH.with(|c| { let mut b = c.borrow_mut(); lru_key_into(p, &mut b); f(&b) })
 }
 
+fn clean_win_path(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{unc}").replace('/', "\\"))
+    } else if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(stripped.replace('/', "\\"))
+    } else {
+        PathBuf::from(s.replace('/', "\\"))
+    }
+}
+
+fn normalize_lexical_join(base: &Path, tail: &[OsString]) -> PathBuf {
+    let mut out = clean_win_path(base);
+    for seg in tail {
+        let s = seg.to_string_lossy();
+        if s == "." || s.is_empty() {
+            continue;
+        }
+        if s == ".." {
+            out.pop();
+        } else {
+            out.push(seg);
+        }
+    }
+    clean_win_path(&out)
+}
+
 fn canonical_key(p: &Path) -> PathBuf {
-    let clean = crate::shell::canonicalize_clean(p).unwrap_or_else(|_| p.to_path_buf());
-    PathBuf::from(clean.to_string_lossy().replace('/', "\\"))
+    if let Ok(clean) = crate::shell::canonicalize_clean(p) {
+        return clean_win_path(&clean);
+    }
+    // Walk up to nearest existing ancestor so post-unlink / short-name paths resolve canonically.
+    let abs = if p.is_relative() {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(p))
+            .unwrap_or_else(|_| p.to_path_buf())
+    } else {
+        p.to_path_buf()
+    };
+    let mut normalized = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    let mut cur: &Path = &normalized;
+    let mut missing_tail: Vec<OsString> = Vec::new();
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            missing_tail.push(name.to_os_string());
+        } else {
+            break;
+        }
+        if let Ok(clean_anc) = crate::shell::canonicalize_clean(parent) {
+            missing_tail.reverse();
+            return normalize_lexical_join(&clean_anc, &missing_tail);
+        }
+        cur = parent;
+    }
+    clean_win_path(&normalized)
+}
+
+fn is_symlink_or_reparse(p: &Path) -> bool {
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    match fs::symlink_metadata(p) {
+        Ok(m) => {
+            m.file_type().is_symlink() || (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        }
+        Err(_) => false,
+    }
 }
 
 fn paths_ci_prefix(candidate: &Path, root: &Path) -> bool {
@@ -289,9 +489,12 @@ impl WorkspaceCache {
     #[allow(dead_code)]
     pub fn clear_all(&self) {
         self.trees.lock().clear();
-        let mut w = self.watchers.lock();
-        while let Some((_, dw)) = w.pop_front() {
-            dw.stop();
+        let stopped: Vec<Arc<DirWatcher>> = {
+            let mut w = self.watchers.lock();
+            w.drain(..).map(|(_, dw)| dw).collect()
+        };
+        for dw in stopped {
+            dw.stop_and_join();
         }
         self.contents.write().clear();
     }
@@ -302,17 +505,30 @@ impl WorkspaceCache {
         self.trees
             .lock()
             .retain(|k, _| !paths_ci_prefix(&k.root, &key_root));
-        let mut w = self.watchers.lock();
-        let mut kept = VecDeque::new();
-        while let Some((p, dw)) = w.pop_front() {
-            if paths_ci_prefix(&p, &key_root) || paths_ci_prefix(&key_root, &p) {
-                dw.stop();
-            } else {
-                kept.push_back((p, dw));
+        let stopped: Vec<Arc<DirWatcher>> = {
+            let mut w = self.watchers.lock();
+            let mut kept = VecDeque::new();
+            let mut to_stop = Vec::new();
+            while let Some((p, dw)) = w.pop_front() {
+                if paths_ci_prefix(&p, &key_root) || paths_ci_prefix(&key_root, &p) {
+                    to_stop.push(dw);
+                } else {
+                    kept.push_back((p, dw));
+                }
             }
+            *w = kept;
+            to_stop
+        };
+        // Stop and join watcher threads outside all cache locks to avoid deadlocks.
+        for dw in stopped {
+            dw.stop_and_join();
         }
-        *w = kept;
-        self.contents.write().remove_under(&lru_key(&key_root));
+        let mut lru = self.contents.write();
+        lru.remove_under(&lru_key(&key_root));
+        let raw_key = lru_key(root);
+        if raw_key != lru_key(&key_root) {
+            lru.remove_under(&raw_key);
+        }
     }
 
     pub fn invalidate_file_mutation(&self, path: &Path, created_or_deleted: bool) {
@@ -320,10 +536,14 @@ impl WorkspaceCache {
             return;
         }
         let canon = canonical_key(path);
+        let raw_k = lru_key(path);
+        let canon_k = lru_key(&canon);
         {
             let mut lru = self.contents.write();
-            lru.remove(&lru_key(path));
-            lru.remove(&lru_key(&canon));
+            lru.remove(&raw_k);
+            if canon_k != raw_k {
+                lru.remove(&canon_k);
+            }
         }
         let name = canon
             .file_name()
@@ -363,9 +583,13 @@ impl WorkspaceCache {
             }
         }
         drop(trees);
+        let raw_k = lru_key(path);
+        let canon_k = lru_key(&canon);
         let mut lru = self.contents.write();
-        lru.remove_under(&lru_key(path));
-        lru.remove_under(&lru_key(&canon));
+        lru.remove_under(&raw_k);
+        if canon_k != raw_k {
+            lru.remove_under(&canon_k);
+        }
     }
 
     /// Starts or attaches an active watcher before beginning a tree walk, capturing its epoch.
@@ -402,11 +626,12 @@ impl WorkspaceCache {
             no_ignore,
             max_depth,
         };
+        let key_lkey = lru_key(&key.root);
         let current_epoch = {
             let watchers = self.watchers.lock();
             watchers
                 .iter()
-                .find(|(p, _)| *p == key.root)
+                .find(|(p, _)| lru_key(p) == key_lkey)
                 .and_then(|(_, w)| {
                     if w.active.load(Ordering::Acquire) {
                         Some(w.tree_epoch.load(Ordering::Acquire))
@@ -504,7 +729,8 @@ impl WorkspaceCache {
     }
 
     fn ensure_watcher(&self, canon_root: &Path) -> Arc<DirWatcher> {
-        let mut evicted_roots = Vec::new();
+        let canon_lkey = lru_key(canon_root);
+        let mut evicted: Vec<(PathBuf, Arc<DirWatcher>)> = Vec::new();
         {
             let mut watchers = self.watchers.lock();
             let mut i = 0;
@@ -512,52 +738,141 @@ impl WorkspaceCache {
                 if !watchers[i].1.active.load(Ordering::Acquire)
                     || watchers[i].1.stop.load(Ordering::Acquire)
                 {
-                    if let Some((dead_root, dead_w)) = watchers.remove(i) {
-                        dead_w.stop();
-                        evicted_roots.push(dead_root);
+                    if let Some(dead) = watchers.remove(i) {
+                        evicted.push(dead);
                     }
                 } else {
                     i += 1;
                 }
             }
-            if let Some((_, existing)) = watchers.iter().find(|(p, _)| p == canon_root) {
+            if let Some((_, existing)) = watchers
+                .iter()
+                .find(|(p, _)| lru_key(p) == canon_lkey)
+            {
                 let ret = existing.clone();
                 drop(watchers);
-                for old_root in evicted_roots {
-                    self.trees.lock().retain(|k, _| k.root != old_root);
-                    self.contents.write().remove_under(&lru_key(&old_root));
-                }
+                self.cleanup_evicted_watchers(evicted);
                 return ret;
             }
+        }
 
-            while watchers.len() >= MAX_WATCHED_ROOTS {
-                if let Some((old_root, old_w)) = watchers.pop_front() {
-                    old_w.stop();
-                    evicted_roots.push(old_root);
+        // Release `self.watchers` lock before waiting on `ready_rx.recv_timeout(500ms)`.
+        let watcher = spawn_dir_watcher(canon_root.to_path_buf());
+        let mut duplicate_to_stop: Option<Arc<DirWatcher>> = None;
+        let ret = {
+            let mut watchers = self.watchers.lock();
+            if let Some((_, existing)) = watchers
+                .iter()
+                .find(|(p, w)| lru_key(p) == canon_lkey && w.active.load(Ordering::Acquire))
+            {
+                duplicate_to_stop = Some(watcher);
+                existing.clone()
+            } else {
+                if watcher.active.load(Ordering::Acquire) {
+                    while watchers.len() >= MAX_WATCHED_ROOTS {
+                        if let Some(old) = watchers.pop_front() {
+                            evicted.push(old);
+                        }
+                    }
+                    watchers.push_back((canon_root.to_path_buf(), watcher.clone()));
+                }
+                watcher
+            }
+        };
+
+        if let Some(dup) = duplicate_to_stop {
+            dup.stop_and_join();
+        }
+        self.cleanup_evicted_watchers(evicted);
+        ret
+    }
+
+    fn cleanup_evicted_watchers(&self, evicted: Vec<(PathBuf, Arc<DirWatcher>)>) {
+        if evicted.is_empty() {
+            return;
+        }
+        for (_, dw) in &evicted {
+            dw.stop_and_join();
+        }
+        {
+            let mut trees = self.trees.lock();
+            for (old_root, _) in &evicted {
+                trees.retain(|k, _| !paths_ci_prefix(&k.root, old_root));
+            }
+        }
+        let mut lru = self.contents.write();
+        for (old_root, _) in &evicted {
+            lru.remove_under(&lru_key(old_root));
+        }
+    }
+
+    fn covering_watcher(&self, canon_path: &Path) -> Option<Arc<DirWatcher>> {
+        let watchers = self.watchers.lock();
+        let mut best: Option<(usize, Arc<DirWatcher>)> = None;
+        for (p, dw) in watchers.iter() {
+            if dw.active.load(Ordering::Acquire)
+                && !dw.stop.load(Ordering::Acquire)
+                && paths_ci_prefix(canon_path, p)
+            {
+                let plen = p.as_os_str().len();
+                if best.as_ref().is_none_or(|(b_len, _)| plen > *b_len) {
+                    best = Some((plen, dw.clone()));
                 }
             }
-
-            let watcher = spawn_dir_watcher(canon_root.to_path_buf());
-            if watcher.active.load(Ordering::Acquire) {
-                watchers.push_back((canon_root.to_path_buf(), watcher.clone()));
-            }
-            drop(watchers);
-            for old_root in evicted_roots {
-                self.trees.lock().retain(|k, _| k.root != old_root);
-                self.contents.write().remove_under(&lru_key(&old_root));
-            }
-            watcher
         }
+        best.map(|(_, dw)| dw)
+    }
+
+    fn watcher_by_id(&self, id: u64) -> Option<Arc<DirWatcher>> {
+        if id == 0 {
+            return None;
+        }
+        let watchers = self.watchers.lock();
+        watchers
+            .iter()
+            .find(|(_, dw)| {
+                dw.id == id
+                    && dw.active.load(Ordering::Acquire)
+                    && !dw.stop.load(Ordering::Acquire)
+            })
+            .map(|(_, dw)| dw.clone())
     }
 
     /// Fast O(1) read-lock cache lookup returning `None` on miss (used for cache-only fast path).
     pub fn get_cached_bytes(&self, path: &Path) -> Option<Arc<Vec<u8>>> {
-        if !self.is_enabled() {
+        if !self.is_enabled() || is_symlink_or_reparse(path) {
             return None;
         }
-        let hit = with_lru_key(path, |k| self.contents.read().get_unchecked(k))?;
-        self.hits.fetch_add(1, Ordering::Relaxed);
-        Some(hit)
+        let canon = canonical_key(path);
+        if canon != path && is_symlink_or_reparse(&canon) {
+            return None;
+        }
+        let key = lru_key(&canon);
+        let (watcher_id, content_epoch, size, mtime_ns, bytes) =
+            self.contents.read().peek_entry(&key)?;
+        if watcher_id != 0 {
+            let dw = self.watcher_by_id(watcher_id)?;
+            if dw.content_epoch.load(Ordering::Acquire) != content_epoch {
+                self.misses.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            self.contents.read().mark_referenced(&key);
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            return Some(bytes);
+        }
+        // Unwatched entry (watcher_id == 0): never serve unchecked; verify disk metadata first.
+        let meta = fs::symlink_metadata(&canon).ok()?;
+        if meta.file_type().is_symlink() || (meta.file_attributes() & 0x0400) != 0 || !meta.is_file() {
+            return None;
+        }
+        if metadata_sig(&meta) == (size, mtime_ns) {
+            self.contents.read().mark_referenced(&key);
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            Some(bytes)
+        } else {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            None
+        }
     }
 
     /// Reads file bytes with metadata validation against the hot LRU cache.
@@ -565,7 +880,11 @@ impl WorkspaceCache {
         if !self.is_enabled() {
             return fs::read(path).map(Arc::new);
         }
+        let raw_is_link = is_symlink_or_reparse(path);
         let canon = canonical_key(path);
+        if raw_is_link || is_symlink_or_reparse(&canon) {
+            return fs::read(&canon).map(Arc::new);
+        }
         let meta = fs::metadata(&canon)?;
         let (size, mtime_ns) = metadata_sig(&meta);
         if size as usize <= MAX_SINGLE_CACHED_FILE_BYTES {
@@ -579,26 +898,42 @@ impl WorkspaceCache {
         if bytes.len() <= MAX_SINGLE_CACHED_FILE_BYTES
             && memchr::memchr(0, &bytes[..bytes.len().min(8192)]).is_none()
         {
-            self.contents
-                .write()
-                .insert(lru_key(&canon), size, mtime_ns, bytes.clone());
+            self.contents.write().insert(
+                lru_key(&canon),
+                size,
+                mtime_ns,
+                0,
+                0,
+                bytes.clone(),
+            );
         }
         Ok(bytes)
     }
 
     /// Fast hot-walk file read when `ReadDirectoryChangesW` guarantees eviction on writes.
     pub fn read_file_for_watched_walk(&self, path: &Path) -> std::io::Result<Arc<Vec<u8>>> {
-        if !self.is_enabled() {
+        if !self.is_enabled() || is_symlink_or_reparse(path) {
             return fs::read(path).map(Arc::new);
         }
-        {
-            if let Some(hit) = with_lru_key(path, |k| self.contents.read().get_unchecked(k)) {
+        let canon = canonical_key(path);
+        if is_symlink_or_reparse(&canon) {
+            return fs::read(&canon).map(Arc::new);
+        }
+        let dw_opt = self.covering_watcher(&canon);
+        let pre_tag = dw_opt
+            .as_ref()
+            .map(|dw| (dw.id, dw.content_epoch.load(Ordering::Acquire)));
+
+        if let Some((wid, cur_ep)) = pre_tag {
+            if let Some(hit) = with_lru_key(&canon, |k| {
+                self.contents.read().get_checked_watched(k, wid, cur_ep)
+            }) {
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 return Ok(hit);
             }
         }
         self.misses.fetch_add(1, Ordering::Relaxed);
-        let file = fs::File::open(path)?;
+        let file = fs::File::open(&canon)?;
         let meta = file.metadata()?;
         let (size, mtime_ns) = metadata_sig(&meta);
         let mut raw = Vec::with_capacity(size.min(MAX_SINGLE_CACHED_FILE_BYTES as u64) as usize);
@@ -607,9 +942,29 @@ impl WorkspaceCache {
         if bytes.len() <= MAX_SINGLE_CACHED_FILE_BYTES
             && memchr::memchr(0, &bytes[..bytes.len().min(8192)]).is_none()
         {
-            self.contents
-                .write()
-                .insert(lru_key(path), size, mtime_ns, bytes.clone());
+            if let (Some(dw), Some((wid, ep))) = (dw_opt, pre_tag) {
+                if dw.active.load(Ordering::Acquire)
+                    && dw.content_epoch.load(Ordering::Acquire) == ep
+                {
+                    self.contents.write().insert(
+                        lru_key(&canon),
+                        size,
+                        mtime_ns,
+                        wid,
+                        ep,
+                        bytes.clone(),
+                    );
+                }
+            } else {
+                self.contents.write().insert(
+                    lru_key(&canon),
+                    size,
+                    mtime_ns,
+                    0,
+                    0,
+                    bytes.clone(),
+                );
+            }
         }
         Ok(bytes)
     }
@@ -618,10 +973,69 @@ impl WorkspaceCache {
         if !self.is_enabled() || items.is_empty() {
             return;
         }
-        let mut lru = self.contents.write();
+        let watchers_snap: Vec<(PathBuf, Arc<DirWatcher>)> = {
+            let watchers = self.watchers.lock();
+            watchers
+                .iter()
+                .filter(|(_, dw)| {
+                    dw.active.load(Ordering::Acquire) && !dw.stop.load(Ordering::Acquire)
+                })
+                .map(|(p, dw)| (p.clone(), dw.clone()))
+                .collect()
+        };
+        if watchers_snap.is_empty() {
+            return;
+        }
+
+        let mut validated = Vec::with_capacity(items.len());
         for (p, size, mtime_ns, bytes) in items {
-            if bytes.len() <= MAX_SINGLE_CACHED_FILE_BYTES {
-                lru.insert(lru_key(&p), size, mtime_ns, bytes);
+            if bytes.len() > MAX_SINGLE_CACHED_FILE_BYTES || is_symlink_or_reparse(&p) {
+                continue;
+            }
+            let canon = canonical_key(&p);
+            if is_symlink_or_reparse(&canon) {
+                continue;
+            }
+            let mut best_dw: Option<(usize, &Arc<DirWatcher>)> = None;
+            for (root_p, dw) in &watchers_snap {
+                if paths_ci_prefix(&canon, root_p) {
+                    let plen = root_p.as_os_str().len();
+                    if best_dw.as_ref().is_none_or(|(bl, _)| plen > *bl) {
+                        best_dw = Some((plen, dw));
+                    }
+                }
+            }
+            let Some((_, dw)) = best_dw else {
+                continue;
+            };
+            let ep_before = dw.content_epoch.load(Ordering::Acquire);
+            let Ok(meta) = fs::symlink_metadata(&canon) else {
+                continue;
+            };
+            if meta.file_type().is_symlink()
+                || (meta.file_attributes() & 0x0400) != 0
+                || !meta.is_file()
+                || metadata_sig(&meta) != (size, mtime_ns)
+            {
+                continue;
+            }
+            if !dw.active.load(Ordering::Acquire)
+                || dw.content_epoch.load(Ordering::Acquire) != ep_before
+            {
+                continue;
+            }
+            validated.push((lru_key(&canon), size, mtime_ns, dw.clone(), ep_before, bytes));
+        }
+
+        if validated.is_empty() {
+            return;
+        }
+        let mut lru = self.contents.write();
+        for (key, size, mtime_ns, dw, ep_before, bytes) in validated {
+            if dw.active.load(Ordering::Acquire)
+                && dw.content_epoch.load(Ordering::Acquire) == ep_before
+            {
+                lru.insert(key, size, mtime_ns, dw.id, ep_before, bytes);
             }
         }
     }
@@ -641,6 +1055,7 @@ impl WorkspaceCache {
 }
 
 fn spawn_dir_watcher(root: PathBuf) -> Arc<DirWatcher> {
+    let id = NEXT_WATCHER_ID.fetch_add(1, Ordering::Relaxed);
     let active = Arc::new(AtomicBool::new(false));
     let stop = Arc::new(AtomicBool::new(false));
     let tree_epoch = Arc::new(AtomicU64::new(1));
@@ -664,11 +1079,13 @@ fn spawn_dir_watcher(root: PathBuf) -> Arc<DirWatcher> {
     };
     if dir_raw == INVALID_HANDLE_VALUE || dir_raw.is_null() {
         return Arc::new(DirWatcher {
+            id,
             active,
             stop,
             tree_epoch,
             content_epoch,
             stop_event: None,
+            thread_handle: Mutex::new(None),
         });
     }
     let dir_handle = Arc::new(OwnedHandle(dir_raw));
@@ -683,11 +1100,13 @@ fn spawn_dir_watcher(root: PathBuf) -> Arc<DirWatcher> {
             drop(OwnedHandle(stop_raw));
         }
         return Arc::new(DirWatcher {
+            id,
             active,
             stop,
             tree_epoch,
             content_epoch,
             stop_event: None,
+            thread_handle: Mutex::new(None),
         });
     }
     let io_event = Arc::new(OwnedHandle(io_raw));
@@ -704,7 +1123,7 @@ fn spawn_dir_watcher(root: PathBuf) -> Arc<DirWatcher> {
     let stop_ev_t = stop_event.clone();
     let root_t = root.clone();
 
-    thread::spawn(move || {
+    let join_handle = thread::spawn(move || {
         let mut buf = vec![0u32; 16 * 1024]; // 64 KB, 4-byte aligned
         let filter = FILE_NOTIFY_CHANGE_FILE_NAME
             | FILE_NOTIFY_CHANGE_DIR_NAME
@@ -775,6 +1194,8 @@ fn spawn_dir_watcher(root: PathBuf) -> Arc<DirWatcher> {
 
             let mut offset = 0usize;
             let mut structural_change = false;
+            let mut modified_keys: Vec<String> = Vec::new();
+            let mut prefix_keys: Vec<String> = Vec::new();
             loop {
                 if offset.saturating_add(12) > ret_len {
                     break;
@@ -797,13 +1218,19 @@ fn spawn_dir_watcher(root: PathBuf) -> Arc<DirWatcher> {
                 }
                 let rel = OsString::from_wide(&wide_name);
                 let full_changed = root_t.join(&rel);
-                let changed_key = lru_key(&full_changed);
+                let raw_key = lru_key(&full_changed);
+                let canon_key = lru_key(&canonical_key(&full_changed));
                 if action == FILE_ACTION_MODIFIED {
-                    global().contents.write().remove(&changed_key);
+                    modified_keys.push(raw_key.clone());
+                    if canon_key != raw_key {
+                        modified_keys.push(canon_key);
+                    }
                 } else {
-                    global().contents.write().remove_under(&changed_key);
+                    prefix_keys.push(raw_key.clone());
+                    if canon_key != raw_key {
+                        prefix_keys.push(canon_key);
+                    }
                 }
-                content_ep_t.fetch_add(1, Ordering::AcqRel);
 
                 let rel_lower = rel.to_string_lossy().to_ascii_lowercase();
                 if action != FILE_ACTION_MODIFIED
@@ -822,8 +1249,21 @@ fn spawn_dir_watcher(root: PathBuf) -> Arc<DirWatcher> {
                 offset += next_entry;
             }
 
+            if !modified_keys.is_empty() || !prefix_keys.is_empty() {
+                content_ep_t.fetch_add(1, Ordering::AcqRel);
+            }
             if structural_change {
                 tree_ep_t.fetch_add(1, Ordering::AcqRel);
+            }
+            if !modified_keys.is_empty() || !prefix_keys.is_empty() {
+                modified_keys.sort();
+                modified_keys.dedup();
+                prefix_keys.sort();
+                prefix_keys.dedup();
+                global()
+                    .contents
+                    .write()
+                    .apply_invalidation_batch(&modified_keys, &prefix_keys);
             }
         }
 
@@ -836,11 +1276,13 @@ fn spawn_dir_watcher(root: PathBuf) -> Arc<DirWatcher> {
     let _ = ready_rx.recv_timeout(Duration::from_millis(500));
 
     Arc::new(DirWatcher {
+        id,
         active,
         stop,
         tree_epoch,
         content_epoch,
         stop_event: Some(stop_event),
+        thread_handle: Mutex::new(Some(join_handle)),
     })
 }
 
@@ -881,8 +1323,8 @@ mod tests {
         );
 
         let mut lru = ContentLru::new(10);
-        lru.insert("a".into(), 1, 0, Arc::new(vec![1; 6]));
-        lru.insert("b".into(), 1, 0, Arc::new(vec![2; 6]));
+        lru.insert("a".into(), 1, 0, 1, 1, Arc::new(vec![1; 6]));
+        lru.insert("b".into(), 1, 0, 1, 1, Arc::new(vec![2; 6]));
         // 'a' should be evicted because max_bytes is 10
         assert!(lru.get_if_matching("a", 1, 0).is_none());
         assert!(lru.get_if_matching("b", 1, 0).is_some());
@@ -934,24 +1376,157 @@ mod tests {
 
         let cache = global();
         let _ = cache.begin_watched_walk(&base);
-        let d1 = cache.read_file_verified(&child).unwrap();
+        let d1 = cache.read_file_for_watched_walk(&child).unwrap();
         assert_eq!(&*d1, b"cached_payload\n");
 
         // Remove child directory directly and wait briefly for ReadDirectoryChangesW event
         fs::remove_dir_all(&sub).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while std::time::Instant::now() < deadline {
-            if cache.contents.read().get_unchecked(&lru_key(&child)).is_none() {
+            if cache.contents.read().get_unchecked(&lru_key(&canonical_key(&child))).is_none() {
                 break;
             }
             thread::sleep(Duration::from_millis(25));
         }
         assert!(
-            cache.contents.read().get_unchecked(&lru_key(&child)).is_none(),
+            cache.contents.read().get_unchecked(&lru_key(&canonical_key(&child))).is_none(),
             "stale child remained in content LRU after directory deletion"
         );
 
         cache.unwatch_root(&base);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn get_unchecked_never_serves_unwatched_and_cat_edit_rg_never_serves_stale() {
+        let base = std::env::temp_dir().join(format!("fastsh_wcache_catedit_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let file = base.join("note.txt");
+        fs::write(&file, "version_one\n").unwrap();
+
+        let cache = global();
+        let v1 = cache.read_file_verified(&file).unwrap();
+        assert_eq!(&*v1, b"version_one\n");
+
+        // Unwatched entry (watcher_id == 0) must NEVER be served from get_unchecked.
+        let key = lru_key(&canonical_key(&file));
+        assert!(cache.contents.read().get_unchecked(&key).is_none());
+
+        // External edit changes size & mtime.
+        fs::write(&file, "version_two_modified\n").unwrap();
+        let _ = cache.begin_watched_walk(&base).unwrap();
+        let v2_walk = cache.read_file_for_watched_walk(&file).unwrap();
+        assert_eq!(&*v2_walk, b"version_two_modified\n");
+        let v2_cached = cache.get_cached_bytes(&file).unwrap();
+        assert_eq!(&*v2_cached, b"version_two_modified\n");
+
+        cache.unwatch_root(&base);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn content_epoch_rejects_stale_batch_and_clock_lru_evicts_cold_before_hot() {
+        let base = std::env::temp_dir().join(format!("fastsh_wcache_epbatch_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let file = base.join("data.txt");
+        fs::write(&file, "fresh_on_disk\n").unwrap();
+
+        let cache = global();
+        let (dw, _) = cache.begin_watched_walk(&base).unwrap();
+        let old_meta = fs::metadata(&file).unwrap();
+        let (old_sz, old_mt) = metadata_sig(&old_meta);
+
+        // Mutate file on disk so batch metadata is stale.
+        fs::write(&file, "newer_content_different_len\n").unwrap();
+        dw.content_epoch.fetch_add(1, Ordering::AcqRel);
+        cache.put_file_bytes_batch(vec![(
+            file.clone(),
+            old_sz,
+            old_mt,
+            Arc::new(b"stale_bytes\n".to_vec()),
+        )]);
+
+        assert!(
+            cache.get_cached_bytes(&file).is_none(),
+            "stale put_file_bytes_batch item must not be inserted"
+        );
+
+        // Test Clock / Second-Chance LRU: hot 'a' survives over cold 'b'.
+        let mut lru = ContentLru::new(12);
+        lru.insert("a".into(), 1, 0, 1, 1, Arc::new(vec![1; 5]));
+        lru.insert("b".into(), 1, 0, 1, 1, Arc::new(vec![2; 5]));
+        // Touch 'a' so its clock reference bit is set.
+        assert!(lru.get_checked_watched("a", 1, 1).is_some());
+        // Insert 'c' (5 bytes) -> total 15 > 12 -> 'a' gets second chance, 'b' is evicted!
+        lru.insert("c".into(), 1, 0, 1, 1, Arc::new(vec![3; 5]));
+        assert!(lru.get_checked_watched("a", 1, 1).is_some());
+        assert!(lru.get_checked_watched("b", 1, 1).is_none());
+        assert!(lru.get_checked_watched("c", 1, 1).is_some());
+
+        // BTreeMap prefix removal must not touch sibling prefixes (`dir` vs `dir2`).
+        lru.insert(r"c:\repo\dir\a.txt".into(), 1, 0, 1, 1, Arc::new(vec![1; 2]));
+        lru.insert(r"c:\repo\dir2\b.txt".into(), 1, 0, 1, 1, Arc::new(vec![2; 2]));
+        lru.remove_under(r"c:\repo\dir");
+        assert!(lru.get_checked_watched(r"c:\repo\dir\a.txt", 1, 1).is_none());
+        assert!(lru.get_checked_watched(r"c:\repo\dir2\b.txt", 1, 1).is_some());
+
+        cache.unwatch_root(&base);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn canonical_key_resolves_post_unlink_and_junctions_skip_unchecked_cache() {
+        let base = std::env::temp_dir().join(format!("fastsh_wcache_junc_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let real_dir = base.join("real");
+        let outside_dir = base.join("outside");
+        let link_dir = real_dir.join("junc");
+        fs::create_dir_all(&real_dir).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+        let target_file = outside_dir.join("secret.txt");
+        fs::write(&target_file, "outside_v1\n").unwrap();
+
+        // Create an NTFS junction real\junc -> outside
+        let status = std::process::Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&link_dir)
+            .arg(&outside_dir)
+            .output()
+            .unwrap();
+        assert!(status.status.success(), "mklink /J failed: {:?}", status);
+
+        let cache = global();
+        let _ = cache.begin_watched_walk(&real_dir).unwrap();
+        let via_junction = link_dir.join("secret.txt");
+        let bytes = cache.read_file_for_watched_walk(&via_junction).unwrap();
+        assert_eq!(&*bytes, b"outside_v1\n");
+
+        // Because the junction escapes `real_dir`, it must NOT be trusted unchecked under `real_dir`.
+        let key = lru_key(&canonical_key(&via_junction));
+        assert!(cache.contents.read().get_unchecked(&key).is_none());
+        // Direct junction reparse point itself must also return None on get_cached_bytes.
+        assert!(cache.get_cached_bytes(&link_dir).is_none());
+
+        // Post-unlink canonical_key test: delete a file via a non-canonical `..` path and verify
+        // canonical_key still matches the canonical key in ContentLru.
+        let sub = real_dir.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let tracked = sub.join("gone.txt");
+        fs::write(&tracked, "bye\n").unwrap();
+        let _ = cache.read_file_verified(&tracked).unwrap();
+        let non_canon = real_dir.join("sub").join("..").join("sub").join("gone.txt");
+        fs::remove_file(&tracked).unwrap();
+        cache.invalidate_file_mutation(&non_canon, true);
+        assert!(cache.get_cached_bytes(&tracked).is_none());
+
+        // unwatch_root must join watcher thread cleanly so immediate dir removal succeeds.
+        cache.unwatch_root(&real_dir);
+        let _ = std::process::Command::new("cmd")
+            .args(["/d", "/c", "rmdir"])
+            .arg(&link_dir)
+            .output();
+        fs::remove_dir_all(&base).unwrap();
     }
 }
