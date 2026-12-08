@@ -113,9 +113,9 @@ fn decode_strict_or_discard(
     from: &'static Encoding,
     discard_invalid: bool,
 ) -> Result<String, String> {
-    let slice = if from == encoding_rs::UTF_16LE && bytes.starts_with(&[0xFF, 0xFE]) {
-        &bytes[2..]
-    } else if from == encoding_rs::UTF_16BE && bytes.starts_with(&[0xFE, 0xFF]) {
+    let slice = if (from == encoding_rs::UTF_16LE && bytes.starts_with(&[0xFF, 0xFE]))
+        || (from == encoding_rs::UTF_16BE && bytes.starts_with(&[0xFE, 0xFF]))
+    {
         &bytes[2..]
     } else if from == encoding_rs::UTF_8 && bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
         &bytes[3..]
