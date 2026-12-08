@@ -49,7 +49,7 @@ enum GrepNextArg {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CmdRole {
     ExpectCmd { env_wrapper: bool },
-    Sed { need_script: bool, next_arg: SedNextArg, end_of_opts: bool },
+    Sed { need_script: bool, next_arg: SedNextArg, end_of_opts: bool, after_bare_i: bool },
     Awk { need_prog: bool, next_arg: AwkNextArg, end_of_opts: bool },
     Grep { need_pat: bool, next_arg: GrepNextArg, end_of_opts: bool },
     Other,
@@ -147,7 +147,7 @@ fn should_suppress_msys_path(state: &LexState, word_preview: Option<&str>) -> bo
     }
     let is_opt = word_preview.is_some_and(|w| w.starts_with('-') && w != "-" && w != "--");
     match state.role {
-        CmdRole::Sed { need_script, next_arg, end_of_opts } => {
+        CmdRole::Sed { need_script, next_arg, end_of_opts, .. } => {
             if next_arg == SedNextArg::Script {
                 true
             } else if next_arg == SedNextArg::File {
@@ -210,6 +210,7 @@ fn advance_lex_state(state: &mut LexState, raw_word: &str) {
                     need_script: true,
                     next_arg: SedNextArg::None,
                     end_of_opts: false,
+                    after_bare_i: false,
                 },
                 "awk" => CmdRole::Awk {
                     need_prog: true,
@@ -228,22 +229,27 @@ fn advance_lex_state(state: &mut LexState, raw_word: &str) {
             need_script,
             next_arg,
             end_of_opts,
+            after_bare_i,
         } => {
             if *next_arg == SedNextArg::Script {
                 *next_arg = SedNextArg::None;
                 *need_script = false;
+                *after_bare_i = false;
                 return;
             }
             if *next_arg == SedNextArg::File {
                 *next_arg = SedNextArg::None;
                 *need_script = false;
+                *after_bare_i = false;
                 return;
             }
             if !*end_of_opts && word == "--" {
                 *end_of_opts = true;
+                *after_bare_i = false;
                 return;
             }
             if !*end_of_opts && word.starts_with("--") {
+                *after_bare_i = false;
                 if word == "--expression" {
                     *next_arg = SedNextArg::Script;
                     *need_script = false;
@@ -254,10 +260,13 @@ fn advance_lex_state(state: &mut LexState, raw_word: &str) {
                     *need_script = false;
                 } else if word.starts_with("--file=") {
                     *need_script = false;
+                } else if word == "--in-place" {
+                    *after_bare_i = true;
                 }
                 return;
             }
             if !*end_of_opts && word.starts_with('-') && word.len() > 1 {
+                *after_bare_i = false;
                 let rest = &word[1..];
                 for (idx, ch) in rest.char_indices() {
                     if ch == 'e' {
@@ -273,10 +282,19 @@ fn advance_lex_state(state: &mut LexState, raw_word: &str) {
                         *need_script = false;
                         break;
                     } else if ch == 'i' {
+                        if idx + 1 == rest.len() {
+                            *after_bare_i = true;
+                        }
                         break;
                     }
                 }
                 return;
+            }
+            if *after_bare_i {
+                *after_bare_i = false;
+                if word.is_empty() || word.starts_with('.') {
+                    return;
+                }
             }
             *need_script = false;
         }
@@ -877,7 +895,7 @@ fn find_arith_close(cmd: &str, start: usize) -> Option<usize> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ArithTok {
-    Num(i64),
+    Num(u64),
     Ident(String),
     SubstPlaceholder,
     LParen,
@@ -907,6 +925,26 @@ enum ArithTok {
     Colon,
 }
 
+fn parse_unsigned_int_literal(s: &str) -> Result<u64, String> {
+    let map_err = |e: std::num::ParseIntError| {
+        if *e.kind() == std::num::IntErrorKind::PosOverflow {
+            format!("integer overflow `{s}`")
+        } else {
+            format!("invalid integer literal `{s}`")
+        }
+    };
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        if hex.is_empty() {
+            return Err(format!("invalid integer literal `{s}`"));
+        }
+        u64::from_str_radix(hex, 16).map_err(map_err)
+    } else if s.len() > 1 && s.starts_with('0') && s.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+        u64::from_str_radix(&s[1..], 8).map_err(map_err)
+    } else {
+        s.parse::<u64>().map_err(map_err)
+    }
+}
+
 fn parse_int_literal(s: &str) -> Result<i64, String> {
     let trimmed = s.trim();
     if trimmed.is_empty() {
@@ -919,17 +957,7 @@ fn parse_int_literal(s: &str) -> Result<i64, String> {
     } else {
         (false, trimmed)
     };
-    let mag: u64 = if let Some(hex) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
-        if hex.is_empty() {
-            return Err(format!("invalid integer literal `{s}`"));
-        }
-        u64::from_str_radix(hex, 16).map_err(|_| format!("invalid integer literal `{s}`"))?
-    } else if rest.len() > 1 && rest.starts_with('0') && rest.bytes().all(|b| matches!(b, b'0'..=b'7')) {
-        u64::from_str_radix(&rest[1..], 8).map_err(|_| format!("invalid integer literal `{s}`"))?
-    } else {
-        rest.parse::<u64>()
-            .map_err(|_| format!("invalid integer literal `{s}`"))?
-    };
+    let mag = parse_unsigned_int_literal(rest)?;
     if neg {
         if mag == (i64::MAX as u64) + 1 {
             Ok(i64::MIN)
@@ -1005,8 +1033,8 @@ fn tokenize_arith(expr: &str, allow_subst_placeholders: bool) -> Result<Vec<Arit
             while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }
-            let val = parse_int_literal(&expr[start..i])?;
-            toks.push(ArithTok::Num(val));
+            let mag = parse_unsigned_int_literal(&expr[start..i])?;
+            toks.push(ArithTok::Num(mag));
             continue;
         }
         if b.is_ascii_alphabetic() || b == b'_' {
@@ -1243,13 +1271,15 @@ impl<'a> ArithParser<'a> {
                         if rhs == 0 {
                             return Err("arithmetic division by zero".to_string());
                         }
-                        lhs.wrapping_div(rhs)
+                        lhs.checked_div(rhs)
+                            .ok_or_else(|| "integer overflow in division".to_string())?
                     }
                     ArithTok::Percent => {
                         if rhs == 0 {
                             return Err("arithmetic division by zero".to_string());
                         }
-                        lhs.wrapping_rem(rhs)
+                        lhs.checked_rem(rhs)
+                            .ok_or_else(|| "integer overflow in remainder".to_string())?
                     }
                     _ => unreachable!(),
                 };
@@ -1289,7 +1319,21 @@ impl<'a> ArithParser<'a> {
             }
             Some(ArithTok::Minus) => {
                 self.next();
-                Ok(self.parse_unary()?.wrapping_neg())
+                if matches!(self.peek(), Some(ArithTok::Num(mag)) if *mag == (i64::MAX as u64) + 1) {
+                    self.next();
+                    Ok(i64::MIN)
+                } else if matches!(
+                    self.toks.get(self.pos..self.pos + 3),
+                    Some([ArithTok::LParen, ArithTok::Num(mag), ArithTok::RParen])
+                        if *mag == (i64::MAX as u64) + 1
+                ) {
+                    self.pos += 3;
+                    Ok(i64::MIN)
+                } else {
+                    self.parse_unary()?
+                        .checked_neg()
+                        .ok_or_else(|| "integer overflow in unary negation".to_string())
+                }
             }
             Some(ArithTok::Bang) => {
                 self.next();
@@ -1307,7 +1351,9 @@ impl<'a> ArithParser<'a> {
 
     fn parse_primary(&mut self) -> Result<i64, String> {
         match self.next().cloned() {
-            Some(ArithTok::Num(n)) => Ok(n),
+            Some(ArithTok::Num(mag)) => {
+                i64::try_from(mag).map_err(|_| format!("integer overflow `{mag}`"))
+            }
             Some(ArithTok::SubstPlaceholder) => {
                 if self.syntax_only {
                     Ok(1)

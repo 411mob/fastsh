@@ -1330,6 +1330,7 @@ impl WcCounter {
 
     fn count_utf8_chunk(&mut self, mut chunk: &[u8]) {
         if self.utf8_tail_len > 0 {
+            let orig_tail_len = self.utf8_tail_len;
             let mut consumed = 0usize;
             while self.utf8_tail_len < 4 && consumed < chunk.len() {
                 self.utf8_tail[self.utf8_tail_len] = chunk[consumed];
@@ -1342,14 +1343,16 @@ impl WcCounter {
                         chunk = &chunk[consumed..];
                         break;
                     }
-                    Err(e) if e.error_len().is_some() => {
-                        // The pending tail bytes did not form a valid char with chunk[consumed-1].
-                        // Emit 1 replacement char for the tail and reprocess chunk from the start.
-                        self.counts.chars += 1;
-                        self.utf8_tail_len = 0;
-                        break;
-                    }
-                    Err(_) => {
+                    Err(e) => {
+                        if let Some(err_len) = e.error_len() {
+                            // Emit 1 replacement char for the invalid maximal subpart and
+                            // advance past any bytes of that subpart taken from `chunk`.
+                            self.counts.chars += 1;
+                            self.utf8_tail_len = 0;
+                            let advance = err_len.saturating_sub(orig_tail_len);
+                            chunk = &chunk[advance..];
+                            break;
+                        }
                         // Still incomplete UTF-8 prefix; keep reading bytes from chunk.
                     }
                 }

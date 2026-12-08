@@ -423,6 +423,10 @@ fn maybe_gc_web_cache(cache_dir: &Path, now_secs: u64, skip_key: Option<&str>) {
     }
 }
 
+fn is_cache_key_stem(stem: &str) -> bool {
+    stem.len() == 32 && stem.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 fn gc_web_cache_with_limits(
     cache_dir: &Path,
     now_secs: u64,
@@ -461,15 +465,20 @@ fn gc_web_cache_with_limits(
             .map(|d| d.as_secs())
             .unwrap_or(now_secs);
 
-        if name.ends_with(".cache") {
-            let key = name.trim_end_matches(".cache");
-            if skip_key != Some(key) {
+        if let Some(key) = name.strip_suffix(".cache") {
+            if is_cache_key_stem(key) && skip_key != Some(key) {
                 let _ = fs::remove_file(&path);
             }
             continue;
         }
-        if name.contains(".tmp.") {
-            if now_secs.saturating_sub(mtime_secs) > ttl_secs.min(3600) {
+        if let Some((base, _rest)) = name.split_once(".tmp.") {
+            let tmp_key = base
+                .strip_suffix(".txt")
+                .or_else(|| base.strip_suffix(".meta.json"))
+                .or_else(|| base.strip_suffix(".cache"));
+            if tmp_key.is_some_and(is_cache_key_stem)
+                && now_secs.saturating_sub(mtime_secs) > ttl_secs.min(3600)
+            {
                 let _ = fs::remove_file(&path);
             }
             continue;
@@ -482,7 +491,7 @@ fn gc_web_cache_with_limits(
         } else {
             continue;
         };
-        if key.is_empty() {
+        if !is_cache_key_stem(key) {
             continue;
         }
 
@@ -1046,7 +1055,10 @@ async fn fetch_url_internal(
                     let mut raw_text = String::from_utf8_lossy(&raw_bytes).into_owned();
                     let is_json_err = !looks_like_html(&raw_text)
                         && ((is_json_mime(&mime)
-                            && raw_text.trim_start().starts_with(['{', '[']))
+                            && raw_text
+                                .trim_start_matches('\u{FEFF}')
+                                .trim_start()
+                                .starts_with(['{', '[']))
                             || is_json_payload(&raw_text));
                     if is_json_err {
                         let original_bytes = raw_bytes.len();
@@ -1421,7 +1433,7 @@ fn is_json_mime(mime: &str) -> bool {
 }
 
 fn is_json_payload(s: &str) -> bool {
-    let trimmed = s.trim();
+    let trimmed = s.trim().trim_start_matches('\u{FEFF}').trim();
     if !(trimmed.starts_with('{') && trimmed.ends_with('}'))
         && !(trimmed.starts_with('[') && trimmed.ends_with(']'))
     {
@@ -1466,7 +1478,7 @@ fn is_html_mime(mime: &str) -> bool {
 }
 
 fn looks_like_html(text: &str) -> bool {
-    let trimmed = text.trim_start();
+    let trimmed = text.trim_start_matches('\u{FEFF}').trim_start();
     let head: String = trimmed.chars().take(64).collect();
     let lower = head.to_ascii_lowercase();
     lower.starts_with("<!doctype html") || lower.starts_with("<html")
@@ -3628,31 +3640,95 @@ mod tests {
         };
 
         let now = 2_000_000_000u64;
+        let expired_key = "00000000000000000000000000000001";
+        let legacy_key = "00000000000000000000000000000002";
+        let orphan_key = "00000000000000000000000000000003";
+        let fresh_oldest = "00000000000000000000000000000004";
+        let fresh_middle = "00000000000000000000000000000005";
+        let fresh_newest = "00000000000000000000000000000006";
+
         // 1. Expired entry (age 400s > ttl 300s) -> evicted
-        mk_entry("expired_key", "old body", 400, now);
+        mk_entry(expired_key, "old body", 400, now);
         // 2. Legacy .cache and orphan .txt (age 120s > 60s) -> evicted
-        let legacy = dir.join("legacy_key.cache");
+        let legacy = dir.join(format!("{legacy_key}.cache"));
         fs::write(&legacy, b"legacy").unwrap();
-        let orphan = dir.join("orphan_key.txt");
+        let orphan = dir.join(format!("{orphan_key}.txt"));
         fs::write(&orphan, b"orphan").unwrap();
         let old_t = UNIX_EPOCH + Duration::from_secs(now - 120);
         fs::File::options().write(true).open(&orphan).unwrap().set_modified(old_t).unwrap();
 
         // 3. Three fresh entries (~112B each = 336B total); max_total_bytes = 230B evicts oldest fresh entry first
-        mk_entry("fresh_oldest", &"A".repeat(90), 200, now);
-        mk_entry("fresh_middle", &"B".repeat(90), 100, now);
-        mk_entry("fresh_newest", &"C".repeat(90), 10, now);
+        mk_entry(fresh_oldest, &"A".repeat(90), 200, now);
+        mk_entry(fresh_middle, &"B".repeat(90), 100, now);
+        mk_entry(fresh_newest, &"C".repeat(90), 10, now);
 
-        gc_web_cache_with_limits(&dir, now, 300, 230, Some("fresh_newest"));
+        gc_web_cache_with_limits(&dir, now, 300, 230, Some(fresh_newest));
 
-        assert!(!dir.join("expired_key.txt").exists());
-        assert!(!dir.join("expired_key.meta.json").exists());
+        assert!(!dir.join(format!("{expired_key}.txt")).exists());
+        assert!(!dir.join(format!("{expired_key}.meta.json")).exists());
         assert!(!legacy.exists());
         assert!(!orphan.exists());
-        assert!(!dir.join("fresh_oldest.txt").exists());
-        assert!(!dir.join("fresh_oldest.meta.json").exists());
-        assert!(dir.join("fresh_middle.txt").exists());
-        assert!(dir.join("fresh_newest.txt").exists());
+        assert!(!dir.join(format!("{fresh_oldest}.txt")).exists());
+        assert!(!dir.join(format!("{fresh_oldest}.meta.json")).exists());
+        assert!(dir.join(format!("{fresh_middle}.txt")).exists());
+        assert!(dir.join(format!("{fresh_newest}.txt")).exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn web_cache_gc_preserves_unrelated_txt_and_meta_json() {
+        let dir = std::env::temp_dir().join(format!("fastsh_web_gc_unrelated_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let now = 2_000_000_000u64;
+        let old_t = UNIX_EPOCH + Duration::from_secs(now - 7200);
+
+        let notes = dir.join("notes.txt");
+        let unrelated_meta = dir.join("unrelated.meta.json");
+        let unrelated_cache = dir.join("my.cache");
+        let unrelated_tmp = dir.join("notes.cache.tmp.123");
+        fs::write(&notes, "important user notes".repeat(40)).unwrap();
+        fs::write(&unrelated_meta, r#"{"unrelated":true}"#.repeat(20)).unwrap();
+        fs::write(&unrelated_cache, b"keep-me").unwrap();
+        fs::write(&unrelated_tmp, b"keep-tmp").unwrap();
+        for p in [&notes, &unrelated_meta, &unrelated_cache, &unrelated_tmp] {
+            fs::File::options().write(true).open(p).unwrap().set_modified(old_t).unwrap();
+        }
+
+        // Also include an actual stale cache temp file and a valid cache pair exceeding byte cap
+        let stale_cache_tmp = dir.join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.cache.tmp.999");
+        fs::write(&stale_cache_tmp, b"stale").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&stale_cache_tmp)
+            .unwrap()
+            .set_modified(old_t)
+            .unwrap();
+
+        let k1 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let k2 = "cccccccccccccccccccccccccccccccc";
+        for (k, age) in [(k1, 50u64), (k2, 10u64)] {
+            let txt = dir.join(format!("{k}.txt"));
+            let meta = dir.join(format!("{k}.meta.json"));
+            fs::write(&txt, "X".repeat(100)).unwrap();
+            fs::write(&meta, r#"{"url":"https://x.test"}"#).unwrap();
+            let t = UNIX_EPOCH + Duration::from_secs(now - age);
+            fs::File::options().write(true).open(&txt).unwrap().set_modified(t).unwrap();
+            fs::File::options().write(true).open(&meta).unwrap().set_modified(t).unwrap();
+        }
+
+        // Run GC with tiny max_total_bytes=130 so byte-limit pass evicts k1 while preserving unrelated files
+        gc_web_cache_with_limits(&dir, now, 300, 130, Some(k2));
+
+        assert!(notes.exists(), "unrelated notes.txt must survive orphan & byte-limit GC");
+        assert!(unrelated_meta.exists(), "unrelated.meta.json must survive orphan & byte-limit GC");
+        assert!(unrelated_cache.exists(), "unrelated .cache file must survive GC");
+        assert!(unrelated_tmp.exists(), "unrelated .tmp. file must survive GC");
+        assert!(!stale_cache_tmp.exists(), "stale 32-hex cache.tmp file should be removed");
+        assert!(!dir.join(format!("{k1}.txt")).exists(), "oldest valid cache entry should be evicted by byte limit");
+        assert!(dir.join(format!("{k2}.txt")).exists(), "skipped newest valid cache entry should remain");
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -3703,6 +3779,14 @@ mod tests {
                         let body = r#"{"error":"internal_error","request_id":"req_99"}"#;
                         format!("HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
                     }
+                    "/api/bom403" => {
+                        let body = "\u{FEFF}{\"error\":\"forbidden\",\"captcha\":\"bom_test\"}";
+                        format!("HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                    }
+                    "/api/bom403-text" => {
+                        let body = "\u{FEFF}{\"error\":\"forbidden\",\"captcha\":\"bom_test\"}";
+                        format!("HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                    }
                     _ => {
                         let body = "<html><body>Just a moment... Checking your browser</body></html>";
                         format!("HTTP/1.1 403 Forbidden\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
@@ -3731,6 +3815,8 @@ mod tests {
             ("/api/403", "403", "repo:write"),
             ("/api/429", "429", "rate_limit_exceeded"),
             ("/api/500", "500", "req_99"),
+            ("/api/bom403", "403", "bom_test"),
+            ("/api/bom403-text", "403", "bom_test"),
         ] {
             let res = fetch_url(mk_opts(path)).await;
             assert_eq!(res.exit_code, 1, "{path} should exit 1, got {:?}", res);
@@ -3738,6 +3824,15 @@ mod tests {
             assert!(!res.stdout.contains("use a real browser"), "{path} misclassified as bot-wall");
             assert!(res.stderr.contains(code_str), "{path} stderr missing status: {}", res.stderr);
         }
+
+        assert!(
+            !looks_like_js_or_bot_wall(
+                StatusCode::FORBIDDEN,
+                "\u{FEFF}{\"error\":\"forbidden\",\"captcha\":\"bom_test\"}",
+                "\u{FEFF}{\"error\":\"forbidden\",\"captcha\":\"bom_test\"}"
+            ),
+            "BOM-prefixed JSON payload must not be misclassified as bot-wall"
+        );
 
         // HTML 403 bot wall still returns exit_code 2
         let bot = fetch_url(mk_opts("/bot/403")).await;

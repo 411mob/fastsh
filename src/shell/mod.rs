@@ -2654,4 +2654,140 @@ mod tests {
         workspace_cache::global().unwatch_root(&base);
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[tokio::test]
+    async fn track1_repairs_sed_i_arith_min_bracket_optout_and_wc_split_utf8() {
+        // 1. `sed -i '' /a/d file` must not mangle `/a/d` into `A:/d`
+        assert_eq!(
+            preprocess_command("sed -i '' /a/d /f/file.txt"),
+            "sed -i '' /a/d F:/file.txt"
+        );
+        assert_eq!(
+            preprocess_command("sed -i.bak /a/d /f/file.txt"),
+            "sed -i.bak /a/d F:/file.txt"
+        );
+        assert_eq!(
+            preprocess_command("sed -i '' -e /a/d /f/file.txt"),
+            "sed -i '' -e /a/d F:/file.txt"
+        );
+        assert_eq!(
+            preprocess_command("sed -i .bak /a/d /f/file.txt"),
+            "sed -i .bak /a/d F:/file.txt"
+        );
+        assert_eq!(
+            preprocess_command("sed -i /a/d /f/file.txt"),
+            "sed -i /a/d F:/file.txt"
+        );
+
+        let base = std::env::temp_dir().join(format!("fastsh_t1_repairs_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let cwd = base.to_string_lossy().into_owned();
+
+        fs::write(base.join("s1.txt"), "a\nb\n").unwrap();
+        let r_sed1 = run_command("sed -i '' /a/d s1.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_sed1.exit_code, 0, "stderr: {}", r_sed1.stderr);
+        assert_eq!(fs::read_to_string(base.join("s1.txt")).unwrap(), "b\n");
+
+        fs::write(base.join("s2.txt"), "a\nb\n").unwrap();
+        let r_sed2 = run_command("sed -i.bak /a/d s2.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_sed2.exit_code, 0, "stderr: {}", r_sed2.stderr);
+        assert_eq!(fs::read_to_string(base.join("s2.txt")).unwrap(), "b\n");
+        assert_eq!(fs::read_to_string(base.join("s2.txt.bak")).unwrap(), "a\nb\n");
+
+        fs::write(base.join("s3.txt"), "a\nb\n").unwrap();
+        let r_sed3 = run_command("sed -i '' -e /a/d s3.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_sed3.exit_code, 0, "stderr: {}", r_sed3.stderr);
+        assert_eq!(fs::read_to_string(base.join("s3.txt")).unwrap(), "b\n");
+
+        // 2. `$(( -9223372036854775808 ))` (`i64::MIN`) evaluates cleanly; overflows fail cleanly
+        for cmd in [
+            "echo $(( -9223372036854775808 ))",
+            "echo $(( -(9223372036854775808) ))",
+            "echo $(( -0x8000000000000000 ))",
+        ] {
+            let out = run_command(cmd, Some(&cwd), None).await.unwrap();
+            assert_eq!(out.exit_code, 0, "{cmd}: {}", out.stderr);
+            assert_eq!(out.stdout.trim(), "-9223372036854775808", "{cmd}");
+        }
+
+        for bad_compile in [
+            "echo $(( +9223372036854775808 ))",
+            "echo $(( -(-9223372036854775808) ))",
+            "echo $(( -9223372036854775808 / -1 ))",
+        ] {
+            let err = run_command(bad_compile, Some(&cwd), None).await.unwrap_err();
+            assert!(
+                err.to_string().contains("shell parse error"),
+                "{bad_compile}: {err}"
+            );
+        }
+
+        for bad_runtime in [
+            "x=-9223372036854775808; echo $(( -x ))",
+            "x=-1; echo $(( -9223372036854775808 / x ))",
+        ] {
+            let out = run_command(bad_runtime, Some(&cwd), None).await.unwrap();
+            assert_ne!(out.exit_code, 0, "{bad_runtime}");
+            assert!(
+                out.stderr.contains("arithmetic error"),
+                "{bad_runtime}: {}",
+                out.stderr
+            );
+        }
+
+        // 3. `FASTSH_NO_BUILTIN=1` must not disable `[` (or `test` under `--root`)
+        let r_bracket = run_command("FASTSH_NO_BUILTIN=1 [ -d . ] && echo yes", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_bracket.exit_code, 0, "stderr: {}", r_bracket.stderr);
+        assert_eq!(r_bracket.stdout.trim(), "yes");
+
+        let r_bracket_root = run_command_with_root(
+            "FASTSH_NO_BUILTIN=1 [ -d . ] && FASTSH_NO_BUILTIN=1 test -d . && echo yes",
+            Some(&cwd),
+            None,
+            Some(&base),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_bracket_root.exit_code, 0, "stderr: {}", r_bracket_root.stderr);
+        assert_eq!(r_bracket_root.stdout.trim(), "yes");
+
+        // 4. `wc -m` across 64 KiB boundary must not double-count split invalid UTF-8
+        let mut split_bad = vec![b'a'; 65_534];
+        split_bad.extend_from_slice(b"\xf0\x9f\x80\x41");
+        fs::write(base.join("split_bad_utf8.bin"), &split_bad).unwrap();
+        let r_wc_split = run_command("wc -m split_bad_utf8.bin", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_wc_split.exit_code, 0, "stderr: {}", r_wc_split.stderr);
+        assert!(
+            r_wc_split.stdout.trim().starts_with("65536 "),
+            "{}",
+            r_wc_split.stdout
+        );
+
+        let mut single_bad = vec![b'a'; 10];
+        single_bad.extend_from_slice(b"\xf0\x9f\x80\x41");
+        fs::write(base.join("single_bad_utf8.bin"), &single_bad).unwrap();
+        let r_wc_single = run_command("wc -m single_bad_utf8.bin", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_wc_single.exit_code, 0, "stderr: {}", r_wc_single.stderr);
+        assert!(
+            r_wc_single.stdout.trim().starts_with("12 "),
+            "{}",
+            r_wc_single.stdout
+        );
+
+        workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
 }

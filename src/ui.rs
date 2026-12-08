@@ -177,9 +177,11 @@ fn read_events_cached(path: &Path, cache: &Mutex<LedgerCache>) -> Arc<Vec<metric
     let Ok(mut file) = fs::File::open(path) else {
         return guard.events.clone();
     };
+    let mut actual_start = if can_tail { start_offset } else { 0 };
     if start_offset > 0 && file.seek(SeekFrom::Start(start_offset)).is_err() {
         guard.events = Arc::new(Vec::new());
         guard.parsed_offset = 0;
+        actual_start = 0;
         if file.seek(SeekFrom::Start(0)).is_err() {
             return guard.events.clone();
         }
@@ -189,8 +191,6 @@ fn read_events_cached(path: &Path, cache: &Mutex<LedgerCache>) -> Arc<Vec<metric
     if file.read_to_end(&mut tail_buf).is_err() {
         return guard.events.clone();
     }
-
-    let actual_start = if can_tail { start_offset } else { 0 };
     if let Some(last_nl) = tail_buf.iter().rposition(|&b| b == b'\n') {
         let complete = &tail_buf[..=last_nl];
         let trailing = &tail_buf[last_nl + 1..];

@@ -2961,6 +2961,8 @@
     }
   }
 
+  let goodbyeSent = false;
+
   function wireEvents() {
     document.querySelectorAll(".win-btn").forEach(btn => {
       btn.addEventListener("click", () => setWindow(btn.dataset.win));
@@ -3221,7 +3223,6 @@
       if (st.tab === "activity" && st.snap) drawTimeline();
     });
 
-    let goodbyeSent = false;
     function sendGoodbye() {
       if (goodbyeSent || st.pollingPaused) return;
       goodbyeSent = true;

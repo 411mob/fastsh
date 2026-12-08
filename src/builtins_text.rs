@@ -1654,19 +1654,7 @@ pub(crate) fn run_printf_sync(args: &[String]) -> (i32, String, String) {
     if args.is_empty() {
         return (0, String::new(), String::new());
     }
-    let parsed = match PosixArgParser::parse(
-        "printf",
-        PRINTF_SPECS,
-        args,
-        ParseOptions {
-            stop_at_first_positional: true,
-            ..Default::default()
-        },
-    ) {
-        Ok(p) => p,
-        Err(e) => return (1, String::new(), format!("{e}\n")),
-    };
-    if parsed.has("help") {
+    if args[0] == "--help" || (args.len() == 1 && args[0] == "-h") {
         return (
             0,
             PosixArgParser::format_usage(
@@ -1678,11 +1666,11 @@ pub(crate) fn run_printf_sync(args: &[String]) -> (i32, String, String) {
             String::new(),
         );
     }
-    let pos = parsed.into_positionals();
-    if pos.is_empty() {
+    let slice = if args[0] == "--" { &args[1..] } else { args };
+    if slice.is_empty() {
         return (0, String::new(), String::new());
     }
-    let formatted = format_printf(&pos[0], &pos[1..]);
+    let formatted = format_printf(&slice[0], &slice[1..]);
     (0, formatted, String::new())
 }
 
@@ -1915,38 +1903,62 @@ fn format_printf_inner(fmt: &str, args: &[String], unescape_fmt: bool, repeat_fm
                 if left_align {
                     zero_pad = false;
                 }
-                let mut width_str = String::new();
-                while let Some(&c) = chars.peek() {
-                    if c.is_ascii_digit() {
-                        width_str.push(c);
-                        chars.next();
-                    } else {
-                        break;
-                    }
-                }
-                let width: usize = if width_str.is_empty() {
-                    0
-                } else {
-                    width_str.parse::<usize>().unwrap_or(MAX_FMT_WIDTH).min(MAX_FMT_WIDTH)
-                };
-                let mut prec: Option<usize> = None;
-                if chars.peek() == Some(&'.') {
+                let width: usize = if chars.peek() == Some(&'*') {
                     chars.next();
-                    let mut prec_str = String::new();
+                    let w_arg = args.get(arg_idx).map(String::as_str).unwrap_or("0");
+                    arg_idx += 1;
+                    let w_val = parse_printf_i64(w_arg);
+                    if w_val < 0 {
+                        left_align = true;
+                        zero_pad = false;
+                        w_val.unsigned_abs().min(MAX_FMT_WIDTH as u64) as usize
+                    } else {
+                        (w_val as u64).min(MAX_FMT_WIDTH as u64) as usize
+                    }
+                } else {
+                    let mut width_str = String::new();
                     while let Some(&c) = chars.peek() {
                         if c.is_ascii_digit() {
-                            prec_str.push(c);
+                            width_str.push(c);
                             chars.next();
                         } else {
                             break;
                         }
                     }
-                    let parsed_prec = if prec_str.is_empty() {
+                    if width_str.is_empty() {
                         0
                     } else {
-                        prec_str.parse::<usize>().unwrap_or(MAX_FMT_WIDTH).min(MAX_FMT_WIDTH)
-                    };
-                    prec = Some(parsed_prec);
+                        width_str.parse::<usize>().unwrap_or(MAX_FMT_WIDTH).min(MAX_FMT_WIDTH)
+                    }
+                };
+                let mut prec: Option<usize> = None;
+                if chars.peek() == Some(&'.') {
+                    chars.next();
+                    if chars.peek() == Some(&'*') {
+                        chars.next();
+                        let p_arg = args.get(arg_idx).map(String::as_str).unwrap_or("0");
+                        arg_idx += 1;
+                        let p_val = parse_printf_i64(p_arg);
+                        if p_val >= 0 {
+                            prec = Some((p_val as u64).min(MAX_FMT_WIDTH as u64) as usize);
+                        }
+                    } else {
+                        let mut prec_str = String::new();
+                        while let Some(&c) = chars.peek() {
+                            if c.is_ascii_digit() {
+                                prec_str.push(c);
+                                chars.next();
+                            } else {
+                                break;
+                            }
+                        }
+                        let parsed_prec = if prec_str.is_empty() {
+                            0
+                        } else {
+                            prec_str.parse::<usize>().unwrap_or(MAX_FMT_WIDTH).min(MAX_FMT_WIDTH)
+                        };
+                        prec = Some(parsed_prec);
+                    }
                 }
                 // Optional length modifiers like l/ll/h
                 while let Some(&c) = chars.peek() {
@@ -5495,5 +5507,41 @@ mod tests {
 
         workspace_cache::global().unwatch_root(&repo);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn printf_leading_dash_formats_double_dash_help_and_star_width() {
+        for (cmd, expected) in [
+            ("printf '-%s' ok", "-ok"),
+            ("printf '-hello'", "-hello"),
+            ("printf -- '-%s' ok", "-ok"),
+            ("printf -- '-h'", "-h"),
+            ("printf '-h %s' x", "-h x"),
+            ("printf --", ""),
+            ("printf '%*s' 4 a", "   a"),
+            ("printf '%*s' -4 a", "a   "),
+            ("printf '%.*s' 3 hello", "hel"),
+            ("printf '%*.*f' 8 2 3.14159", "    3.14"),
+        ] {
+            let r = crate::shell::run_command(cmd, None, None).await.unwrap();
+            assert_eq!(r.exit_code, 0, "cmd={cmd} stderr={}", r.stderr);
+            assert_eq!(r.stdout, expected, "cmd={cmd}");
+            assert!(r.stderr.is_empty(), "cmd={cmd} stderr={}", r.stderr);
+        }
+
+        for help_cmd in ["printf --help", "printf -h"] {
+            let r = crate::shell::run_command(help_cmd, None, None).await.unwrap();
+            assert_eq!(r.exit_code, 0, "cmd={help_cmd} stderr={}", r.stderr);
+            assert!(r.stdout.starts_with("usage: "), "cmd={help_cmd} out={}", r.stdout);
+            assert!(r.stderr.is_empty(), "cmd={help_cmd} stderr={}", r.stderr);
+        }
+
+        let clamped_w = format_printf("%*s", &["999999999".into(), "x".into()]);
+        assert_eq!(clamped_w.len(), MAX_FMT_WIDTH);
+        assert!(clamped_w.ends_with('x'));
+
+        let clamped_p = format_printf("%.*f", &["999999999".into(), "1.5".into()]);
+        assert!(clamped_p.len() <= MAX_FMT_WIDTH + 16);
+        assert!(clamped_p.starts_with("1.500"));
     }
 }
