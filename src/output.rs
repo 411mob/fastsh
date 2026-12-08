@@ -137,6 +137,7 @@ pub(crate) fn is_passing_test_line(trimmed: &str) -> bool {
             || trimmed.starts_with("PASS ")
             || trimmed.starts_with("PASSED ")
             || trimmed.ends_with(" PASSED")
+            || (trimmed.contains(" PASSED [") && trimmed.ends_with("%]"))
             || trimmed.starts_with("--- PASS")
             || (trimmed.starts_with("ok  ") && trimmed.contains('\t'))
             || trimmed.starts_with("✓ "))
@@ -830,10 +831,14 @@ mod tests {
         }
         lines.push("FAILED tests/test_mod0.py::test_case_0 - AssertionError: expected 200, got 500".to_string());
         for i in 400..800 {
-            lines.push(format!("PASSED tests/test_mod{}.py::test_case_{i}", i % 40));
+            lines.push(format!("tests/test_mod{}.py::test_case_{i} PASSED [ 50%]", i % 40));
         }
         let folded = fold_compact(&lines.join("\n"));
-        assert!(folded.contains("folded 400 passing test lines"), "{folded}");
+        assert_eq!(
+            folded.matches("folded 400 passing test lines").count(),
+            2,
+            "{folded}"
+        );
         assert!(folded.contains("FAILED tests/test_mod0.py::test_case_0"), "{folded}");
         assert!(folded.len() < 800, "pytest log should fold to a few lines, got {}", folded.len());
     }

@@ -3458,7 +3458,7 @@ pub(crate) fn run_awk_sync(
                             } else if k == "OFS" {
                                 vm.ofs = val.to_string();
                             }
-                            vm.vars.insert(k.to_string(), val.to_string());
+                            vm.set_var(k.to_string(), val.to_string());
                         }
                     }
                 }
@@ -3473,7 +3473,7 @@ pub(crate) fn run_awk_sync(
                         } else if k == "OFS" {
                             vm.ofs = val.to_string();
                         }
-                        vm.vars.insert(k.to_string(), val.to_string());
+                        vm.set_var(k.to_string(), val.to_string());
                     }
                 }
                 s if s.starts_with('-') && s.len() > 1 => {
@@ -3638,5 +3638,11 @@ mod tests {
         .unwrap();
         assert_eq!(res.exit_code, 0, "stderr: {}", res.stderr);
         assert_eq!(res.stdout.trim(), "a|b|c|2");
+
+        let pinned_res = crate::shell::run_command("awk -v NR=5 'BEGIN { print NR }'", None, None)
+            .await
+            .unwrap();
+        assert_eq!(pinned_res.exit_code, 0, "stderr: {}", pinned_res.stderr);
+        assert_eq!(pinned_res.stdout, "5\n");
     }
 }

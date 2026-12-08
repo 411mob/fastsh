@@ -41,6 +41,10 @@ Get-FileHash .\fastsh-windows-x86_64.exe -Algorithm SHA256
 cargo test --locked; cargo build --release --locked
 ```
 
+### Antivirus / Behavioral Heuristics (False Positives)
+
+Static VirusTotal scans on release binaries are clean (`0/69` on `v1.1.0`), but some Windows behavioral monitors (such as Huorong Security reporting `ADV.Trojan.GenInjector`) can heuristically flag unsigned executables that launch child processes suspended (`CREATE_SUSPENDED`), attach them to a Win32 Job Object (`KILL_ON_JOB_CLOSE`), and inspect surviving child PIDs during cleanup (`src/runner_win.rs`). If your AV flags a release binary, verify its `SHA256SUMS.txt` digest or compile from source with `cargo build --release --locked`, and optionally submit the false positive to your AV vendor (e.g., the Huorong FP forum).
+
 ---
 
 ## Reporting a Vulnerability

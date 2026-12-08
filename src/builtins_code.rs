@@ -8,7 +8,6 @@ use futures::future::LocalBoxFuture;
 use futures::FutureExt;
 use grep_matcher::Matcher;
 use grep_regex::RegexMatcherBuilder;
-use ignore::WalkBuilder;
 use serde_json::{Map, Number, Value};
 
 use crate::shell::{arg_strings, format_path_display, check_path_within_root_access, ExecCtx, PathAccess};
@@ -1384,9 +1383,15 @@ pub(crate) fn run_outline_sync(
                     files.push((e.abs_path.clone(), true));
                 }
             } else {
-                let ticket = cache.begin_watched_walk(&full);
+                let ticket = if ctx.root.is_none() {
+                    cache.begin_watched_walk(&full)
+                } else {
+                    None
+                };
                 let mut tree_entries = Vec::new();
-                for e in WalkBuilder::new(&full).require_git(false).threads(4).build().flatten() {
+                let roots = [full.clone()];
+                let apply_default_noise = !crate::shell::root_has_gitignore(&roots);
+                for e in crate::shell::build_walk(&roots, true, false, false, None, apply_default_noise, 4).build().flatten() {
                     let (ft, depth) = (e.file_type(), e.depth());
                     let (is_f, is_d, is_l) = (ft.is_some_and(|t| t.is_file()), ft.is_some_and(|t| t.is_dir()), ft.is_some_and(|t| t.is_symlink()));
                     let p = e.into_path();
