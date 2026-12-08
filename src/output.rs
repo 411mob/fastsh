@@ -1,6 +1,8 @@
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::digest::{self, JumpHint};
 use crate::shell::{BatchJob, BatchOutput, RunOutput, SourceRef};
@@ -10,6 +12,8 @@ pub const DEFAULT_RUN_MAX_OUTPUT_BYTES: usize = 16_384;
 pub const DEFAULT_BATCH_MAX_OUTPUT_BYTES: usize = 8_800;
 const MAX_CMD_HEADER_CHARS: usize = 72;
 const COMPACT_CMD_HEADER_CHARS: usize = 28;
+const OVERFLOW_RETENTION_SECS: u64 = 6 * 3600;
+const OVERFLOW_MAX_FILES: usize = 256;
 
 static OVERFLOW_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -20,15 +24,85 @@ pub fn configured_max_output_bytes(default_bytes: usize) -> usize {
         .unwrap_or(default_bytes)
 }
 
+fn gc_overflow_files_in_dir(dir: &std::path::Path, max_age_secs: u64, max_files: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    let max_age = Duration::from_secs(max_age_secs);
+    let mut kept: Vec<(SystemTime, PathBuf)> = Vec::new();
+
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with("fastsh-out-") || !name_str.ends_with(".txt") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+        let expired = now
+            .duration_since(modified)
+            .is_ok_and(|age| age > max_age);
+        if expired {
+            let _ = std::fs::remove_file(&path);
+        } else {
+            kept.push((modified, path));
+        }
+    }
+
+    if kept.len() > max_files {
+        kept.sort_by_key(|(mtime, _)| *mtime);
+        let excess = kept.len() - max_files;
+        for (_, path) in kept.into_iter().take(excess) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 pub fn save_overflow_file(text: &str) -> Result<PathBuf, std::io::Error> {
+    let temp_dir = std::env::temp_dir();
+    let pid = std::process::id();
     let ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis();
-    let seq = OVERFLOW_SEQ.fetch_add(1, Ordering::Relaxed);
-    let save_path = std::env::temp_dir().join(format!("fastsh-out-{ms}-{seq}.txt"));
-    std::fs::write(&save_path, text.as_bytes())?;
-    Ok(save_path)
+
+    let peek = OVERFLOW_SEQ.load(Ordering::Relaxed);
+    if peek == 1 || peek.is_multiple_of(32) {
+        gc_overflow_files_in_dir(&temp_dir, OVERFLOW_RETENTION_SECS, OVERFLOW_MAX_FILES);
+    }
+
+    let mut last_err = None;
+    for _ in 0..8 {
+        let seq = OVERFLOW_SEQ.fetch_add(1, Ordering::Relaxed);
+        let save_path = temp_dir.join(format!("fastsh-out-{pid}-{ms}-{seq}.txt"));
+        match OpenOptions::new().write(true).create_new(true).open(&save_path) {
+            Ok(mut f) => {
+                f.write_all(text.as_bytes())?;
+                f.flush()?;
+                return Ok(save_path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(e);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to create unique overflow file",
+        )
+    }))
 }
 
 /// Strips ANSI/VT CSI and OSC escape sequences while preserving plain UTF-8 text.
@@ -114,12 +188,53 @@ pub(crate) enum SignalLevel {
     Error,
 }
 
-fn contains_keyword_outside_zero_count(lower: &str, kw: &str) -> bool {
-    let bytes = lower.as_bytes();
+fn is_ident_word_boundary(raw_bytes: &[u8], lower_bytes: &[u8], pos: usize, end: usize) -> bool {
+    let left_ok = pos == 0
+        || (!lower_bytes[pos - 1].is_ascii_alphanumeric() && lower_bytes[pos - 1] != b'_')
+        || (raw_bytes[pos].is_ascii_uppercase() && raw_bytes[pos - 1].is_ascii_lowercase());
+    let right_ok = end >= lower_bytes.len()
+        || (!lower_bytes[end].is_ascii_alphanumeric() && lower_bytes[end] != b'_');
+    left_ok && right_ok
+}
+
+fn has_signal_word(trimmed: &str, lower: &str, kw: &str, suffixes: &[&str]) -> bool {
+    let raw_bytes = trimmed.as_bytes();
+    let lower_bytes = lower.as_bytes();
+    if raw_bytes.len() != lower_bytes.len() {
+        return lower.contains(kw);
+    }
     let mut start = 0usize;
     while let Some(rel) = lower[start..].find(kw) {
         let pos = start + rel;
-        let after = pos + kw.len();
+        let base_end = pos + kw.len();
+        for suf in suffixes {
+            if lower[base_end..].starts_with(suf) {
+                let end = base_end + suf.len();
+                if is_ident_word_boundary(raw_bytes, lower_bytes, pos, end) {
+                    return true;
+                }
+            }
+        }
+        start = pos + 1;
+    }
+    false
+}
+
+fn contains_keyword_outside_zero_count(trimmed: &str, lower: &str, kw: &str, allow_plural_s: bool) -> bool {
+    let raw_bytes = trimmed.as_bytes();
+    let bytes = lower.as_bytes();
+    let same_len = raw_bytes.len() == bytes.len();
+    let mut start = 0usize;
+    while let Some(rel) = lower[start..].find(kw) {
+        let pos = start + rel;
+        let mut after = pos + kw.len();
+        if allow_plural_s && bytes.get(after) == Some(&b's') {
+            after += 1;
+        }
+        if same_len && !is_ident_word_boundary(raw_bytes, bytes, pos, after) {
+            start = pos + 1;
+            continue;
+        }
 
         // Ignore `<standalone '0'> <kw>` (e.g. "0 failed", "0 errors") while keeping "10 failed".
         let mut preceded_by_zero = false;
@@ -136,7 +251,7 @@ fn contains_keyword_outside_zero_count(lower: &str, kw: &str) -> bool {
 
         // Ignore `<kw>[s][:|=] <standalone '0'>` (e.g. "Errors: 0", "failed: 0").
         let mut followed_by_zero = false;
-        let mut q = after;
+        let mut q = pos + kw.len();
         if q < bytes.len() && bytes[q] == b's' {
             q += 1;
         }
@@ -197,9 +312,9 @@ fn is_build_chatter_shape(trimmed: &str, lower: &str) -> bool {
     prefix_match
         && !lower.contains("error:")
         && !lower.contains("error[")
-        && !contains_keyword_outside_zero_count(lower, "failed")
-        && !lower.contains("fatal")
-        && !lower.contains("panic")
+        && !contains_keyword_outside_zero_count(trimmed, lower, "failed", false)
+        && !has_signal_word(trimmed, lower, "fatal", &[""])
+        && !has_signal_word(trimmed, lower, "panic", &["", "s", "ked", "king"])
         && !lower.contains("warning:")
 }
 
@@ -213,11 +328,11 @@ fn is_passing_test_shape(trimmed: &str, lower: &str) -> bool {
         || (trimmed.starts_with("ok  ") && trimmed.contains('\t'))
         || trimmed.starts_with("✓ ");
     pass_shape
-        && !contains_keyword_outside_zero_count(lower, "failed")
-        && !lower.contains("panic")
+        && !contains_keyword_outside_zero_count(trimmed, lower, "failed", false)
+        && !has_signal_word(trimmed, lower, "panic", &["", "s", "ked", "king"])
         && !lower.contains("error:")
-        && !lower.contains("traceback")
-        && !lower.contains("assertion")
+        && !has_signal_word(trimmed, lower, "traceback", &[""])
+        && !has_signal_word(trimmed, lower, "assertion", &["", "s"])
 }
 
 pub(crate) fn classify_signal_line(trimmed: &str) -> SignalLevel {
@@ -232,7 +347,12 @@ pub(crate) fn classify_signal_line(trimmed: &str) -> SignalLevel {
     let starts_hard = lower.starts_with("error")
         || lower.starts_with("fatal")
         || lower.starts_with("panic")
-        || lower.starts_with("fail");
+        || lower.starts_with("fail")
+        || trimmed.starts_with("--- FAIL:")
+        || trimmed.starts_with("--- FAIL ")
+        || trimmed.starts_with("● ")
+        || trimmed.starts_with("× ")
+        || trimmed.starts_with("✕ ");
     let explicit_warning_prefix = !starts_hard
         && !lower.contains("fatal error")
         && !lower.contains(": error:")
@@ -259,22 +379,22 @@ pub(crate) fn classify_signal_line(trimmed: &str) -> SignalLevel {
         && !lower.contains("exit status 0")
         && !lower.contains("exit status: 0");
 
-    let is_hard = contains_keyword_outside_zero_count(&lower, "error")
-        || contains_keyword_outside_zero_count(&lower, "failed")
-        || contains_keyword_outside_zero_count(&lower, "failure")
-        || lower.contains("panic")
-        || lower.contains("traceback")
-        || lower.contains("assertion")
-        || lower.contains("exception")
-        || lower.contains("fatal")
+    let is_hard = contains_keyword_outside_zero_count(trimmed, &lower, "error", true)
+        || contains_keyword_outside_zero_count(trimmed, &lower, "failed", false)
+        || contains_keyword_outside_zero_count(trimmed, &lower, "failure", true)
+        || has_signal_word(trimmed, &lower, "panic", &["", "s", "ked", "king"])
+        || has_signal_word(trimmed, &lower, "traceback", &[""])
+        || has_signal_word(trimmed, &lower, "assertion", &["", "s"])
+        || has_signal_word(trimmed, &lower, "exception", &["", "s"])
+        || has_signal_word(trimmed, &lower, "fatal", &[""])
         || lower.contains("caused by:")
-        || lower.contains("segfault")
+        || has_signal_word(trimmed, &lower, "segfault", &["", "ed"])
         || lower.contains("segmentation fault")
         || lower.contains("core dumped")
         || lower.contains("stack overflow")
         || lower.contains("out of memory")
-        || lower.contains("unhandled")
-        || lower.contains("aborted")
+        || has_signal_word(trimmed, &lower, "unhandled", &[""])
+        || has_signal_word(trimmed, &lower, "aborted", &[""])
         || lower.contains("abort trap")
         || lower.contains("undefined reference")
         || lower.contains("unresolved external")
@@ -282,8 +402,15 @@ pub(crate) fn classify_signal_line(trimmed: &str) -> SignalLevel {
         || lower.contains("no such file")
         || lower.contains("permission denied")
         || lower.contains("command not found")
+        || lower == "fail"
         || lower.starts_with("fail ")
         || lower.starts_with("fail:")
+        || lower.starts_with("fail\t")
+        || trimmed.starts_with("--- FAIL:")
+        || trimmed.starts_with("--- FAIL ")
+        || trimmed.starts_with("● ")
+        || trimmed.starts_with("× ")
+        || trimmed.starts_with("✕ ")
         || lower.starts_with("err:")
         || lower.starts_with("err ")
         || lower.starts_with("[err]")
@@ -332,6 +459,15 @@ pub(crate) fn is_structured_error_line(trimmed: &str) -> bool {
         || lower.starts_with("thread '")
         || lower.starts_with("failed ")
         || lower.starts_with("failed:")
+        || lower == "fail"
+        || lower.starts_with("fail ")
+        || lower.starts_with("fail:")
+        || lower.starts_with("fail\t")
+        || trimmed.starts_with("--- FAIL:")
+        || trimmed.starts_with("--- FAIL ")
+        || trimmed.starts_with("● ")
+        || trimmed.starts_with("× ")
+        || trimmed.starts_with("✕ ")
         || lower.starts_with("panic:")
         || lower.starts_with("panicked at")
         || lower.starts_with("caused by:")
@@ -462,6 +598,42 @@ pub(crate) fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
     idx
 }
 
+fn balance_head_tail_fences(text: &str, head_end: usize, tail_start: usize) -> (String, String) {
+    let head_raw = text[..head_end].trim_end_matches('\n');
+    let mut head_ft = digest::FenceTracker::default();
+    for line in head_raw.lines() {
+        head_ft.feed_line(line);
+    }
+    let head = if let Some(close) = head_ft.closing_fence() {
+        format!("{head_raw}\n{close}")
+    } else {
+        head_raw.to_string()
+    };
+
+    let tail_raw = text[tail_start..].trim_start_matches('\n');
+    if tail_raw.is_empty() {
+        return (head, String::new());
+    }
+    let mut pre_tail_ft = digest::FenceTracker::default();
+    for line in text[..tail_start].lines() {
+        pre_tail_ft.feed_line(line);
+    }
+    let mut tail = if let Some(open) = pre_tail_ft.closing_fence() {
+        format!("{open}\n{tail_raw}")
+    } else {
+        tail_raw.to_string()
+    };
+    let mut tail_ft = digest::FenceTracker::default();
+    for line in tail.lines() {
+        tail_ft.feed_line(line);
+    }
+    if let Some(close) = tail_ft.closing_fence() {
+        tail.push('\n');
+        tail.push_str(&close);
+    }
+    (head, tail)
+}
+
 /// Strictly truncates UTF-8 `text` keeping head and tail so the returned string is NEVER longer
 /// than `max_bytes` (when `max_bytes > 0`).
 pub(crate) fn truncate_head_tail_strict(text: &str, max_bytes: usize, note: &str) -> String {
@@ -474,35 +646,41 @@ pub(crate) fn truncate_head_tail_strict(text: &str, max_bytes: usize, note: &str
         "\n\n... [output capped: {total} bytes total, {total} bytes omitted; {note}] ...\n\n"
     );
     if max_bytes > probe_marker.len() + 32 {
-        let body_budget = max_bytes - probe_marker.len();
-        let head_target = body_budget / 2;
-        let tail_target = body_budget - head_target;
-
-        let mut head_end = floor_char_boundary(text, head_target);
-        if let Some(nl) = text[..head_end].rfind('\n') {
-            if nl > head_end / 3 {
-                head_end = nl + 1;
+        let mut reserve = 0usize;
+        for _ in 0..3 {
+            let body_budget = max_bytes.saturating_sub(probe_marker.len() + reserve);
+            if body_budget < 24 {
+                break;
             }
-        }
+            let head_target = body_budget / 2;
+            let tail_target = body_budget - head_target;
 
-        let raw_tail_start = total.saturating_sub(tail_target);
-        let mut tail_start = ceil_char_boundary(text, raw_tail_start.max(head_end));
-        if let Some(nl) = text[tail_start..].find('\n') {
-            if tail_start + nl + 1 < total {
-                tail_start += nl + 1;
+            let mut head_end = floor_char_boundary(text, head_target);
+            if let Some(nl) = text[..head_end].rfind('\n') {
+                if nl > head_end / 3 {
+                    head_end = nl + 1;
+                }
             }
-        }
 
-        let head = text[..head_end].trim_end_matches('\n');
-        let tail = text[tail_start..].trim_start_matches('\n');
-        let omitted = total.saturating_sub(head.len() + tail.len());
-        let candidate = if tail.is_empty() {
-            format!("{head}\n\n... [output capped: {total} bytes total, {omitted} bytes omitted; {note}] ...")
-        } else {
-            format!("{head}\n\n... [output capped: {total} bytes total, {omitted} bytes omitted; {note}] ...\n\n{tail}")
-        };
-        if candidate.len() <= max_bytes {
-            return candidate;
+            let raw_tail_start = total.saturating_sub(tail_target);
+            let mut tail_start = ceil_char_boundary(text, raw_tail_start.max(head_end));
+            if let Some(nl) = text[tail_start..].find('\n') {
+                if tail_start + nl + 1 < total {
+                    tail_start += nl + 1;
+                }
+            }
+
+            let (head, tail) = balance_head_tail_fences(text, head_end, tail_start);
+            let omitted = total.saturating_sub(head_end + total.saturating_sub(tail_start));
+            let candidate = if tail.is_empty() {
+                format!("{head}\n\n... [output capped: {total} bytes total, {omitted} bytes omitted; {note}] ...")
+            } else {
+                format!("{head}\n\n... [output capped: {total} bytes total, {omitted} bytes omitted; {note}] ...\n\n{tail}")
+            };
+            if candidate.len() <= max_bytes {
+                return candidate;
+            }
+            reserve += candidate.len() - max_bytes + 4;
         }
     }
 
@@ -513,8 +691,8 @@ pub(crate) fn truncate_head_tail_strict(text: &str, max_bytes: usize, note: &str
     };
     if max_bytes > compact_marker.len() + 8 {
         let keep = max_bytes - compact_marker.len();
-        let head_end = floor_char_boundary(text, keep);
-        let candidate = format!("{}{}", &text[..head_end], compact_marker);
+        let head = digest::truncate_utf8_fence_safe(text, keep);
+        let candidate = format!("{head}{compact_marker}");
         if candidate.len() <= max_bytes {
             return candidate;
         }
@@ -654,7 +832,7 @@ fn digest_local_output(
         return String::new();
     }
     let kind_hint = if exit_failed { Some("log") } else { None };
-    let rendered = if has_both_streams && budget >= 240 {
+    let mut rendered = if has_both_streams && budget >= 240 {
         if let Some(pos) = body.rfind("\n[stderr]\n") {
             let marker = "\n[stderr]\n";
             let stdout_part = &body[..pos + 1];
@@ -665,6 +843,14 @@ fn digest_local_output(
                 .min(stderr_part.len() + 24)
                 .max(120)
                 .min(budget.saturating_sub(80));
+            let min_stdout_budget = budget.saturating_sub(stderr_budget + marker.len() + 2);
+            let stdout_will_omit_or_digest =
+                min_stdout_budget < 64 || stdout_part.len() > min_stdout_budget;
+            let stderr_hint = if stderr_part.len() > stderr_budget && !stdout_will_omit_or_digest {
+                hint
+            } else {
+                &JumpHint::None
+            };
             let stderr_rendered = if stderr_part.len() <= stderr_budget {
                 stderr_part.trim_end_matches('\n').to_string()
             } else {
@@ -673,13 +859,23 @@ fn digest_local_output(
                     stderr_budget,
                     Some("log"),
                     stderr_line_offset,
-                    &JumpHint::None,
+                    stderr_hint,
                 )
             };
             let stdout_budget = budget.saturating_sub(stderr_rendered.len() + marker.len() + 2);
             if stdout_budget >= 64 {
-                let stdout_rendered =
-                    digest::smart_digest(stdout_part, stdout_budget, kind_hint, line_offset, hint);
+                let stdout_hint = if matches!(stderr_hint, JumpHint::None) {
+                    hint
+                } else {
+                    &JumpHint::None
+                };
+                let stdout_rendered = digest::smart_digest(
+                    stdout_part,
+                    stdout_budget,
+                    kind_hint,
+                    line_offset,
+                    stdout_hint,
+                );
                 format!(
                     "{}{}{}",
                     stdout_rendered.trim_end_matches('\n'),
@@ -687,7 +883,18 @@ fn digest_local_output(
                     stderr_rendered
                 )
             } else {
-                format!("[stderr]\n{stderr_rendered}")
+                let stderr_only = if stderr_part.len() > budget.saturating_sub(10) {
+                    digest::smart_digest(
+                        stderr_part,
+                        budget.saturating_sub(10),
+                        Some("log"),
+                        stderr_line_offset,
+                        hint,
+                    )
+                } else {
+                    stderr_rendered
+                };
+                format!("[stderr]\n{stderr_only}")
             }
         } else {
             digest::smart_digest(body, budget, kind_hint, line_offset, hint)
@@ -695,6 +902,24 @@ fn digest_local_output(
     } else {
         digest::smart_digest(body, budget, kind_hint, line_offset, hint)
     };
+
+    if let JumpHint::SpillFile {
+        path,
+        is_batch: false,
+    } = hint
+    {
+        if !rendered.contains(path.as_str()) {
+            let spill_line = format!("\n[full output saved to: {path}]");
+            if rendered.len() + spill_line.len() <= budget {
+                rendered.push_str(&spill_line);
+            } else if budget > spill_line.len() + 48 {
+                let trimmed =
+                    digest::truncate_utf8_fence_safe(&rendered, budget - spill_line.len());
+                rendered = format!("{trimmed}{spill_line}");
+            }
+        }
+    }
+
     if rendered.len() > budget {
         truncate_head_tail_strict(&rendered, budget, "")
     } else {
@@ -1539,6 +1764,107 @@ mod tests {
             let rest = &rendered[start + "full batch saved to: ".len()..];
             let end = rest.find(']').unwrap_or(rest.len());
             let _ = std::fs::remove_file(rest[..end].trim());
+        }
+    }
+
+    #[test]
+    fn go_test_jest_vitest_and_word_boundary_signals() {
+        // go test failures
+        assert_eq!(classify_signal_line("--- FAIL: TestAdd (0.01s)"), SignalLevel::Error);
+        assert_eq!(classify_signal_line("FAIL\texample.com/pkg\t0.123s"), SignalLevel::Error);
+        assert_eq!(classify_signal_line("FAIL"), SignalLevel::Error);
+        assert!(is_structured_error_line("--- FAIL: TestAdd (0.01s)"));
+        assert!(is_structured_error_line("FAIL\texample.com/pkg\t0.123s"));
+
+        // Jest & Vitest failures
+        assert_eq!(classify_signal_line("FAIL  src/auth.test.ts"), SignalLevel::Error);
+        assert_eq!(classify_signal_line("● AuthService › rejects expired token"), SignalLevel::Error);
+        assert_eq!(classify_signal_line("× adds numbers 2ms"), SignalLevel::Error);
+        assert_eq!(classify_signal_line("✕ handles null input"), SignalLevel::Error);
+        assert!(is_structured_error_line("● AuthService › rejects expired token"));
+        assert!(is_structured_error_line("× adds numbers 2ms"));
+
+        // Word-boundary false positives eliminated
+        assert_eq!(classify_signal_line("INFO loaded thiserror v2.0.0"), SignalLevel::None);
+        assert_eq!(classify_signal_line("DEBUG strerror(0) ok"), SignalLevel::None);
+        assert_eq!(classify_signal_line("INFO error_count initialized"), SignalLevel::None);
+        assert_eq!(classify_signal_line("INFO nonfatal check passed"), SignalLevel::None);
+        assert_eq!(classify_signal_line("INFO hispanic locale loaded"), SignalLevel::None);
+
+        // Real error tokens still caught
+        assert_eq!(classify_signal_line("TypeError: undefined is not a function"), SignalLevel::Error);
+        assert_eq!(classify_signal_line("2 errors generated."), SignalLevel::Error);
+        assert_eq!(classify_signal_line("thread 'main' panicked at src/main.rs:10"), SignalLevel::Error);
+    }
+
+    #[test]
+    fn short_stdout_huge_stderr_preserves_spill_path() {
+        let mut run = mk_run("ok\n");
+        let mut big_err = String::new();
+        for i in 0..450 {
+            big_err.push_str(&format!("worker stderr line {i:04}: processing step\n"));
+        }
+        big_err.push_str("FatalError: connection reset at stream.rs:55\n");
+        run.stderr = big_err;
+        run.exit_code = 1;
+
+        let formatted = format_capped_run(&run, 1800, false);
+        assert!(formatted.len() <= 1800, "exceeded 1800B: {}", formatted.len());
+        assert!(
+            formatted.contains("full output saved to:"),
+            "spill path dropped on short stdout + huge stderr:\n{formatted}"
+        );
+        assert!(
+            formatted.contains("FatalError: connection reset"),
+            "stderr error dropped:\n{formatted}"
+        );
+
+        if let Some(start) = formatted.find("full output saved to: ") {
+            let rest = &formatted[start + "full output saved to: ".len()..];
+            let end = rest.find([' ', ']', '\n']).unwrap_or(rest.len());
+            let _ = std::fs::remove_file(rest[..end].trim());
+        }
+    }
+
+    #[test]
+    fn save_overflow_file_uses_pid_and_lazy_gc() {
+        let p = save_overflow_file("overflow payload").unwrap();
+        let fname = p.file_name().unwrap().to_str().unwrap();
+        let pid_prefix = format!("fastsh-out-{}-", std::process::id());
+        assert!(fname.starts_with(&pid_prefix), "missing PID in spill filename: {fname}");
+        let _ = std::fs::remove_file(&p);
+
+        // Lazy GC retention test on an isolated directory
+        let gc_dir = std::env::temp_dir().join(format!("fastsh_gc_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&gc_dir);
+        std::fs::create_dir_all(&gc_dir).unwrap();
+        for i in 0..5 {
+            std::fs::write(gc_dir.join(format!("fastsh-out-1-1-{i}.txt")), b"old").unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        // Cap max_files to 2 so oldest 3 are evicted while newest 2 stay
+        gc_overflow_files_in_dir(&gc_dir, 3600, 2);
+        let remaining: Vec<_> = std::fs::read_dir(&gc_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert_eq!(remaining.len(), 2, "expected 2 files kept after GC, got {}", remaining.len());
+        let _ = std::fs::remove_dir_all(&gc_dir);
+    }
+
+    #[test]
+    fn truncate_head_tail_strict_closes_open_fences() {
+        let mut md = String::from("# Code Sample\n\n```rust\n");
+        for i in 0..80 {
+            md.push_str(&format!("let var_{i:02} = {i};\n"));
+        }
+        md.push_str("```\n\nTrailing summary line.\n");
+
+        for cap in [260usize, 420] {
+            let capped = truncate_head_tail_strict(&md, cap, "saved to x.txt");
+            assert!(capped.len() <= cap, "exceeded {cap}: {}", capped.len());
+            let fence_count = capped.lines().filter(|l| l.trim() == "```" || l.trim().starts_with("```rust")).count();
+            assert_eq!(fence_count % 2, 0, "unbalanced fences in {cap}B output:\n{capped}");
         }
     }
 }

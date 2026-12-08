@@ -1,22 +1,22 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
-use std::fs::{self, File};
+use std::fs;
 use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures::future::join_all;
-use htmd::node::Node;
 use htmd::element_handler::{ElementHandler, HandlerResult, Handlers};
+use htmd::node::{Node, NodeType};
 use htmd::{Element, HtmlToMarkdown};
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, ETAG, IF_NONE_MATCH, LOCATION};
 use reqwest::{Client, Method, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::atomic_fs::{self, SafeAtomicFile};
 use crate::digest::{self, DocKind, JumpHint};
 use crate::output;
 use crate::shell::SourceRef;
@@ -29,6 +29,8 @@ const CACHE_TTL_SECS: u64 = 3600;
 const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 3_000;
 const DEFAULT_TOTAL_TIMEOUT_MS: u64 = 8_000;
 const MAX_MEM_CACHE_ENTRIES: usize = 64;
+const MAX_DOM_DEPTH: usize = 64;
+const MAX_BOUNDED_HTML_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone)]
 struct MemCacheEntry {
@@ -42,40 +44,113 @@ struct MemCacheEntry {
     body: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SsrfPolicy {
+    Strict,
+    LoopbackOnly,
+}
+
+struct SsrfSafeResolver {
+    policy: SsrfPolicy,
+}
+
+impl reqwest::dns::Resolve for SsrfSafeResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let policy = self.policy;
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            if is_disallowed_hostname(&host, policy) {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("[blocked by SSRF guard: host '{host}' is not allowed]"),
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|e| {
+                    Box::new(std::io::Error::new(
+                        e.kind(),
+                        format!("[blocked by SSRF guard: DNS lookup failed for '{host}': {e}]"),
+                    )) as Box<dyn std::error::Error + Send + Sync>
+                })?
+                .collect();
+            if addrs.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    format!("[blocked by SSRF guard: DNS returned no addresses for '{host}']"),
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            for addr in &addrs {
+                if !is_ip_allowed(addr.ip(), policy) {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "[blocked by SSRF guard: host '{host}' resolves to disallowed IP '{}']",
+                            addr.ip()
+                        ),
+                    )) as Box<dyn std::error::Error + Send + Sync>);
+                }
+            }
+            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
 struct WebRuntime {
-    client: Client,
+    strict_client: Client,
+    loopback_client: Client,
+    provider_client: Client,
     cache_dir: PathBuf,
     mem_cache: Mutex<HashMap<String, MemCacheEntry>>,
 }
 
 static WEB_RUNTIME: OnceLock<Result<WebRuntime, String>> = OnceLock::new();
 
-static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+fn build_http_client(resolver: Option<SsrfSafeResolver>) -> Result<Client, String> {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        ACCEPT,
+        HeaderValue::from_static(
+            "text/markdown, text/plain;q=0.9, text/html;q=0.8, application/json;q=0.7, */*;q=0.5",
+        ),
+    );
+    let mut builder = Client::builder()
+        .connect_timeout(Duration::from_millis(DEFAULT_CONNECT_TIMEOUT_MS))
+        .timeout(Duration::from_millis(DEFAULT_TOTAL_TIMEOUT_MS))
+        .http2_adaptive_window(true)
+        .pool_max_idle_per_host(16)
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(concat!(
+            "fastsh/",
+            env!("CARGO_PKG_VERSION"),
+            " (Windows NT 10.0; Win64; x64)"
+        ))
+        .default_headers(headers);
+    if let Some(res) = resolver {
+        builder = builder.dns_resolver(res);
+    }
+    builder
+        .build()
+        .map_err(|e| format!("failed to build HTTP client: {e}"))
+}
 
 fn web_runtime() -> Result<&'static WebRuntime, String> {
     WEB_RUNTIME
         .get_or_init(|| {
-            let mut headers = HeaderMap::new();
-            headers.insert(
-                ACCEPT,
-                HeaderValue::from_static(
-                    "text/markdown, text/plain;q=0.9, text/html;q=0.8, application/json;q=0.7, */*;q=0.5",
-                ),
-            );
-            let client = Client::builder()
-                .connect_timeout(Duration::from_millis(DEFAULT_CONNECT_TIMEOUT_MS))
-                .timeout(Duration::from_millis(DEFAULT_TOTAL_TIMEOUT_MS))
-                .http2_adaptive_window(true)
-                .pool_max_idle_per_host(16)
-                .redirect(reqwest::redirect::Policy::none())
-                .user_agent(concat!("fastsh/", env!("CARGO_PKG_VERSION"), " (Windows NT 10.0; Win64; x64)"))
-                .default_headers(headers)
-                .build()
-                .map_err(|e| format!("failed to build HTTP client: {e}"))?;
+            let strict_client = build_http_client(Some(SsrfSafeResolver {
+                policy: SsrfPolicy::Strict,
+            }))?;
+            let loopback_client = build_http_client(Some(SsrfSafeResolver {
+                policy: SsrfPolicy::LoopbackOnly,
+            }))?;
+            let provider_client = build_http_client(None)?;
 
             let cache_dir = default_cache_dir();
             Ok(WebRuntime {
-                client,
+                strict_client,
+                loopback_client,
+                provider_client,
                 cache_dir,
                 mem_cache: Mutex::new(HashMap::new()),
             })
@@ -264,47 +339,6 @@ pub(crate) fn read_cached_display_body(
     Some(strip_doc_links_for_display(&body, base.as_ref(), hub, keep_links))
 }
 
-fn ensure_parent_dir(path: &Path) -> std::io::Result<()> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)?;
-    }
-    Ok(())
-}
-
-fn temp_sibling_path(path: &Path, fallback_tag: &str) -> PathBuf {
-    let seq = CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(
-        "{}.tmp.{}.{seq}",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or(fallback_tag),
-        std::process::id()
-    );
-    path.with_file_name(tmp_name)
-}
-
-fn replace_file_from_temp(tmp_path: &Path, path: &Path) -> Result<(), std::io::Error> {
-    if fs::rename(tmp_path, path).is_err() {
-        let _ = fs::remove_file(path);
-        if let Err(e) = fs::rename(tmp_path, path) {
-            let _ = fs::remove_file(tmp_path);
-            return Err(e);
-        }
-    }
-    Ok(())
-}
-
-fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
-    let tmp_path = temp_sibling_path(path, "cache");
-    let write_res = File::create(&tmp_path).and_then(|mut f| {
-        f.write_all(bytes)?;
-        f.flush()
-    });
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-    replace_file_from_temp(&tmp_path, path)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn write_cache(
     rt: &WebRuntime,
@@ -356,8 +390,8 @@ fn write_cache(
         is_link_hub,
     };
     if let Ok(meta_json) = serde_json::to_string(&meta) {
-        if atomic_write_file(&body_path, body.as_bytes()).is_ok() {
-            let _ = atomic_write_file(&meta_path, meta_json.as_bytes());
+        if atomic_fs::write_atomic_safe(&body_path, body.as_bytes(), None, false).is_ok() {
+            let _ = atomic_fs::write_atomic_safe(&meta_path, meta_json.as_bytes(), None, false);
         }
     }
     if legacy_path.exists() {
@@ -393,47 +427,100 @@ pub struct FetchResult {
     pub from_cache: bool,
 }
 
-fn is_private_or_loopback_ip(ip: IpAddr) -> bool {
+fn is_ip_allowed(ip: IpAddr, policy: SsrfPolicy) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let oct = v4.octets();
-            v4.is_loopback()
+            if v4.is_loopback() {
+                return policy == SsrfPolicy::LoopbackOnly;
+            }
+            let blocked_common = oct[0] == 0 // 0.0.0.0/8 ("this network")
+                || oct[0] == 10 // RFC1918 10.0.0.0/8
+                || (oct[0] == 100 && (oct[1] & 0xc0) == 64) // CGNAT 100.64.0.0/10
+                || (oct[0] == 169 && oct[1] == 254) // Link-local / IMDS 169.254.0.0/16
+                || (oct[0] == 172 && (oct[1] & 0xf0) == 16) // RFC1918 172.16.0.0/12
+                || (oct[0] == 192 && oct[1] == 0 && oct[2] == 0) // IETF Protocol Assignments 192.0.0.0/24
+                || (oct[0] == 192 && oct[1] == 0 && oct[2] == 2) // TEST-NET-1
+                || (oct[0] == 192 && oct[1] == 168) // RFC1918 192.168.0.0/16
+                || (oct[0] == 198 && (oct[1] & 0xfe) == 18) // Benchmarking 198.18.0.0/15
+                || (oct[0] == 198 && oct[1] == 51 && oct[2] == 100) // TEST-NET-2
+                || (oct[0] == 203 && oct[1] == 0 && oct[2] == 113) // TEST-NET-3
+                || oct[0] >= 224 // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved + 255.255.255.255
                 || v4.is_private()
                 || v4.is_link_local()
                 || v4.is_unspecified()
                 || v4.is_broadcast()
                 || v4.is_multicast()
-                || (oct[0] == 100 && (oct[1] & 0xc0) == 64) // CGNAT 100.64.0.0/10
-                || (oct[0] == 192 && oct[1] == 0 && oct[2] == 2) // TEST-NET-1
-                || (oct[0] == 198 && (oct[1] & 0xfe) == 18) // benchmarking 198.18.0.0/15
-                || (oct[0] == 198 && oct[1] == 51 && oct[2] == 100)
-                || (oct[0] == 203 && oct[1] == 0 && oct[2] == 113)
+                || v4.is_documentation();
+            !blocked_common
         }
         IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_private_or_loopback_ip(IpAddr::V4(mapped));
+            if v6.is_loopback() {
+                return policy == SsrfPolicy::LoopbackOnly;
             }
             let seg = v6.segments();
-            v6.is_loopback()
-                || v6.is_unspecified()
+            let is_v4_mapped = v6.to_ipv4_mapped().is_some()
+                || (seg[0] == 0
+                    && seg[1] == 0
+                    && seg[2] == 0
+                    && seg[3] == 0
+                    && seg[4] == 0
+                    && seg[5] == 0xffff);
+            let is_v4_compat = seg[0] == 0
+                && seg[1] == 0
+                && seg[2] == 0
+                && seg[3] == 0
+                && seg[4] == 0
+                && seg[5] == 0;
+            let blocked_common = v6.is_unspecified()
                 || v6.is_multicast()
+                || is_v4_mapped // ::ffff:0:0/96
+                || is_v4_compat // ::/96
+                || (seg[0] == 0x0064 && seg[1] == 0xff9b) // NAT64 64:ff9b::/96 & 64:ff9b:1::/48
+                || (seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0) // 100::/64 discard
+                || (seg[0] == 0x2001 && seg[1] == 0) // Teredo 2001::/32
+                || (seg[0] == 0x2001 && seg[1] == 0x0db8) // Documentation 2001:db8::/32
+                || seg[0] == 0x2002 // 6to4 2002::/16
                 || (seg[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
-                || (seg[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
+                || (seg[0] & 0xffc0) == 0xfe80 // Link-local fe80::/10
+                || (seg[0] & 0xffc0) == 0xfec0; // Site-local fec0::/10
+            !blocked_common
         }
     }
 }
 
-fn is_disallowed_hostname(host: &str) -> bool {
+fn is_disallowed_hostname(host: &str, policy: SsrfPolicy) -> bool {
     let low = host.trim_end_matches('.').to_ascii_lowercase();
-    low.is_empty()
-        || low == "localhost"
-        || low.ends_with(".localhost")
+    if low.is_empty()
         || low.ends_with(".local")
         || low.ends_with(".internal")
         || low == "metadata"
+        || low.starts_with("metadata.")
+    {
+        return true;
+    }
+    if policy == SsrfPolicy::Strict && (low == "localhost" || low.ends_with(".localhost")) {
+        return true;
+    }
+    false
 }
 
-pub(crate) async fn validate_url_ssrf(url_str: &str, allow_local: bool) -> Result<Url, String> {
+fn is_loopback_origin(url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let clean = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if clean == "localhost" || clean.ends_with(".localhost") {
+        return true;
+    }
+    clean.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+async fn validate_url_ssrf_with_policy(url_str: &str, policy: SsrfPolicy) -> Result<Url, String> {
     let parsed = Url::parse(url_str)
         .map_err(|_| format!("fetch: invalid URL '{url_str}' (expected http:// or https://)"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
@@ -442,38 +529,87 @@ pub(crate) async fn validate_url_ssrf(url_str: &str, allow_local: bool) -> Resul
             parsed.scheme()
         ));
     }
-    if allow_local {
-        return Ok(parsed);
-    }
     let host_str = parsed
         .host_str()
         .ok_or_else(|| format!("fetch: missing host in URL '{url_str}'"))?;
-    if is_disallowed_hostname(host_str) {
+    if is_disallowed_hostname(host_str, policy) {
         return Err(format!(
-            "[blocked by SSRF guard: private/loopback host '{host_str}' is not allowed]"
+            "[blocked by SSRF guard: host '{host_str}' is not allowed]"
         ));
     }
     let clean_ip_host = host_str.trim_start_matches('[').trim_end_matches(']');
     if let Ok(ip) = clean_ip_host.parse::<IpAddr>() {
-        if is_private_or_loopback_ip(ip) {
+        if !is_ip_allowed(ip, policy) {
             return Err(format!(
-                "[blocked by SSRF guard: private/loopback IP '{ip}' is not allowed]"
+                "[blocked by SSRF guard: IP '{ip}' is not allowed]"
             ));
         }
         return Ok(parsed);
     }
     let port = parsed.port_or_known_default().unwrap_or(80);
-    if let Ok(addrs) = tokio::net::lookup_host((host_str, port)).await {
-        for addr in addrs {
-            if is_private_or_loopback_ip(addr.ip()) {
-                return Err(format!(
-                    "[blocked by SSRF guard: host '{host_str}' resolves to private/loopback IP '{}']",
-                    addr.ip()
-                ));
-            }
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host_str, port))
+        .await
+        .map_err(|e| {
+            format!("[blocked by SSRF guard: DNS lookup failed for '{host_str}': {e}]")
+        })?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!(
+            "[blocked by SSRF guard: DNS returned no addresses for '{host_str}']"
+        ));
+    }
+    for addr in addrs {
+        if !is_ip_allowed(addr.ip(), policy) {
+            return Err(format!(
+                "[blocked by SSRF guard: host '{host_str}' resolves to disallowed IP '{}']",
+                addr.ip()
+            ));
         }
     }
     Ok(parsed)
+}
+
+#[cfg(test)]
+pub(crate) async fn validate_url_ssrf(url_str: &str, allow_local: bool) -> Result<Url, String> {
+    let policy = if allow_local {
+        SsrfPolicy::LoopbackOnly
+    } else {
+        SsrfPolicy::Strict
+    };
+    validate_url_ssrf_with_policy(url_str, policy).await
+}
+
+fn validate_out_target_pre_request(dst: &Path, root: Option<&Path>) -> Result<(), String> {
+    if dst.as_os_str().is_empty() {
+        return Err("fetch: output path is empty".to_string());
+    }
+    let raw = dst.to_string_lossy();
+    if dst == Path::new(".")
+        || dst == Path::new("..")
+        || raw.ends_with('/')
+        || raw.ends_with('\\')
+        || raw.ends_with("/.")
+        || raw.ends_with("\\.")
+        || raw.ends_with("/..")
+        || raw.ends_with("\\..")
+    {
+        return Err(format!("fetch: output target '{}' is a directory", dst.display()));
+    }
+    if let Some(r) = root {
+        let checked = crate::shell::check_path_within_root(r, dst)?;
+        if checked.file_name().is_none()
+            || checked.is_dir()
+            || fs::symlink_metadata(&checked).is_ok_and(|m| m.is_dir())
+        {
+            return Err(format!("fetch: output target '{}' is a directory", dst.display()));
+        }
+    } else if dst.file_name().is_none()
+        || dst.is_dir()
+        || fs::symlink_metadata(dst).is_ok_and(|m| m.is_dir())
+    {
+        return Err(format!("fetch: output target '{}' is a directory", dst.display()));
+    }
+    Ok(())
 }
 
 fn fail_fetch(start: Instant, err: String, exit_code: i32, web_tag: &str) -> FetchResult {
@@ -528,19 +664,31 @@ fn arxiv_pdf_hint(url: &Url, mime: &str) -> String {
 }
 
 pub async fn fetch_url(opts: FetchOptions) -> FetchResult {
-    fetch_url_internal(opts, true, true).await
+    fetch_url_internal(opts, true, true, None).await
+}
+
+#[allow(dead_code)]
+pub async fn fetch_url_with_root(opts: FetchOptions, root: Option<&Path>) -> FetchResult {
+    fetch_url_internal(opts, true, true, root).await
 }
 
 async fn fetch_url_internal(
     opts: FetchOptions,
     allow_local_initial: bool,
     allow_long_url_in_hints: bool,
+    root: Option<&Path>,
 ) -> FetchResult {
     let start = Instant::now();
     let rt = match web_runtime() {
         Ok(r) => r,
         Err(e) => return fail_fetch(start, format!("fetch: {e}"), 1, "web · error"),
     };
+
+    if let Some(ref out_path) = opts.out_file {
+        if let Err(msg) = validate_out_target_pre_request(out_path, root) {
+            return fail_fetch(start, msg, 1, "web · error");
+        }
+    }
 
     if !opts.url.starts_with("http://") && !opts.url.starts_with("https://") {
         return fail_fetch(
@@ -551,9 +699,15 @@ async fn fetch_url_internal(
         );
     }
 
-    if let Err(msg) = validate_url_ssrf(&opts.url, allow_local_initial).await {
-        return fail_fetch(start, msg, 2, "web · blocked");
-    }
+    let initial_policy = if allow_local_initial {
+        SsrfPolicy::LoopbackOnly
+    } else {
+        SsrfPolicy::Strict
+    };
+    let initial_url = match validate_url_ssrf_with_policy(&opts.url, initial_policy).await {
+        Ok(u) => u,
+        Err(msg) => return fail_fetch(start, msg, 2, "web · blocked"),
+    };
 
     // Fast path: in-memory + local TTL disk cache (< 1 ms)
     let mut expired_cached: Option<CachedRecord> = None;
@@ -597,18 +751,9 @@ async fn fetch_url_internal(
 
     let timeout = Duration::from_millis(opts.timeout_ms.unwrap_or(DEFAULT_TOTAL_TIMEOUT_MS).max(100));
     let deadline = Instant::now() + timeout;
-    let initial_url = match Url::parse(&opts.url) {
-        Ok(u) => u,
-        Err(e) => {
-            return fail_fetch(
-                start,
-                format!("fetch: invalid URL '{}': {e}", opts.url),
-                2,
-                "web · invalid url",
-            );
-        }
-    };
+    let initial_is_loopback = allow_local_initial && is_loopback_origin(&initial_url);
     let mut cur_url = initial_url.clone();
+    let mut cur_policy = initial_policy;
     let mut hops = 0usize;
     let mut resp = loop {
         let rem = deadline.saturating_duration_since(Instant::now());
@@ -620,7 +765,11 @@ async fn fetch_url_internal(
                 "web · timed out",
             );
         }
-        let mut req = rt.client.request(Method::GET, cur_url.clone()).timeout(rem);
+        let client = match cur_policy {
+            SsrfPolicy::LoopbackOnly => &rt.loopback_client,
+            SsrfPolicy::Strict => &rt.strict_client,
+        };
+        let mut req = client.request(Method::GET, cur_url.clone()).timeout(rem);
         if opts.raw {
             req = req.header(ACCEPT, "text/html,application/xhtml+xml,*/*;q=0.8");
         }
@@ -674,12 +823,16 @@ async fn fetch_url_internal(
                 }
             };
             let same_origin = next_url.origin() == initial_url.origin();
-            if !(allow_local_initial && same_origin) {
-                if let Err(msg) = validate_url_ssrf(next_url.as_str(), false).await {
-                    return fail_fetch(start, msg, 2, "web · blocked");
-                }
+            let next_policy = if initial_is_loopback && same_origin {
+                SsrfPolicy::LoopbackOnly
+            } else {
+                SsrfPolicy::Strict
+            };
+            if let Err(msg) = validate_url_ssrf_with_policy(next_url.as_str(), next_policy).await {
+                return fail_fetch(start, msg, 2, "web · blocked");
             }
             cur_url = next_url;
+            cur_policy = next_policy;
             continue;
         }
         break r;
@@ -776,64 +929,51 @@ async fn fetch_url_internal(
         .map(|s| s.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
         .unwrap_or_else(|| "application/octet-stream".to_string());
 
-    if is_binary_mime(&mime) {
-        if let Some(out_path) = opts.out_file {
-            if let Err(e) = ensure_parent_dir(&out_path) {
+    // Dedicated raw-byte streaming path for `-o` regardless of MIME type.
+    if let Some(out_path) = opts.out_file {
+        let mut atomic = match SafeAtomicFile::create(&out_path, root, true) {
+            Ok(f) => f,
+            Err(e) => {
                 return fail_fetch(
                     start,
-                    format!("fetch: failed to create parent for '{}': {e}", out_path.display()),
+                    format!("fetch: failed to prepare '{}': {e}", out_path.display()),
                     1,
                     "web · error",
                 );
             }
-            let tmp_path = temp_sibling_path(&out_path, "fetch");
-            let mut file = match File::create(&tmp_path) {
-                Ok(f) => f,
+        };
+        let mut total_written = 0usize;
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    if total_written + chunk.len() > MAX_BINARY_SAVE_BYTES {
+                        drop(atomic);
+                        return fail_fetch(
+                            start,
+                            format!(
+                                "fetch: download exceeded {} limit",
+                                format_bytes(MAX_BINARY_SAVE_BYTES)
+                            ),
+                            1,
+                            "web · too large",
+                        );
+                    }
+                    if let Err(e) = atomic.write_all(&chunk) {
+                        drop(atomic);
+                        return fail_fetch(start, format!("fetch: write error: {e}"), 1, "web · error");
+                    }
+                    total_written += chunk.len();
+                }
+                Ok(None) => break,
                 Err(e) => {
-                    return fail_fetch(
-                        start,
-                        format!("fetch: failed to create '{}': {e}", out_path.display()),
-                        1,
-                        "web · error",
-                    );
-                }
-            };
-            let mut total_written = 0usize;
-            loop {
-                match resp.chunk().await {
-                    Ok(Some(chunk)) => {
-                        if total_written + chunk.len() > MAX_BINARY_SAVE_BYTES {
-                            drop(file);
-                            let _ = fs::remove_file(&tmp_path);
-                            return fail_fetch(
-                                start,
-                                format!("fetch: binary download exceeded {} limit", format_bytes(MAX_BINARY_SAVE_BYTES)),
-                                1,
-                                "web · too large",
-                            );
-                        }
-                        if let Err(e) = file.write_all(&chunk) {
-                            drop(file);
-                            let _ = fs::remove_file(&tmp_path);
-                            return fail_fetch(start, format!("fetch: write error: {e}"), 1, "web · error");
-                        }
-                        total_written += chunk.len();
-                    }
-                    Ok(None) => break,
-                    Err(e) => {
-                        drop(file);
-                        let _ = fs::remove_file(&tmp_path);
-                        return fail_fetch(start, format!("fetch: stream error: {e}"), 1, "web · error");
-                    }
+                    drop(atomic);
+                    return fail_fetch(start, format!("fetch: stream error: {e}"), 1, "web · error");
                 }
             }
-            if let Err(e) = file.flush() {
-                drop(file);
-                let _ = fs::remove_file(&tmp_path);
-                return fail_fetch(start, format!("fetch: flush error: {e}"), 1, "web · error");
-            }
-            drop(file);
-            if let Err(e) = replace_file_from_temp(&tmp_path, &out_path) {
+        }
+        let saved_path = match atomic.commit() {
+            Ok(p) => p,
+            Err(e) => {
                 return fail_fetch(
                     start,
                     format!("fetch: failed to finalize '{}': {e}", out_path.display()),
@@ -841,19 +981,21 @@ async fn fetch_url_internal(
                     "web · error",
                 );
             }
-            let sz = format_bytes(total_written);
-            return FetchResult {
-                stdout: format!("[saved: {mime}, {sz} -> {}]\n", out_path.display()),
-                stderr: String::new(),
-                exit_code: 0,
-                web_tag: format!("web · saved {sz}"),
-                elapsed_ms: start.elapsed().as_millis(),
-                source_ref: None,
-                original_bytes: total_written,
-                from_cache: false,
-            };
-        }
+        };
+        let sz = format_bytes(total_written);
+        return FetchResult {
+            stdout: format!("[saved: {mime}, {sz} -> {}]\n", saved_path.display()),
+            stderr: String::new(),
+            exit_code: 0,
+            web_tag: format!("web · saved {sz}"),
+            elapsed_ms: start.elapsed().as_millis(),
+            source_ref: None,
+            original_bytes: total_written,
+            from_cache: false,
+        };
+    }
 
+    if is_binary_mime(&mime) {
         let size_str = resp
             .content_length()
             .map(|n| format_bytes(n as usize))
@@ -904,35 +1046,6 @@ async fn fetch_url_internal(
     let original_bytes = raw_bytes.len();
     // Catch mislabeled binary responses via NUL byte scan in the first 8 KB.
     if !opts.raw && memchr::memchr(0, &raw_bytes[..raw_bytes.len().min(8192)]).is_some() {
-        if let Some(ref out_path) = opts.out_file {
-            if let Err(e) = ensure_parent_dir(out_path) {
-                return fail_fetch(
-                    start,
-                    format!("fetch: failed to create parent for '{}': {e}", out_path.display()),
-                    1,
-                    "web · error",
-                );
-            }
-            if let Err(e) = atomic_write_file(out_path, &raw_bytes) {
-                return fail_fetch(
-                    start,
-                    format!("fetch: failed to write '{}': {e}", out_path.display()),
-                    1,
-                    "web · error",
-                );
-            }
-            let sz = format_bytes(original_bytes);
-            return FetchResult {
-                stdout: format!("[saved: {mime}, {sz} -> {}]\n", out_path.display()),
-                stderr: String::new(),
-                exit_code: 0,
-                web_tag: format!("web · saved {sz}"),
-                elapsed_ms: start.elapsed().as_millis(),
-                source_ref: None,
-                original_bytes,
-                from_cache: false,
-            };
-        }
         let sz = format_bytes(original_bytes);
         let tip = arxiv_pdf_hint(&cur_url, &mime);
         return FetchResult {
@@ -1012,25 +1125,6 @@ async fn fetch_url_internal(
                 }
                 let hub = is_link_hub(&final_url_str, &canonical_md);
 
-                if let Some(ref out_path) = opts.out_file {
-                    if let Err(e) = ensure_parent_dir(out_path) {
-                        return fail_fetch(
-                            start,
-                            format!("fetch: failed to create parent for '{}': {e}", out_path.display()),
-                            1,
-                            "web · error",
-                        );
-                    }
-                    if let Err(e) = atomic_write_file(out_path, canonical_md.as_bytes()) {
-                        return fail_fetch(
-                            start,
-                            format!("fetch: failed to write '{}': {e}", out_path.display()),
-                            1,
-                            "web · error",
-                        );
-                    }
-                }
-
                 let cache_path = write_cache(
                     rt,
                     &opts.url,
@@ -1105,25 +1199,6 @@ async fn fetch_url_internal(
             text.push_str("\n\n[stream capped at 2MB]");
         }
         let hub = is_md && is_link_hub(&final_url_str, &text);
-
-        if let Some(ref out_path) = opts.out_file {
-            if let Err(e) = ensure_parent_dir(out_path) {
-                return fail_fetch(
-                    start,
-                    format!("fetch: failed to create parent for '{}': {e}", out_path.display()),
-                    1,
-                    "web · error",
-                );
-            }
-            if let Err(e) = atomic_write_file(out_path, text.as_bytes()) {
-                return fail_fetch(
-                    start,
-                    format!("fetch: failed to write '{}': {e}", out_path.display()),
-                    1,
-                    "web · error",
-                );
-            }
-        }
 
         let cache_path = write_cache(
             rt,
@@ -1259,58 +1334,85 @@ impl ElementHandler for SkipHiddenAndChromeHandler {
 
 fn node_text_preview(node: &Node<'_>) -> String {
     let mut out = String::new();
-    let mut child = node.first_child();
-    while let Some(c) = child {
-        if let Some(t) = c.text() {
-            out.push_str(&t);
-        } else {
-            out.push_str(&node_text_preview(&c));
-        }
+    let mut stack: Vec<(Node<'_>, usize)> = vec![(node.clone(), 0)];
+    while let Some((cur, depth)) = stack.pop() {
         if out.len() > 512 {
             break;
         }
-        child = c.next_sibling();
+        if let Some(t) = cur.text() {
+            out.push_str(&t);
+            continue;
+        }
+        if depth >= MAX_DOM_DEPTH {
+            continue;
+        }
+        let mut children = Vec::new();
+        let mut child = cur.first_child();
+        while let Some(c) = child {
+            children.push(c.clone());
+            child = c.next_sibling();
+        }
+        for c in children.into_iter().rev() {
+            stack.push((c, depth + 1));
+        }
     }
     out
 }
 
-fn extract_json_ld_fields(val: &Value, headline: &mut Option<String>, article: &mut Option<String>, desc: &mut Option<String>) {
-    match val {
-        Value::Object(map) => {
-            if headline.is_none() {
-                if let Some(h) = map.get("headline").or_else(|| map.get("name")).and_then(|v| v.as_str()) {
-                    let c = collapse_whitespace_single_line(h);
-                    if !c.is_empty() {
-                        *headline = Some(c);
+fn extract_json_ld_fields(
+    root: &Value,
+    headline: &mut Option<String>,
+    article: &mut Option<String>,
+    desc: &mut Option<String>,
+) {
+    let mut stack: Vec<(&Value, usize)> = vec![(root, 0)];
+    while let Some((val, depth)) = stack.pop() {
+        if depth > 64 {
+            continue;
+        }
+        match val {
+            Value::Object(map) => {
+                if headline.is_none() {
+                    if let Some(h) = map
+                        .get("headline")
+                        .or_else(|| map.get("name"))
+                        .and_then(|v| v.as_str())
+                    {
+                        let c = collapse_whitespace_single_line(h);
+                        if !c.is_empty() {
+                            *headline = Some(c);
+                        }
+                    }
+                }
+                if let Some(ab) = map.get("articleBody").and_then(|v| v.as_str()) {
+                    let c = ab.trim();
+                    if article.as_ref().is_none_or(|prev| c.len() > prev.len()) {
+                        *article = Some(c.to_string());
+                    }
+                }
+                if desc.is_none() {
+                    if let Some(d) = map.get("description").and_then(|v| v.as_str()) {
+                        let c = collapse_whitespace_single_line(d);
+                        if !c.is_empty() {
+                            *desc = Some(c);
+                        }
+                    }
+                }
+                for v in map.values() {
+                    if matches!(v, Value::Object(_) | Value::Array(_)) {
+                        stack.push((v, depth + 1));
                     }
                 }
             }
-            if let Some(ab) = map.get("articleBody").and_then(|v| v.as_str()) {
-                let c = ab.trim();
-                if article.as_ref().is_none_or(|prev| c.len() > prev.len()) {
-                    *article = Some(c.to_string());
-                }
-            }
-            if desc.is_none() {
-                if let Some(d) = map.get("description").and_then(|v| v.as_str()) {
-                    let c = collapse_whitespace_single_line(d);
-                    if !c.is_empty() {
-                        *desc = Some(c);
+            Value::Array(arr) => {
+                for v in arr.iter().rev() {
+                    if matches!(v, Value::Object(_) | Value::Array(_)) {
+                        stack.push((v, depth + 1));
                     }
                 }
             }
-            for v in map.values() {
-                if matches!(v, Value::Object(_) | Value::Array(_)) {
-                    extract_json_ld_fields(v, headline, article, desc);
-                }
-            }
+            _ => {}
         }
-        Value::Array(arr) => {
-            for v in arr {
-                extract_json_ld_fields(v, headline, article, desc);
-            }
-        }
-        _ => {}
     }
 }
 
@@ -1329,74 +1431,295 @@ struct DomScan<'a> {
     script_count: usize,
 }
 
-fn scan_dom<'a>(node: &Node<'a>, acc: &mut DomScan<'a>) {
-    if let Some(tag) = node.tag_name() {
-        match tag {
-            "title" if acc.title.is_empty() => {
-                acc.title = collapse_whitespace_single_line(&node_text_preview(node));
-            }
-            "meta" => {
-                let name = node.attr("name").map(|s| s.to_ascii_lowercase()).unwrap_or_default();
-                let prop = node.attr("property").map(|s| s.to_ascii_lowercase()).unwrap_or_default();
-                if (name == "description" || prop == "og:description") && acc.meta_desc.is_empty() {
-                    if let Some(c) = node.attr("content") {
-                        acc.meta_desc = collapse_whitespace_single_line(&c);
+fn scan_dom<'a>(root: &Node<'a>, acc: &mut DomScan<'a>) {
+    let mut stack: Vec<(Node<'a>, usize)> = vec![(root.clone(), 0)];
+    while let Some((node, depth)) = stack.pop() {
+        if let Some(tag) = node.tag_name() {
+            match tag {
+                "title" if acc.title.is_empty() => {
+                    acc.title = collapse_whitespace_single_line(&node_text_preview(&node));
+                }
+                "meta" => {
+                    let name = node
+                        .attr("name")
+                        .map(|s| s.to_ascii_lowercase())
+                        .unwrap_or_default();
+                    let prop = node
+                        .attr("property")
+                        .map(|s| s.to_ascii_lowercase())
+                        .unwrap_or_default();
+                    if (name == "description" || prop == "og:description")
+                        && acc.meta_desc.is_empty()
+                    {
+                        if let Some(c) = node.attr("content") {
+                            acc.meta_desc = collapse_whitespace_single_line(&c);
+                        }
                     }
                 }
-            }
-            "script" => {
-                acc.script_count += 1;
-                if node.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("application/ld+json")) {
-                    let mut raw = String::new();
-                    let mut ch = node.first_child();
-                    while let Some(n) = ch {
-                        if let Some(t) = n.text() {
-                            raw.push_str(&t);
+                "script" => {
+                    acc.script_count += 1;
+                    if node
+                        .attr("type")
+                        .is_some_and(|t| t.eq_ignore_ascii_case("application/ld+json"))
+                    {
+                        let mut raw = String::new();
+                        let mut ch = node.first_child();
+                        while let Some(n) = ch {
+                            if let Some(t) = n.text() {
+                                raw.push_str(&t);
+                            }
+                            ch = n.next_sibling();
                         }
-                        ch = n.next_sibling();
-                    }
-                    if let Ok(val) = serde_json::from_str::<Value>(raw.trim()) {
-                        let mut ld_desc = None;
-                        extract_json_ld_fields(&val, &mut acc.json_ld_headline, &mut acc.json_ld_article, &mut ld_desc);
-                        if acc.meta_desc.is_empty() {
-                            if let Some(d) = ld_desc {
-                                acc.meta_desc = d;
+                        if let Ok(val) = serde_json::from_str::<Value>(raw.trim()) {
+                            let mut ld_desc = None;
+                            extract_json_ld_fields(
+                                &val,
+                                &mut acc.json_ld_headline,
+                                &mut acc.json_ld_article,
+                                &mut ld_desc,
+                            );
+                            if acc.meta_desc.is_empty() {
+                                if let Some(d) = ld_desc {
+                                    acc.meta_desc = d;
+                                }
                             }
                         }
                     }
                 }
+                "main" if acc.main_tag.is_none() => acc.main_tag = Some(node.clone()),
+                "body" if acc.body_tag.is_none() => acc.body_tag = Some(node.clone()),
+                "article" if node_text_preview(&node).trim().len() >= 40 => {
+                    acc.substantial_articles += 1;
+                    if acc.first_article.is_none() {
+                        acc.first_article = Some(node.clone());
+                    }
+                }
+                _ => {}
             }
-            "main" if acc.main_tag.is_none() => acc.main_tag = Some(node.clone()),
-            "body" if acc.body_tag.is_none() => acc.body_tag = Some(node.clone()),
-            "article" if node_text_preview(node).trim().len() >= 40 => {
-                acc.substantial_articles += 1;
-                if acc.first_article.is_none() {
-                    acc.first_article = Some(node.clone());
+            if acc.role_main.is_none()
+                && node
+                    .attr("role")
+                    .is_some_and(|r| r.eq_ignore_ascii_case("main"))
+            {
+                acc.role_main = Some(node.clone());
+            }
+            if let Some(id_attr) = node.attr("id") {
+                let low = id_attr.to_ascii_lowercase();
+                if matches!(low.as_str(), "root" | "__next" | "app") {
+                    acc.has_spa_root_id = true;
+                }
+                if acc.content_id.is_none()
+                    && matches!(
+                        low.as_str(),
+                        "content" | "main-content" | "main" | "mw-content-text"
+                    )
+                {
+                    acc.content_id = Some(node.clone());
                 }
             }
-            _ => {}
         }
-        if acc.role_main.is_none() && node.attr("role").is_some_and(|r| r.eq_ignore_ascii_case("main")) {
-            acc.role_main = Some(node.clone());
+
+        if depth >= MAX_DOM_DEPTH {
+            continue;
         }
-        if let Some(id_attr) = node.attr("id") {
-            let low = id_attr.to_ascii_lowercase();
-            if matches!(low.as_str(), "root" | "__next" | "app") {
-                acc.has_spa_root_id = true;
-            }
-            if acc.content_id.is_none()
-                && matches!(low.as_str(), "content" | "main-content" | "main" | "mw-content-text")
-            {
-                acc.content_id = Some(node.clone());
-            }
+        let mut children = Vec::new();
+        let mut child = node.first_child();
+        while let Some(c) = child {
+            children.push(c.clone());
+            child = c.next_sibling();
         }
+        for c in children.into_iter().rev() {
+            stack.push((c, depth + 1));
+        }
+    }
+}
+
+fn tree_exceeds_max_depth(root: &Node<'_>, max_depth: usize) -> bool {
+    let mut stack: Vec<(Node<'_>, usize)> = vec![(root.clone(), 0)];
+    while let Some((node, depth)) = stack.pop() {
+        if depth > max_depth {
+            return true;
+        }
+        let mut child = node.first_child();
+        while let Some(c) = child {
+            stack.push((c.clone(), depth + 1));
+            child = c.next_sibling();
+        }
+    }
+    false
+}
+
+fn is_void_html_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
+}
+
+fn push_html_escaped(out: &mut String, s: &str, for_attr: bool) {
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' if for_attr => out.push_str("&quot;"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+fn serialize_depth_bounded_html(root: &Node<'_>, max_depth: usize) -> String {
+    enum WalkFrame<'a> {
+        Enter(Node<'a>, usize),
+        Close(String),
+        Space,
     }
 
-    let mut child = node.first_child();
-    while let Some(c) = child {
-        scan_dom(&c, acc);
-        child = c.next_sibling();
+    let mut out = String::new();
+    let mut stack: Vec<WalkFrame<'_>> = vec![WalkFrame::Enter(root.clone(), 0)];
+    while let Some(frame) = stack.pop() {
+        if out.len() >= MAX_BOUNDED_HTML_BYTES {
+            break;
+        }
+        match frame {
+            WalkFrame::Close(tag) => {
+                out.push_str("</");
+                out.push_str(&tag);
+                out.push('>');
+            }
+            WalkFrame::Space => {
+                if !out.ends_with([' ', '\n']) {
+                    out.push(' ');
+                }
+            }
+            WalkFrame::Enter(node, depth) => match node.node_type() {
+                NodeType::Document => {
+                    let mut children = Vec::new();
+                    let mut c = node.first_child();
+                    while let Some(ch) = c {
+                        children.push(ch.clone());
+                        c = ch.next_sibling();
+                    }
+                    for ch in children.into_iter().rev() {
+                        stack.push(WalkFrame::Enter(ch, depth));
+                    }
+                }
+                NodeType::Text => {
+                    if let Some(t) = node.text() {
+                        let rem = MAX_BOUNDED_HTML_BYTES.saturating_sub(out.len());
+                        if t.len() <= rem {
+                            push_html_escaped(&mut out, &t, false);
+                        } else {
+                            let cut = output::floor_char_boundary(&t, rem);
+                            push_html_escaped(&mut out, &t[..cut], false);
+                        }
+                    }
+                }
+                NodeType::Element => {
+                    let Some(tag_raw) = node.tag_name() else {
+                        continue;
+                    };
+                    let tag = tag_raw.to_ascii_lowercase();
+                    if matches!(
+                        tag.as_str(),
+                        "style" | "noscript" | "template" | "iframe" | "svg"
+                    ) {
+                        continue;
+                    }
+                    if tag == "script" {
+                        if node
+                            .attr("type")
+                            .is_some_and(|t| t.eq_ignore_ascii_case("application/ld+json"))
+                        {
+                            out.push_str("<script type=\"application/ld+json\">");
+                            let mut c = node.first_child();
+                            while let Some(ch) = c {
+                                if let Some(t) = ch.text() {
+                                    out.push_str(&t);
+                                }
+                                c = ch.next_sibling();
+                            }
+                            out.push_str("</script>");
+                        }
+                        continue;
+                    }
+                    if depth < max_depth {
+                        out.push('<');
+                        out.push_str(&tag);
+                        for (attr_name, attr_val) in node.attrs().iter() {
+                            out.push(' ');
+                            out.push_str(attr_name);
+                            out.push_str("=\"");
+                            push_html_escaped(&mut out, attr_val, true);
+                            out.push('"');
+                        }
+                        out.push('>');
+                        if !is_void_html_tag(&tag) {
+                            stack.push(WalkFrame::Close(tag));
+                            let mut children = Vec::new();
+                            let mut c = node.first_child();
+                            while let Some(ch) = c {
+                                children.push(ch.clone());
+                                c = ch.next_sibling();
+                            }
+                            for ch in children.into_iter().rev() {
+                                stack.push(WalkFrame::Enter(ch, depth + 1));
+                            }
+                        }
+                    } else {
+                        // Flatten elements deeper than `max_depth` while preserving inner text
+                        let is_block = matches!(
+                            tag.as_str(),
+                            "div"
+                                | "p"
+                                | "section"
+                                | "article"
+                                | "li"
+                                | "h1"
+                                | "h2"
+                                | "h3"
+                                | "h4"
+                                | "h5"
+                                | "h6"
+                                | "tr"
+                                | "blockquote"
+                                | "pre"
+                        );
+                        if is_block {
+                            stack.push(WalkFrame::Space);
+                        }
+                        let mut children = Vec::new();
+                        let mut c = node.first_child();
+                        while let Some(ch) = c {
+                            children.push(ch.clone());
+                            c = ch.next_sibling();
+                        }
+                        for ch in children.into_iter().rev() {
+                            stack.push(WalkFrame::Enter(ch, depth));
+                        }
+                        if is_block {
+                            stack.push(WalkFrame::Space);
+                        }
+                    }
+                }
+                NodeType::Comment | NodeType::Doctype | NodeType::ProcessingInstruction => {}
+            },
+        }
     }
+    out
 }
 
 fn strip_leading_title_chars(md: &str) -> usize {
@@ -1425,9 +1748,18 @@ fn distill_html_rich(html: &str) -> Result<DistilledHtml, String> {
         )
         .build();
 
-    let parsed = converter
+    let parsed_raw = converter
         .html_to_tree(html)
         .map_err(|e| format!("html parse error: {e}"))?;
+    let parsed = if tree_exceeds_max_depth(&parsed_raw.root(), MAX_DOM_DEPTH) {
+        let bounded_html = serialize_depth_bounded_html(&parsed_raw.root(), MAX_DOM_DEPTH);
+        drop(parsed_raw);
+        converter
+            .html_to_tree(&bounded_html)
+            .map_err(|e| format!("html parse error: {e}"))?
+    } else {
+        parsed_raw
+    };
     let root = parsed.root();
     let mut scan = DomScan {
         title: String::new(),
@@ -1580,84 +1912,6 @@ pub fn looks_like_js_or_bot_wall(status: StatusCode, raw_html: &str, cleaned: &s
     MARKERS.iter().any(|m| hay.contains(m))
 }
 
-fn rewrite_md_links_line(
-    line: &str,
-    rewrite: &mut impl FnMut(&str, &str) -> String,
-) -> String {
-    let bytes = line.as_bytes();
-    let mut out = String::with_capacity(line.len());
-    let mut i = 0;
-    let mut in_tick = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'`' {
-            let run = bytes[i..].iter().take_while(|&&b| b == b'`').count();
-            out.push_str(&line[i..i + run]);
-            if in_tick == 0 {
-                in_tick = run;
-            } else if in_tick == run {
-                in_tick = 0;
-            }
-            i += run;
-            continue;
-        }
-        if in_tick == 0 && bytes[i] == b'[' && (i == 0 || bytes[i - 1] != b'!') {
-            let mut depth = 1usize;
-            let mut inner_tick = 0usize;
-            let mut j = i + 1;
-            while j < bytes.len() && depth > 0 {
-                if bytes[j] == b'`' {
-                    let run = bytes[j..].iter().take_while(|&&b| b == b'`').count();
-                    if inner_tick == 0 {
-                        inner_tick = run;
-                    } else if inner_tick == run {
-                        inner_tick = 0;
-                    }
-                    j += run;
-                    continue;
-                }
-                if inner_tick == 0 {
-                    if bytes[j] == b'[' {
-                        depth += 1;
-                    } else if bytes[j] == b']' {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
-                        }
-                    }
-                }
-                j += 1;
-            }
-            if inner_tick == 0 && depth == 0 && j + 1 < bytes.len() && bytes[j + 1] == b'(' {
-                let mut k = j + 2;
-                let mut p_depth = 1usize;
-                while k < bytes.len() && p_depth > 0 {
-                    if bytes[k] == b'(' {
-                        p_depth += 1;
-                    } else if bytes[k] == b')' {
-                        p_depth -= 1;
-                        if p_depth == 0 {
-                            break;
-                        }
-                    }
-                    k += 1;
-                }
-                if p_depth == 0 {
-                    let label = &line[i + 1..j];
-                    let target = line[j + 2..k].trim();
-                    let url_only = target.split_whitespace().next().unwrap_or("");
-                    out.push_str(&rewrite(label, url_only));
-                    i = k + 1;
-                    continue;
-                }
-            }
-        }
-        let ch = line[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
 fn rewrite_links_in_md(md: &str, mut rewrite: impl FnMut(&str, &str) -> String) -> String {
     let mut out = String::with_capacity(md.len());
     let mut ft = digest::FenceTracker::default();
@@ -1670,7 +1924,7 @@ fn rewrite_links_in_md(md: &str, mut rewrite: impl FnMut(&str, &str) -> String) 
         if ft.feed_line(line) {
             out.push_str(line);
         } else {
-            out.push_str(&rewrite_md_links_line(line, &mut rewrite));
+            out.push_str(&digest::rewrite_md_links_line(line, &mut rewrite));
         }
         if has_nl {
             out.push('\n');
@@ -1891,7 +2145,7 @@ fn format_fetched_body_checked(
                 let mut sliced = all_lines[s_idx..e_idx].join("\n");
                 if start_l > 1 || e_idx < total_lines {
                     sliced.push_str(&format!(
-                        "\n\n[showing lines {start_l}-{e_idx} of {total_lines} — pass --lines 0 for all]"
+                        "\n\n[showing lines {start_l}-{e_idx} of {total_lines} — omit --lines for all]"
                     ));
                 }
                 md = sliced;
@@ -1932,10 +2186,20 @@ pub fn apply_max_chars(text: String, max_chars: usize) -> String {
         .map(|rel| search_start + rel)
         .unwrap_or(cut_byte);
     let shown_chars = text[..snap].chars().count();
-    format!(
-        "{}\n\n[truncated at {shown_chars} / {total_chars} chars — pass --max-chars 0 for full output]",
-        text[..snap].trim_end()
-    )
+    let head = text[..snap].trim_end();
+    let mut ft = digest::FenceTracker::default();
+    for line in head.lines() {
+        ft.feed_line(line);
+    }
+    if let Some(close) = ft.closing_fence() {
+        format!(
+            "{head}\n{close}\n\n[truncated at {shown_chars} / {total_chars} chars — pass --max-chars 0 for full output]"
+        )
+    } else {
+        format!(
+            "{head}\n\n[truncated at {shown_chars} / {total_chars} chars — pass --max-chars 0 for full output]"
+        )
+    }
 }
 
 fn ensure_trailing_newline(mut s: String) -> String {
@@ -2147,6 +2411,7 @@ pub async fn run_websearch_with_env(
             },
             false,
             false,
+            None,
         )
     });
     let fetched = join_all(futs).await;
@@ -2208,7 +2473,7 @@ async fn query_provider(
 ) -> Result<Vec<SearchHit>, String> {
     let resp = match provider {
         SearchProvider::Brave(key) => rt
-            .client
+            .strict_client
             .get("https://api.search.brave.com/res/v1/web/search")
             .query(&[("q", query), ("count", &limit.to_string())])
             .header("X-Subscription-Token", key)
@@ -2218,7 +2483,7 @@ async fn query_provider(
             .await
             .map_err(|e| e.to_string())?,
         SearchProvider::Tavily(key) => rt
-            .client
+            .strict_client
             .post("https://api.tavily.com/search")
             .json(&serde_json::json!({
                 "api_key": key,
@@ -2231,7 +2496,7 @@ async fn query_provider(
             .await
             .map_err(|e| e.to_string())?,
         SearchProvider::Exa(key) => rt
-            .client
+            .strict_client
             .post("https://api.exa.ai/search")
             .header("x-api-key", key)
             .json(&serde_json::json!({
@@ -2245,7 +2510,7 @@ async fn query_provider(
             .map_err(|e| e.to_string())?,
         SearchProvider::Searxng(base) => {
             let url = format!("{}/search", base.trim_end_matches('/'));
-            rt.client
+            rt.provider_client
                 .get(url)
                 .query(&[("q", query), ("format", "json")])
                 .header(ACCEPT, "application/json")
@@ -2586,7 +2851,9 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
         let rt = WebRuntime {
-            client: Client::new(),
+            strict_client: Client::new(),
+            loopback_client: Client::new(),
+            provider_client: Client::new(),
             cache_dir: tmp.clone(),
             mem_cache: Mutex::new(HashMap::new()),
         };
@@ -2680,7 +2947,13 @@ mod tests {
 
     #[tokio::test]
     async fn out_bare_parent_304_with_location_and_binary_atomic_cleanup() {
-        ensure_parent_dir(Path::new("bare_filename.md")).unwrap();
+        let bare_dir = std::env::temp_dir().join(format!("fastsh_web_bare_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&bare_dir);
+        fs::create_dir_all(&bare_dir).unwrap();
+        let mut bare_atomic = SafeAtomicFile::create(&bare_dir.join("bare_filename.md"), None, false).unwrap();
+        bare_atomic.write_all(b"ok").unwrap();
+        bare_atomic.commit().unwrap();
+        let _ = fs::remove_dir_all(&bare_dir);
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2794,5 +3067,355 @@ mod tests {
         let _ = fs::remove_file(&cached_txt);
         let _ = fs::remove_file(&meta_path);
         let _ = fs::remove_dir_all(&bin_dir);
+    }
+
+    #[tokio::test]
+    async fn ssrf_blocks_imds_reserved_cidrs_dns_failure_and_cross_origin_redirects() {
+        let blocked_everywhere = [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/",
+            "http://172.16.0.1/",
+            "http://192.168.1.1/",
+            "http://0.0.0.0/",
+            "http://0.10.20.30/",
+            "http://240.0.0.1/",
+            "http://192.0.0.1/",
+            "http://[64:ff9b::1]/",
+            "http://[::ffff:169.254.169.254]/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[2002:a00:1::1]/",
+            "http://[2001::1]/",
+            "http://[fec0::1]/",
+            "http://[fc00::1]/",
+            "http://[fe80::1]/",
+            "http://metadata.google.internal/",
+        ];
+        for url in blocked_everywhere {
+            assert!(
+                validate_url_ssrf(url, true).await.is_err(),
+                "LoopbackOnly should block {url}"
+            );
+            assert!(
+                validate_url_ssrf(url, false).await.is_err(),
+                "Strict should block {url}"
+            );
+        }
+
+        // Fail-closed on DNS resolution failure
+        assert!(
+            validate_url_ssrf("http://nonexistent-ssrf-test.invalid/", false)
+                .await
+                .is_err()
+        );
+        assert!(
+            validate_url_ssrf("http://nonexistent-ssrf-test.invalid/", true)
+                .await
+                .is_err()
+        );
+
+        // Direct fetch_url to IMDS is blocked immediately
+        let imds_res = fetch_url(FetchOptions {
+            url: "http://169.254.169.254/latest/meta-data/".into(),
+            raw: false,
+            fresh: true,
+            keep_links: false,
+            max_chars: 0,
+            lines: None,
+            find: None,
+            section: None,
+            query: None,
+            timeout_ms: Some(1_000),
+            out_file: None,
+        })
+        .await;
+        assert_eq!(imds_res.exit_code, 2);
+        assert!(
+            imds_res.stderr.contains("blocked by SSRF guard"),
+            "unexpected stderr: {}",
+            imds_res.stderr
+        );
+
+        // Direct SsrfSafeResolver checks
+        use reqwest::dns::Resolve;
+        let strict_res = SsrfSafeResolver {
+            policy: SsrfPolicy::Strict,
+        };
+        assert!(strict_res
+            .resolve("localhost".parse().unwrap())
+            .await
+            .is_err());
+        assert!(strict_res
+            .resolve("nonexistent-ssrf-test.invalid".parse().unwrap())
+            .await
+            .is_err());
+        let loop_res = SsrfSafeResolver {
+            policy: SsrfPolicy::LoopbackOnly,
+        };
+        assert!(loop_res
+            .resolve("metadata".parse().unwrap())
+            .await
+            .is_err());
+
+        // Loopback server redirect tests: same-origin allowed, cross-origin IMDS/other-port blocked
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let other_port = addr.port().wrapping_add(1).max(1025);
+        let srv = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let resp = if path == "/redir-imds" {
+                    "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                } else if path == "/redir-other-port" {
+                    format!("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{other_port}/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                } else if path == "/redir-same" {
+                    "HTTP/1.1 302 Found\r\nLocation: /ok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 7\r\nConnection: close\r\n\r\nSAME_OK".to_string()
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let mk_opts = |url: String| FetchOptions {
+            url,
+            raw: false,
+            fresh: true,
+            keep_links: false,
+            max_chars: 0,
+            lines: None,
+            find: None,
+            section: None,
+            query: None,
+            timeout_ms: Some(3_000),
+            out_file: None,
+        };
+
+        let r_imds = fetch_url(mk_opts(format!("http://{addr}/redir-imds"))).await;
+        assert_eq!(r_imds.exit_code, 2, "IMDS redirect not blocked: {:?}", r_imds);
+        assert!(r_imds.stderr.contains("blocked by SSRF guard"));
+
+        let r_port = fetch_url(mk_opts(format!("http://{addr}/redir-other-port"))).await;
+        assert_eq!(r_port.exit_code, 2, "cross-origin port redirect not blocked: {:?}", r_port);
+        assert!(r_port.stderr.contains("blocked by SSRF guard"));
+
+        let r_same = fetch_url(mk_opts(format!("http://{addr}/redir-same"))).await;
+        assert_eq!(r_same.exit_code, 0, "same-origin redirect failed: {:?}", r_same);
+        assert!(r_same.stdout.contains("SAME_OK"));
+
+        srv.abort();
+    }
+
+    #[test]
+    fn deep_dom_does_not_stack_overflow_and_link_scanner_is_linear() {
+        let deep_html = format!(
+            "<html><head><title>Deep</title></head><body><main>{}<p>Deep inner paragraph survives cleanly with enough words for distillation.</p>{}</main></body></html>",
+            "<div>".repeat(5_000),
+            "</div>".repeat(5_000)
+        );
+        let md = distill_html(&deep_html).expect("deep DOM should distill without stack overflow");
+        assert!(md.contains("Deep inner paragraph survives cleanly"));
+
+        let start = Instant::now();
+        let base = Url::parse("https://docs.example.test/page").unwrap();
+        let huge_line = format!("{}[link](rel.md)", "[".repeat(60_000));
+        let canon = canonicalize_md_links(&huge_line, &base);
+        assert!(canon.contains("https://docs.example.test/rel.md"));
+        let disp = strip_doc_links_for_display(&canon, Some(&base), false, false);
+        assert!(disp.ends_with("link"));
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "link scanner took too long: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn out_file_rejects_directories_streams_raw_over_2mb_and_enforces_cap() {
+        let base = std::env::temp_dir().join(format!("fastsh_web_out_p0_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root_dir = base.join("sandbox");
+        let sub_dir = root_dir.join("existing_dir");
+        fs::create_dir_all(&sub_dir).unwrap();
+
+        let count_tmps = |dir: &Path| -> usize {
+            fs::read_dir(dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+                .count()
+        };
+
+        // 1. Directory targets and root escapes rejected BEFORE temp file creation
+        for bad in [
+            PathBuf::from("."),
+            sub_dir.clone(),
+            PathBuf::from(format!("{}/", sub_dir.display())),
+            root_dir.join("..").join("escape.txt"),
+        ] {
+            let res = fetch_url_with_root(
+                FetchOptions {
+                    url: "http://127.0.0.1:1/unused".into(),
+                    raw: false,
+                    fresh: true,
+                    keep_links: false,
+                    max_chars: 0,
+                    lines: None,
+                    find: None,
+                    section: None,
+                    query: None,
+                    timeout_ms: Some(1_000),
+                    out_file: Some(bad.clone()),
+                },
+                Some(&root_dir),
+            )
+            .await;
+            assert_ne!(res.exit_code, 0, "target {:?} must fail", bad);
+        }
+        assert_eq!(count_tmps(&root_dir), 0);
+        assert_eq!(count_tmps(&sub_dir), 0);
+        assert!(!base.join("escape.txt").exists());
+
+        // 2. Local server with >2 MiB text/html and >50 MiB stream
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let big_html = format!(
+            "<!doctype html><html><body><p>{}</p></body></html>",
+            "A".repeat(2 * 1024 * 1024 + 512 * 1024)
+        );
+        let big_html_len = big_html.len();
+        let big_html_arc = std::sync::Arc::new(big_html);
+        let srv = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let html = big_html_arc.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    if path == "/big-html" {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            html.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(html.as_bytes()).await;
+                    } else if path == "/too-large" {
+                        let total = MAX_BINARY_SAVE_BYTES + 65_536;
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let chunk = vec![b'Z'; 65_536];
+                        let mut sent = 0;
+                        while sent < total {
+                            let n = (total - sent).min(chunk.len());
+                            if sock.write_all(&chunk[..n]).await.is_err() {
+                                break;
+                            }
+                            sent += n;
+                        }
+                    }
+                });
+            }
+        });
+
+        let html_out = root_dir.join("raw_page.html");
+        let res_html = fetch_url_with_root(
+            FetchOptions {
+                url: format!("http://{addr}/big-html"),
+                raw: false,
+                fresh: true,
+                keep_links: false,
+                max_chars: 0,
+                lines: None,
+                find: None,
+                section: None,
+                query: None,
+                timeout_ms: Some(10_000),
+                out_file: Some(html_out.clone()),
+            },
+            Some(&root_dir),
+        )
+        .await;
+        assert_eq!(res_html.exit_code, 0, "stderr: {}", res_html.stderr);
+        let saved = fs::read_to_string(&html_out).unwrap();
+        assert_eq!(saved.len(), big_html_len, "raw -o must not truncate at 2 MiB");
+        assert!(saved.starts_with("<!doctype html>"));
+        assert!(!saved.contains("[stream capped at 2MB]"));
+
+        let cap_out = root_dir.join("keep_existing.txt");
+        fs::write(&cap_out, b"KEEP_ME_INTACT").unwrap();
+        let res_cap = fetch_url_with_root(
+            FetchOptions {
+                url: format!("http://{addr}/too-large"),
+                raw: false,
+                fresh: true,
+                keep_links: false,
+                max_chars: 0,
+                lines: None,
+                find: None,
+                section: None,
+                query: None,
+                timeout_ms: Some(15_000),
+                out_file: Some(cap_out.clone()),
+            },
+            Some(&root_dir),
+        )
+        .await;
+        assert_ne!(res_cap.exit_code, 0, "exceeding save cap must fail non-zero");
+        assert_eq!(
+            fs::read(&cap_out).unwrap(),
+            b"KEEP_ME_INTACT",
+            "existing file must stay intact when -o exceeds cap"
+        );
+        assert_eq!(count_tmps(&root_dir), 0);
+
+        srv.abort();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn apply_max_chars_closes_open_fences_and_lines_hint_is_consistent() {
+        let md = "# Title\n\n```rust\nfn main() {\n    println!(\"hello world\");\n}\n```\n";
+        let cut = apply_max_chars(md.to_string(), 34);
+        assert!(cut.contains("truncated at"));
+        let fence_lines = cut.lines().filter(|l| l.trim().starts_with("```")).count();
+        assert_eq!(fence_lines % 2, 0, "unclosed fence in:\n{cut}");
+
+        let opts = FetchOptions {
+            url: "https://example.test/doc".into(),
+            raw: false,
+            fresh: false,
+            keep_links: false,
+            max_chars: 0,
+            lines: Some((1, 2)),
+            find: None,
+            section: None,
+            query: None,
+            timeout_ms: None,
+            out_file: None,
+        };
+        let sliced = format_fetched_body("L1\nL2\nL3\nL4\n".into(), &opts);
+        assert!(!sliced.contains("--lines 0"), "contradictory --lines 0 hint:\n{sliced}");
+        assert!(sliced.contains("omit --lines"), "expected omit --lines hint:\n{sliced}");
     }
 }
