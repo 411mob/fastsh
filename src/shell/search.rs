@@ -3,7 +3,7 @@ use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use aho_corasick::AhoCorasick;
@@ -24,17 +24,21 @@ use crate::encoding::{
     for_each_decoded_slice_line, probe_needs_fallback, resolve_encoding_mode, to_grep_encoding,
     EncodingMode, PipeReaderAdapter, FALLBACK_PROBE_BYTES,
 };
-use crate::workspace_cache::{self, CachedFileEntry, DirWatcher};
+use crate::workspace_cache::{
+    self, CachedFileEntry, DirWatcher, SearchReadResult, TreeBuildGuard, TreeLookup,
+};
 
 use super::exec::dispatch_subcommand;
 use super::fence::{canonicalize_clean, ExecCtx, PathAccess};
 use super::fs_ops::{arg_strings, format_path_display, stdin_is_connected};
 use super::ExecStats;
 
-static ACTIVE_WALKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static ACTIVE_WALKS: AtomicUsize = AtomicUsize::new(0);
 
 type CachedByteRecord = (PathBuf, u64, u128, Arc<Vec<u8>>);
 type SharedCachedByteRecords = Arc<Mutex<Vec<CachedByteRecord>>>;
+type BinaryProbeRecord = (PathBuf, u64, u128);
+type SharedBinaryProbeRecords = Arc<Mutex<Vec<BinaryProbeRecord>>>;
 
 struct WalkPermit;
 impl WalkPermit {
@@ -330,59 +334,96 @@ impl WorkspaceWalk {
         }
 
         let cache = workspace_cache::global();
+        let mut lead_guard: Option<TreeBuildGuard> = None;
         if cfg.standard_filters && cfg.roots.len() == 1 && cfg.roots[0].is_dir() {
-            if let Some(tree) = cache.get_tree(&cfg.roots[0], cfg.hidden, cfg.no_ignore, cfg.max_depth) {
+            let hot_tree = if ov.is_none() {
+                match cache.get_or_lead_tree(
+                    &cfg.roots[0],
+                    cfg.hidden,
+                    cfg.no_ignore,
+                    cfg.max_depth,
+                    Some(&ctx.stats.abort_flag),
+                ) {
+                    TreeLookup::Hit(tree) => Some(tree),
+                    TreeLookup::Lead(guard) => {
+                        lead_guard = Some(guard);
+                        None
+                    }
+                    TreeLookup::Bypass => None,
+                }
+            } else {
+                cache.get_tree(&cfg.roots[0], cfg.hidden, cfg.no_ignore, cfg.max_depth)
+            };
+            if let Some(tree) = hot_tree {
                 let entries = &tree.entries;
                 if !entries.is_empty() {
+                    const STEAL_CHUNK: usize = 16;
                     let _permit = WalkPermit::acquire();
                     let workers = _permit.threads().min(entries.len()).max(1);
-                    let chunk_sz = entries.len().div_ceil(workers);
+                    let next_idx = AtomicUsize::new(0);
+                    let cwd_is_root = workspace_cache::paths_equal_ci(cfg.cwd, &tree.root);
                     std::thread::scope(|s| {
-                        for chunk in entries.chunks(chunk_sz) {
+                        for _ in 0..workers {
                             let init_ref = &init_worker;
                             let visit_ref = &visit;
                             let flush_ref = &flush_worker;
+                            let next_ref = &next_idx;
                             s.spawn(move || {
                                 let mut state = init_ref();
-                                for e in chunk {
+                                loop {
+                                    let start = next_ref.fetch_add(STEAL_CHUNK, Ordering::Relaxed);
+                                    if start >= entries.len() {
+                                        break;
+                                    }
+                                    let end = (start + STEAL_CHUNK).min(entries.len());
+                                    for e in &entries[start..end] {
+                                        if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                                            break;
+                                        }
+                                        if files_only && !e.is_file {
+                                            continue;
+                                        }
+                                        if ctx.root.is_some()
+                                            && e.is_symlink
+                                            && ctx
+                                                .resolve_path(
+                                                    cfg.cwd,
+                                                    &e.abs_path.to_string_lossy(),
+                                                    PathAccess::Read,
+                                                )
+                                                .is_err()
+                                        {
+                                            continue;
+                                        }
+                                        if !matches_types(&e.ext_lower, cfg.types) {
+                                            continue;
+                                        }
+                                        if let Some(ov_ref) = ov {
+                                            if !Self::override_allows(ov_ref, &e.abs_path, e.is_dir)
+                                            {
+                                                continue;
+                                            }
+                                        }
+                                        let rel = if cwd_is_root && !e.rel_path.is_empty() {
+                                            e.rel_path.clone()
+                                        } else {
+                                            format_path_display(cfg.cwd, &e.abs_path)
+                                        };
+                                        let walked = WalkedFile {
+                                            abs_path: e.abs_path.clone(),
+                                            rel_path: rel,
+                                            file_name: e.file_name.clone(),
+                                            ext_lower: e.ext_lower.clone(),
+                                            is_dir: e.is_dir,
+                                            is_file: e.is_file,
+                                            is_symlink: e.is_symlink,
+                                            watched: true,
+                                        };
+                                        visit_ref(&mut state, &walked, None);
+                                    }
                                     if ctx.stats.abort_flag.load(Ordering::Relaxed) {
                                         break;
                                     }
-                                    if files_only && !e.is_file {
-                                        continue;
-                                    }
-                                    if ctx.root.is_some()
-                                        && e.is_symlink
-                                        && ctx
-                                            .resolve_path(
-                                                cfg.cwd,
-                                                &e.abs_path.to_string_lossy(),
-                                                PathAccess::Read,
-                                            )
-                                            .is_err()
-                                    {
-                                        continue;
-                                    }
-                                    if !matches_types(&e.ext_lower, cfg.types) {
-                                        continue;
-                                    }
-                                    if let Some(ov_ref) = ov {
-                                        if !Self::override_allows(ov_ref, &e.abs_path, e.is_dir) {
-                                            continue;
-                                        }
-                                    }
-                                    let rel = format_path_display(cfg.cwd, &e.abs_path);
-                                    let walked = WalkedFile {
-                                        abs_path: e.abs_path.clone(),
-                                        rel_path: rel,
-                                        file_name: e.file_name.clone(),
-                                        ext_lower: e.ext_lower.clone(),
-                                        is_dir: e.is_dir,
-                                        is_file: e.is_file,
-                                        is_symlink: e.is_symlink,
-                                        watched: true,
-                                    };
-                                    visit_ref(&mut state, &walked, None);
                                 }
                                 flush_ref(state);
                             });
@@ -422,6 +463,7 @@ impl WorkspaceWalk {
 
         let collected_tree: Arc<Mutex<Vec<CachedFileEntry>>> = Arc::new(Mutex::new(Vec::new()));
         let collected_bytes: SharedCachedByteRecords = Arc::new(Mutex::new(Vec::new()));
+        let collected_binaries: SharedBinaryProbeRecords = Arc::new(Mutex::new(Vec::new()));
         let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let base_root = cfg.roots[0].clone();
 
@@ -431,9 +473,11 @@ impl WorkspaceWalk {
             local_tree: Vec<CachedFileEntry>,
             local_bytes: Vec<CachedByteRecord>,
             local_bytes_total: usize,
+            local_binaries: Vec<BinaryProbeRecord>,
             local_errs: Vec<String>,
             shared_tree: Arc<Mutex<Vec<CachedFileEntry>>>,
             shared_bytes: SharedCachedByteRecords,
+            shared_binaries: SharedBinaryProbeRecords,
             shared_errs: Arc<Mutex<Vec<String>>>,
         }
         impl<S, Flush: Fn(S) + Sync> Drop for WorkerFlush<'_, S, Flush> {
@@ -449,6 +493,11 @@ impl WorkspaceWalk {
                 if !self.local_bytes.is_empty() {
                     if let Ok(mut g) = self.shared_bytes.lock() {
                         g.append(&mut self.local_bytes);
+                    }
+                }
+                if !self.local_binaries.is_empty() {
+                    if let Ok(mut g) = self.shared_binaries.lock() {
+                        g.append(&mut self.local_binaries);
                     }
                 }
                 if !self.local_errs.is_empty() {
@@ -467,9 +516,11 @@ impl WorkspaceWalk {
                     local_tree: Vec::new(),
                     local_bytes: Vec::new(),
                     local_bytes_total: 0,
+                    local_binaries: Vec::new(),
                     local_errs: Vec::new(),
                     shared_tree: collected_tree.clone(),
                     shared_bytes: collected_bytes.clone(),
+                    shared_binaries: collected_binaries.clone(),
                     shared_errs: errors.clone(),
                 };
                 let visit_ref = &visit;
@@ -548,10 +599,10 @@ impl WorkspaceWalk {
                                 let mut bytes = Vec::with_capacity(sz as usize);
                                 f.read_to_end(&mut bytes).ok()?;
                                 let arc_bytes = Arc::new(bytes);
-                                if wf.local_bytes_total < 8 * 1024 * 1024
-                                    && memchr::memchr(0, &arc_bytes[..arc_bytes.len().min(8192)])
-                                        .is_none()
-                                {
+                                let sample = &arc_bytes[..arc_bytes.len().min(8192)];
+                                if workspace_cache::is_binary_sample(sample) {
+                                    wf.local_binaries.push((path.to_path_buf(), sz, mt));
+                                } else if wf.local_bytes_total < 8 * 1024 * 1024 {
                                     wf.local_bytes_total += arc_bytes.len();
                                     wf.local_bytes.push((
                                         path.to_path_buf(),
@@ -562,6 +613,12 @@ impl WorkspaceWalk {
                                 }
                                 Some(arc_bytes)
                             } else {
+                                let mut probe = [0u8; 8192];
+                                if let Ok(n) = f.read(&mut probe) {
+                                    if workspace_cache::is_binary_sample(&probe[..n]) {
+                                        wf.local_binaries.push((path.to_path_buf(), sz, mt));
+                                    }
+                                }
                                 None
                             }
                         })
@@ -615,8 +672,13 @@ impl WorkspaceWalk {
                 let batch_bytes =
                     std::mem::take(&mut *collected_bytes.lock().unwrap_or_else(|e| e.into_inner()));
                 cache.put_file_bytes_batch(batch_bytes);
+                let batch_bins = std::mem::take(
+                    &mut *collected_binaries.lock().unwrap_or_else(|e| e.into_inner()),
+                );
+                cache.put_binary_batch(batch_bins);
             }
         }
+        drop(lead_guard);
 
         Ok(VisitOutcome {
             errors: errs,
@@ -999,7 +1061,11 @@ fn search_one_file(
     let bytes_opt = if let Some(b) = preloaded_bytes {
         Some(b)
     } else if watched {
-        cached_search_bytes(path, text_mode)?
+        match workspace_cache::global().read_or_probe_for_search(path, text_mode)? {
+            SearchReadResult::SkipBinary => return Ok(None),
+            SearchReadResult::Bytes(b) => Some(b),
+            SearchReadResult::StreamFromDisk => None,
+        }
     } else {
         None
     };
@@ -1014,6 +1080,16 @@ fn search_one_file(
                     text_mode,
                 )
             });
+        let can_fast_reject = !is_explicit
+            && !invert_match
+            && !use_fb
+            && !matches!(encoding_mode, EncodingMode::Explicit(_))
+            && !bytes.starts_with(b"\xEF\xBB\xBF")
+            && !(encoding_mode.bom_sniffing()
+                && (bytes.starts_with(b"\xFF\xFE") || bytes.starts_with(b"\xFE\xFF")));
+        if can_fast_reject && !matcher.is_match(&bytes).unwrap_or(true) {
+            return Ok(None);
+        }
         let s = if use_fb {
             fallback_searcher.unwrap_or(active_searcher)
         } else {
@@ -1483,18 +1559,6 @@ pub(super) fn run_search_sync(
     Ok((code, out, err_out))
 }
 
-fn cached_search_bytes(path: &Path, text_mode: bool) -> io::Result<Option<Arc<Vec<u8>>>> {
-    let cache = workspace_cache::global();
-    if let Some(bytes) = cache.get_cached_bytes(path) {
-        return Ok(Some(bytes));
-    }
-    let meta = fs::metadata(path)?;
-    if !text_mode && meta.len() <= workspace_cache::MAX_SINGLE_CACHED_FILE_BYTES as u64 {
-        return cache.read_file_for_watched_walk(path).map(Some);
-    }
-    Ok(None)
-}
-
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn search_cached_tree(
@@ -1526,9 +1590,10 @@ pub(super) fn search_cached_tree(
         return Ok((1, String::new(), String::new()));
     }
     let ov = WorkspaceWalk::compile_overrides(cwd, globs).map_err(|e| (2, e))?;
+    const STEAL_CHUNK: usize = 16;
     let _permit = WalkPermit::acquire();
     let workers = _permit.threads().min(entries.len()).max(1);
-    let chunk_sz = entries.len().div_ceil(workers);
+    let next_idx = AtomicUsize::new(0);
     let found_any = AtomicBool::new(false);
     let shard_results = Mutex::new(Vec::<(String, String)>::new());
     let explicit_grep_enc = match encoding_mode {
@@ -1539,12 +1604,13 @@ pub(super) fn search_cached_tree(
     let errors = Mutex::new(Vec::<String>::new());
 
     std::thread::scope(|s| {
-        for chunk in entries.chunks(chunk_sz) {
+        for _ in 0..workers {
             let found_any_ref = &found_any;
             let shard_results_ref = &shard_results;
             let explicit_grep_enc_worker = explicit_grep_enc.clone();
             let errors = &errors;
             let ov_ref = ov.as_ref();
+            let next_ref = &next_idx;
             s.spawn(move || {
                 let mut local = Vec::new();
                 let bin_det = if text_mode {
@@ -1576,63 +1642,75 @@ pub(super) fn search_cached_tree(
                 } else {
                     None
                 };
-                for e in chunk {
+                loop {
+                    let start = next_ref.fetch_add(STEAL_CHUNK, Ordering::Relaxed);
+                    if start >= entries.len() {
+                        break;
+                    }
+                    let end = (start + STEAL_CHUNK).min(entries.len());
+                    for e in &entries[start..end] {
+                        if ctx.stats.abort_flag.load(Ordering::Relaxed)
+                            || (quiet && found_any_ref.load(Ordering::Relaxed))
+                        {
+                            break;
+                        }
+                        if !e.is_file {
+                            continue;
+                        }
+                        if ctx.root.is_some()
+                            && e.is_symlink
+                            && ctx
+                                .resolve_path(cwd, &e.abs_path.to_string_lossy(), PathAccess::Read)
+                                .is_err()
+                        {
+                            continue;
+                        }
+                        if !matches_types(&e.ext_lower, types) {
+                            continue;
+                        }
+                        if let Some(ov_r) = ov_ref {
+                            if !WorkspaceWalk::override_allows(ov_r, &e.abs_path, e.is_dir) {
+                                continue;
+                            }
+                        }
+                        let display = format_path_display(cwd, &e.abs_path);
+                        match search_one_file(
+                            &e.abs_path,
+                            &display,
+                            None,
+                            false,
+                            true,
+                            matcher,
+                            &mut searcher,
+                            fallback_searcher.as_mut(),
+                            invert_match,
+                            only_matching,
+                            quiet,
+                            count_only,
+                            files_with_matches,
+                            show_prefix,
+                            line_nums,
+                            text_mode,
+                            encoding_mode,
+                            fallback_enc,
+                            found_any_ref,
+                            &ctx.stats.abort_flag,
+                        ) {
+                            Ok(Some(chunk_out)) => local.push((display, chunk_out)),
+                            Ok(None) => {}
+                            Err(err) => {
+                                if is_rg {
+                                    if let Ok(mut errors) = errors.lock() {
+                                        errors.push(format!("rg: {display}: {err}\n"));
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if ctx.stats.abort_flag.load(Ordering::Relaxed)
                         || (quiet && found_any_ref.load(Ordering::Relaxed))
                     {
                         break;
-                    }
-                    if !e.is_file {
-                        continue;
-                    }
-                    if ctx.root.is_some()
-                        && e.is_symlink
-                        && ctx
-                            .resolve_path(cwd, &e.abs_path.to_string_lossy(), PathAccess::Read)
-                            .is_err()
-                    {
-                        continue;
-                    }
-                    if !matches_types(&e.ext_lower, types) {
-                        continue;
-                    }
-                    if let Some(ov_r) = ov_ref {
-                        if !WorkspaceWalk::override_allows(ov_r, &e.abs_path, e.is_dir) {
-                            continue;
-                        }
-                    }
-                    let display = format_path_display(cwd, &e.abs_path);
-                    match search_one_file(
-                        &e.abs_path,
-                        &display,
-                        None,
-                        false,
-                        true,
-                        matcher,
-                        &mut searcher,
-                        fallback_searcher.as_mut(),
-                        invert_match,
-                        only_matching,
-                        quiet,
-                        count_only,
-                        files_with_matches,
-                        show_prefix,
-                        line_nums,
-                        text_mode,
-                        encoding_mode,
-                        fallback_enc,
-                        found_any_ref,
-                        &ctx.stats.abort_flag,
-                    ) {
-                        Ok(Some(chunk_out)) => local.push((display, chunk_out)),
-                        Ok(None) => {}
-                        Err(err) => {
-                            if is_rg {
-                                if let Ok(mut errors) = errors.lock() {
-                                    errors.push(format!("rg: {display}: {err}\n"));
-                                }
-                            }
-                        }
                     }
                 }
                 if !local.is_empty() {
@@ -1800,15 +1878,16 @@ fn run_rg_counts(
                 local_errs: Vec::new(),
             },
             |ws, entry, preloaded| {
-                let bytes_opt = if preloaded.is_some() {
-                    Ok(preloaded)
+                let bytes_res = if let Some(b) = preloaded {
+                    Ok(SearchReadResult::Bytes(b))
                 } else if entry.watched {
-                    cached_search_bytes(&entry.abs_path, text_mode)
+                    workspace_cache::global().read_or_probe_for_search(&entry.abs_path, text_mode)
                 } else {
-                    Ok(None)
+                    Ok(SearchReadResult::StreamFromDisk)
                 };
-                let res = match bytes_opt {
-                    Ok(Some(bytes)) => {
+                let res = match bytes_res {
+                    Ok(SearchReadResult::SkipBinary) => Ok(()),
+                    Ok(SearchReadResult::Bytes(bytes)) => {
                         for_each_decoded_slice_line(
                             &bytes,
                             encoding_mode,
@@ -1818,7 +1897,7 @@ fn run_rg_counts(
                         );
                         Ok(())
                     }
-                    Ok(None) => File::open(&entry.abs_path).and_then(|file| {
+                    Ok(SearchReadResult::StreamFromDisk) => File::open(&entry.abs_path).and_then(|file| {
                         for_each_decoded_line(
                             file,
                             encoding_mode,
@@ -2025,12 +2104,21 @@ pub(super) fn run_fd_sync(
         let rest: Vec<PathBuf> = iter
             .map(|p| ctx.resolve_path(cwd, &p, PathAccess::Read))
             .collect::<Result<Vec<_>, _>>()?;
-        let roots = if rest.is_empty() {
-            vec![ctx.resolve_path(cwd, ".", PathAccess::Read)?]
+        let lone_dir_root: Option<PathBuf> = if rest.is_empty() {
+            match ctx.resolve_path(cwd, &pat, PathAccess::Read) {
+                Ok(p) if p.is_dir() => Some(p),
+                _ => None,
+            }
         } else {
-            rest
+            None
         };
-        (Some(pat), roots)
+        if let Some(dir_root) = lone_dir_root {
+            (None, vec![dir_root])
+        } else if rest.is_empty() {
+            (Some(pat), vec![ctx.resolve_path(cwd, ".", PathAccess::Read)?])
+        } else {
+            (Some(pat), rest)
+        }
     };
     let roots: Vec<PathBuf> = roots
         .into_iter()

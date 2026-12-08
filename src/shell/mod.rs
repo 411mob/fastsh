@@ -2790,4 +2790,60 @@ mod tests {
         workspace_cache::global().unwatch_root(&base);
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[tokio::test]
+    async fn fd_lone_existing_dir_positional_lists_directory_and_rg_fast_reject_handles_crlf() {
+        let base = std::env::temp_dir().join(format!("fastsh_fd_rg_p22_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let target_dir = base.join("apps").join("src");
+        let other_dir = base.join("other_dir_with_src_name");
+        fs::create_dir_all(&target_dir).unwrap();
+        fs::create_dir_all(&other_dir).unwrap();
+        fs::write(target_dir.join("main.rs"), "line1\r\nhello\r\nworld\r\n").unwrap();
+        fs::write(target_dir.join("lib.rs"), "no_match_here\r\n").unwrap();
+        fs::write(other_dir.join("decoy_src_file.txt"), "decoy").unwrap();
+        let cwd = base.to_string_lossy().into_owned();
+
+        // 1. Lone relative existing directory positional lists files inside `apps/src`, NOT matching `decoy_src_file.txt`
+        let r_fd_rel = run_command("fd -H --no-ignore -t f apps/src", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_fd_rel.exit_code, 0, "stderr: {}", r_fd_rel.stderr);
+        assert!(r_fd_rel.stdout.contains("main.rs"), "{}", r_fd_rel.stdout);
+        assert!(r_fd_rel.stdout.contains("lib.rs"), "{}", r_fd_rel.stdout);
+        assert!(!r_fd_rel.stdout.contains("decoy_src_file.txt"), "{}", r_fd_rel.stdout);
+
+        // 2. Lone absolute directory positional works identically
+        let abs_src = target_dir.to_string_lossy().replace('\\', "/");
+        let r_fd_abs = run_command(&format!("fd -H --no-ignore -t f \"{abs_src}\""), Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_fd_abs.exit_code, 0, "stderr: {}", r_fd_abs.stderr);
+        assert!(r_fd_abs.stdout.contains("main.rs"), "{}", r_fd_abs.stdout);
+        assert!(r_fd_abs.stdout.contains("lib.rs"), "{}", r_fd_abs.stdout);
+
+        // 3. `fd <pattern> <dir>` still filters by regex pattern
+        let r_fd_pat = run_command("fd main apps/src", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_fd_pat.exit_code, 0);
+        assert!(r_fd_pat.stdout.contains("main.rs"));
+        assert!(!r_fd_pat.stdout.contains("lib.rs"));
+
+        // 4. Warm `rg` with SIMD fast-reject still matches `^hello$` on CRLF files and skips non-matching cached files
+        let r_rg1 = run_command("rg -n \"^hello$\" apps/src", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_rg1.exit_code, 0, "stderr: {}", r_rg1.stderr);
+        assert!(r_rg1.stdout.contains("2:hello"), "{}", r_rg1.stdout);
+
+        let r_rg2 = run_command("rg -n \"^hello$\" apps/src", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_rg2.exit_code, 0, "stderr: {}", r_rg2.stderr);
+        assert!(r_rg2.stdout.contains("2:hello"), "{}", r_rg2.stdout);
+
+        workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
 }

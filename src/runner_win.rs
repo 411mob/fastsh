@@ -600,6 +600,39 @@ fn build_cmd_batch_command_line(
     Ok(wide)
 }
 
+struct CachedEnvBlock {
+    snapshot: Vec<(OsString, OsString)>,
+    block: Arc<Vec<u16>>,
+}
+
+fn build_env_block_cached(env: &HashMap<OsString, OsString>) -> Arc<Vec<u16>> {
+    static ENV_BLOCK_CACHE: OnceLock<parking_lot::Mutex<Option<CachedEnvBlock>>> = OnceLock::new();
+    let cache = ENV_BLOCK_CACHE.get_or_init(|| parking_lot::Mutex::new(None));
+    {
+        let guard = cache.lock();
+        if let Some(entry) = guard.as_ref() {
+            if entry.snapshot.len() == env.len()
+                && entry
+                    .snapshot
+                    .iter()
+                    .all(|(k, v)| env.get(k).is_some_and(|ev| ev == v))
+            {
+                return entry.block.clone();
+            }
+        }
+    }
+    let built = Arc::new(build_env_block(env));
+    let snapshot: Vec<(OsString, OsString)> = env
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    *cache.lock() = Some(CachedEnvBlock {
+        snapshot,
+        block: built.clone(),
+    });
+    built
+}
+
 fn build_env_block(env: &HashMap<OsString, OsString>) -> Vec<u16> {
     let mut dedup: HashMap<String, (OsString, OsString)> = HashMap::with_capacity(env.len());
     for (k, v) in env {
@@ -886,7 +919,7 @@ fn spawn_into_job_with_stdio(
 
     let app_w = to_wide_null(actual_prog.as_os_str());
     let cwd_w = to_wide_null(cwd.as_os_str());
-    let env_w = build_env_block(eff_env.as_ref());
+    let env_w = build_env_block_cached(eff_env.as_ref());
 
     let mut si_ex: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
     si_ex.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
@@ -2333,5 +2366,22 @@ mod tests {
             res.reaped_helpers
         );
         assert!(t0.elapsed() < Duration::from_secs(2), "orphan reap took {:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn build_env_block_cached_reuses_identical_and_rebuilds_on_change() {
+        let mut env1 = HashMap::new();
+        env1.insert(OsString::from("FASTSH_ENV_TEST_A"), OsString::from("1"));
+        env1.insert(OsString::from("FASTSH_ENV_TEST_B"), OsString::from("two"));
+
+        let b1 = build_env_block_cached(&env1);
+        let b2 = build_env_block_cached(&env1);
+        assert!(Arc::ptr_eq(&b1, &b2), "identical env map should reuse Arc block");
+
+        let mut env2 = env1.clone();
+        env2.insert(OsString::from("FASTSH_ENV_TEST_B"), OsString::from("changed"));
+        let b3 = build_env_block_cached(&env2);
+        assert!(!Arc::ptr_eq(&b1, &b3), "mutated env map must rebuild block");
+        assert_ne!(*b1, *b3);
     }
 }
