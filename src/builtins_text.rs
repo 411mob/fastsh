@@ -18,8 +18,8 @@ use crate::args::{FlagSpec, ParseOptions, PosixArgParser};
 use crate::output;
 use crate::runner_win;
 use crate::shell::{
-    arg_strings, dispatch_subcommand, read_text_inputs, stdin_is_connected, ExecCtx, ExecStats,
-    PathAccess,
+    arg_strings, dispatch_subcommand, format_path_display, read_text_inputs, stdin_is_connected,
+    ExecCtx, ExecStats, PathAccess,
 };
 use crate::workspace_cache;
 
@@ -77,19 +77,44 @@ impl RangeSpec {
                 return Err(format!("cut: invalid range '{spec}'"));
             }
             if let Some((a, b)) = p.split_once('-') {
-                let start = if a.is_empty() {
+                let a_tr = a.trim();
+                let b_tr = b.trim();
+                if a_tr.is_empty() && b_tr.is_empty() {
+                    return Err(format!("cut: invalid range '{spec}'"));
+                }
+                let start = if a_tr.is_empty() {
                     1
                 } else {
-                    a.parse::<usize>().map_err(|_| format!("cut: invalid range '{spec}'"))?.max(1)
+                    let v = a_tr
+                        .parse::<usize>()
+                        .map_err(|_| format!("cut: invalid range '{spec}'"))?;
+                    if v == 0 {
+                        return Err(format!("cut: fields and positions are numbered from 1: '{spec}'"));
+                    }
+                    v
                 };
-                let end = if b.is_empty() {
+                let end = if b_tr.is_empty() {
                     None
                 } else {
-                    Some(b.parse::<usize>().map_err(|_| format!("cut: invalid range '{spec}'"))?.max(1))
+                    let v = b_tr
+                        .parse::<usize>()
+                        .map_err(|_| format!("cut: invalid range '{spec}'"))?;
+                    if v == 0 {
+                        return Err(format!("cut: fields and positions are numbered from 1: '{spec}'"));
+                    }
+                    if v < start {
+                        return Err(format!("cut: invalid decreasing range '{spec}'"));
+                    }
+                    Some(v)
                 };
                 ranges.push((start, end));
             } else {
-                let idx = p.parse::<usize>().map_err(|_| format!("cut: invalid range '{spec}'"))?.max(1);
+                let idx = p
+                    .parse::<usize>()
+                    .map_err(|_| format!("cut: invalid range '{spec}'"))?;
+                if idx == 0 {
+                    return Err(format!("cut: fields and positions are numbered from 1: '{spec}'"));
+                }
                 ranges.push((idx, Some(idx)));
             }
         }
@@ -103,6 +128,49 @@ impl RangeSpec {
     }
 }
 
+fn read_raw_inputs(
+    files: &[String],
+    cwd: &Path,
+    ctx: &ExecCtx,
+    stdin: &ShellPipeReader,
+    cmd_name: &str,
+    stderr: &mut ShellPipeWriter,
+) -> Result<Vec<Arc<Vec<u8>>>, i32> {
+    let targets = if files.is_empty() {
+        vec!["-".to_string()]
+    } else {
+        files.to_vec()
+    };
+    let mut out = Vec::with_capacity(targets.len());
+    for f in targets {
+        let data: Arc<Vec<u8>> = if f == "-" {
+            let mut buf = Vec::new();
+            if let Err(e) = stdin.clone().pipe_to(&mut buf) {
+                let _ = stderr.write_line(&format!("{cmd_name}: {f}: {e}"));
+                return Err(2);
+            }
+            Arc::new(buf)
+        } else {
+            let full = match ctx.resolve_path(cwd, &f, PathAccess::Read) {
+                Ok(p) => p,
+                Err(msg) => {
+                    let _ = stderr.write_line(&msg);
+                    return Err(1);
+                }
+            };
+            match workspace_cache::global().read_file_verified(&full) {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = stderr.write_line(&format!("{cmd_name}: {f}: {e}"));
+                    return Err(2);
+                }
+            }
+        };
+        out.push(data);
+    }
+    Ok(out)
+}
+
 const CUT_SPECS: &[FlagSpec] = &[
     FlagSpec::flag("only_delimited", Some('s'), Some("only-delimited")),
     FlagSpec::flag("complement", None, Some("complement")),
@@ -110,6 +178,7 @@ const CUT_SPECS: &[FlagSpec] = &[
     FlagSpec::str("fields", Some('f'), Some("fields")),
     FlagSpec::str("chars", Some('c'), Some("characters")),
     FlagSpec::str("bytes", Some('b'), Some("bytes")),
+    FlagSpec::flag("help", Some('h'), Some("help")),
 ];
 
 pub(crate) fn run_cut_sync(
@@ -127,6 +196,16 @@ pub(crate) fn run_cut_sync(
             return 1;
         }
     };
+    if parsed.has("help") {
+        let usage = PosixArgParser::format_usage(
+            "cut",
+            "[OPTIONS] [FILE...]",
+            "Print selected parts of lines from each FILE or stdin.",
+            CUT_SPECS,
+        );
+        pipe_bytes(stdout, stderr, usage.as_bytes(), b"");
+        return 0;
+    }
     let delim = parsed
         .last_str("delimiter")
         .and_then(|v| v.chars().next())
@@ -171,25 +250,48 @@ pub(crate) fn run_cut_sync(
         return 1;
     };
 
-    let lines = match read_text_inputs(&files, cwd, ctx, &stdin, "cut", stderr) {
-        Ok(l) => l,
-        Err(c) => return c,
-    };
-
     let mut out_bytes = Vec::new();
-    for line in lines {
-        let clean = line.trim_end_matches('\r');
-        match active_mode {
-            "bytes" => {
-                if let Some(ref spec) = bytes_spec {
-                    for (idx, &b) in clean.as_bytes().iter().enumerate() {
+    if active_mode == "bytes" {
+        if let Some(ref spec) = bytes_spec {
+            let raw_chunks = match read_raw_inputs(&files, cwd, ctx, &stdin, "cut", stderr) {
+                Ok(c) => c,
+                Err(c) => return c,
+            };
+            for buf in raw_chunks {
+                if buf.is_empty() {
+                    continue;
+                }
+                let mut start = 0usize;
+                while start < buf.len() {
+                    let end = memchr::memchr(b'\n', &buf[start..])
+                        .map(|off| start + off)
+                        .unwrap_or(buf.len());
+                    let line = &buf[start..end];
+                    for (idx, &b) in line.iter().enumerate() {
                         if spec.contains(idx + 1) ^ complement {
                             out_bytes.push(b);
                         }
                     }
                     out_bytes.push(b'\n');
+                    if end == buf.len() {
+                        break;
+                    }
+                    start = end + 1;
                 }
             }
+        }
+        pipe_bytes(stdout, stderr, &out_bytes, b"");
+        return 0;
+    }
+
+    let lines = match read_text_inputs(&files, cwd, ctx, &stdin, "cut", stderr) {
+        Ok(l) => l,
+        Err(c) => return c,
+    };
+
+    for line in lines {
+        let clean = line.trim_end_matches('\r');
+        match active_mode {
             "chars" => {
                 if let Some(ref spec) = chars_spec {
                     let mut tmp = [0u8; 4];
@@ -251,57 +353,130 @@ impl ShellCommand for TrCommand {
     }
 }
 
-fn expand_tr_set(spec: &str) -> Vec<char> {
+fn parse_tr_atom(bytes: &[u8], i: &mut usize) -> u8 {
+    if bytes[*i] == b'\\' && *i + 1 < bytes.len() {
+        *i += 1;
+        match bytes[*i] {
+            b'a' => {
+                *i += 1;
+                0x07
+            }
+            b'b' => {
+                *i += 1;
+                0x08
+            }
+            b'f' => {
+                *i += 1;
+                0x0c
+            }
+            b'n' => {
+                *i += 1;
+                b'\n'
+            }
+            b'r' => {
+                *i += 1;
+                b'\r'
+            }
+            b't' => {
+                *i += 1;
+                b'\t'
+            }
+            b'v' => {
+                *i += 1;
+                0x0b
+            }
+            b'\\' => {
+                *i += 1;
+                b'\\'
+            }
+            d @ b'0'..=b'7' => {
+                let max_extra = if d <= b'3' { 2 } else { 1 };
+                let mut val = (d - b'0') as u16;
+                *i += 1;
+                for _ in 0..max_extra {
+                    if *i < bytes.len() && matches!(bytes[*i], b'0'..=b'7') {
+                        val = val * 8 + (bytes[*i] - b'0') as u16;
+                        *i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                val as u8
+            }
+            other => {
+                *i += 1;
+                other
+            }
+        }
+    } else {
+        let b = bytes[*i];
+        *i += 1;
+        b
+    }
+}
+
+fn expand_tr_set(spec: &str) -> Vec<u8> {
     let mut out = Vec::new();
     let bytes = spec.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        let rest = &spec[i..];
-        if rest.starts_with("[:lower:]") {
-            out.extend('a'..='z');
-            i += 9;
-            continue;
-        } else if rest.starts_with("[:upper:]") {
-            out.extend('A'..='Z');
-            i += 9;
-            continue;
-        } else if rest.starts_with("[:digit:]") {
-            out.extend('0'..='9');
-            i += 9;
-            continue;
-        } else if rest.starts_with("[:space:]") {
-            out.extend([' ', '\t', '\n', '\r']);
-            i += 9;
+        let rest = &bytes[i..];
+        let class_hit: Option<(usize, &[u8])> = if rest.starts_with(b"[:lower:]") {
+            out.extend(b'a'..=b'z');
+            Some((9, &[]))
+        } else if rest.starts_with(b"[:upper:]") {
+            out.extend(b'A'..=b'Z');
+            Some((9, &[]))
+        } else if rest.starts_with(b"[:digit:]") {
+            out.extend(b'0'..=b'9');
+            Some((9, &[]))
+        } else if rest.starts_with(b"[:alpha:]") {
+            out.extend(b'A'..=b'Z');
+            out.extend(b'a'..=b'z');
+            Some((9, &[]))
+        } else if rest.starts_with(b"[:alnum:]") {
+            out.extend((0u8..=127).filter(|b| b.is_ascii_alphanumeric()));
+            Some((9, &[]))
+        } else if rest.starts_with(b"[:xdigit:]") {
+            out.extend((0u8..=127).filter(|b| b.is_ascii_hexdigit()));
+            Some((10, &[]))
+        } else if rest.starts_with(b"[:blank:]") {
+            out.extend(*b"\t ");
+            Some((9, &[]))
+        } else if rest.starts_with(b"[:space:]") {
+            out.extend(*b"\t\n\x0b\x0c\r ");
+            Some((9, &[]))
+        } else if rest.starts_with(b"[:cntrl:]") {
+            out.extend(0u8..=31);
+            out.push(127);
+            Some((9, &[]))
+        } else if rest.starts_with(b"[:punct:]") {
+            out.extend((0u8..=127).filter(|b| b.is_ascii_punctuation()));
+            Some((9, &[]))
+        } else if rest.starts_with(b"[:print:]") {
+            out.extend(0x20u8..=0x7e);
+            Some((9, &[]))
+        } else if rest.starts_with(b"[:graph:]") {
+            out.extend(0x21u8..=0x7e);
+            Some((9, &[]))
+        } else {
+            None
+        };
+        if let Some((advance, _)) = class_hit {
+            i += advance;
             continue;
         }
-        let ch = rest.chars().next().unwrap();
-        let clen = ch.len_utf8();
-        let actual = if ch == '\\' && i + 1 < bytes.len() {
-            let esc = spec[i + 1..].chars().next().unwrap();
-            i += 1 + esc.len_utf8();
-            match esc {
-                'n' => '\n',
-                'r' => '\r',
-                't' => '\t',
-                '0' => '\0',
-                '\\' => '\\',
-                other => other,
-            }
-        } else {
-            i += clen;
-            ch
-        };
-        if i < bytes.len() && bytes[i] == b'-' && i + 1 < bytes.len() {
-            let end_ch = spec[i + 1..].chars().next().unwrap();
-            if actual as u32 <= end_ch as u32 {
-                for code in (actual as u32)..=(end_ch as u32) {
-                    if let Some(c) = char::from_u32(code) {
-                        out.push(c);
-                    }
-                }
-                i += 1 + end_ch.len_utf8();
+
+        let actual = parse_tr_atom(bytes, &mut i);
+        if i < bytes.len() && bytes[i] == b'-' && i + 1 < bytes.len() && !bytes[i + 1..].starts_with(b"[:") {
+            let saved = i;
+            i += 1;
+            let end_b = parse_tr_atom(bytes, &mut i);
+            if actual <= end_b {
+                out.extend(actual..=end_b);
                 continue;
             }
+            i = saved;
         }
         out.push(actual);
     }
@@ -313,6 +488,7 @@ const TR_SPECS: &[FlagSpec] = &[
     FlagSpec::flag("squeeze", Some('s'), Some("squeeze-repeats")),
     FlagSpec::flag("complement", Some('c'), Some("complement")),
     FlagSpec::flag("complement", Some('C'), None),
+    FlagSpec::flag("help", Some('h'), Some("help")),
 ];
 
 pub(crate) fn run_tr_sync(
@@ -328,6 +504,16 @@ pub(crate) fn run_tr_sync(
             return 1;
         }
     };
+    if parsed.has("help") {
+        let usage = PosixArgParser::format_usage(
+            "tr",
+            "[OPTIONS] SET1 [SET2]",
+            "Translate, squeeze, or delete bytes from standard input.",
+            TR_SPECS,
+        );
+        pipe_bytes(stdout, stderr, usage.as_bytes(), b"");
+        return 0;
+    }
     let delete = parsed.has("delete");
     let squeeze = parsed.has("squeeze");
     let complement = parsed.has("complement");
@@ -342,50 +528,62 @@ pub(crate) fn run_tr_sync(
         let _ = stderr.write_line(&format!("tr: {e}"));
         return 1;
     }
-    let text = String::from_utf8_lossy(&raw);
-    let set1 = expand_tr_set(&sets[0]);
+    let set1_raw = expand_tr_set(&sets[0]);
     let set2 = sets.get(1).map(|s| expand_tr_set(s)).unwrap_or_default();
 
-    let mut out = String::with_capacity(text.len());
-    let mut last_out: Option<char> = None;
+    let mut set1_mask = [false; 256];
+    for &b in &set1_raw {
+        set1_mask[b as usize] = true;
+    }
+    let effective_set1: Vec<u8> = if complement {
+        (0u8..=255).filter(|&b| !set1_mask[b as usize]).collect()
+    } else {
+        set1_raw
+    };
 
-    for ch in text.chars() {
-        let in_set1 = set1.contains(&ch);
-        if delete && (if complement { !in_set1 } else { in_set1 }) {
+    let mut delete_mask = [false; 256];
+    if delete {
+        for &b in &effective_set1 {
+            delete_mask[b as usize] = true;
+        }
+    }
+
+    let mut trans_map: [u8; 256] = std::array::from_fn(|i| i as u8);
+    if !delete && !set2.is_empty() {
+        let last_s2 = set2[set2.len() - 1];
+        for (idx, &b) in effective_set1.iter().enumerate() {
+            trans_map[b as usize] = set2.get(idx).copied().unwrap_or(last_s2);
+        }
+    }
+
+    let mut squeeze_mask = [false; 256];
+    if squeeze {
+        if !set2.is_empty() {
+            for &b in &set2 {
+                squeeze_mask[b as usize] = true;
+            }
+        } else if !delete {
+            for &b in &effective_set1 {
+                squeeze_mask[b as usize] = true;
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(raw.len());
+    let mut last_out: Option<u8> = None;
+    for &b in &raw {
+        if delete && delete_mask[b as usize] {
             continue;
         }
-        let mapped = if !delete && !set2.is_empty() {
-            if complement {
-                if !in_set1 {
-                    *set2.last().unwrap_or(&ch)
-                } else {
-                    ch
-                }
-            } else if let Some(pos) = set1.iter().position(|&c| c == ch) {
-                set2[pos.min(set2.len() - 1)]
-            } else {
-                ch
-            }
-        } else {
-            ch
-        };
-        let in_squeeze = if delete {
-            !set2.is_empty() && set2.contains(&mapped)
-        } else if !set2.is_empty() {
-            set2.contains(&mapped)
-        } else if complement {
-            !set1.contains(&mapped)
-        } else {
-            set1.contains(&mapped)
-        };
-        if squeeze && in_squeeze && last_out == Some(mapped) {
+        let mapped = trans_map[b as usize];
+        if squeeze && squeeze_mask[mapped as usize] && last_out == Some(mapped) {
             continue;
         }
         out.push(mapped);
         last_out = Some(mapped);
     }
 
-    pipe_bytes(stdout, stderr, out.as_bytes(), b"");
+    pipe_bytes(stdout, stderr, &out, b"");
     0
 }
 
@@ -421,6 +619,7 @@ impl ShellCommand for TeeCommand {
 const TEE_SPECS: &[FlagSpec] = &[
     FlagSpec::flag("append", Some('a'), Some("append")),
     FlagSpec::flag("ignore_interrupts", Some('i'), Some("ignore-interrupts")),
+    FlagSpec::flag("help", Some('h'), Some("help")),
 ];
 
 pub(crate) fn run_tee_sync(
@@ -438,6 +637,16 @@ pub(crate) fn run_tee_sync(
             return 1;
         }
     };
+    if parsed.has("help") {
+        let usage = PosixArgParser::format_usage(
+            "tee",
+            "[OPTIONS] [FILE...]",
+            "Copy standard input to each FILE, and also to standard output.",
+            TEE_SPECS,
+        );
+        pipe_bytes(stdout, stderr, usage.as_bytes(), b"");
+        return 0;
+    }
     let append = parsed.has("append");
     let files = parsed.into_positionals();
     let mut data = Vec::new();
@@ -587,6 +796,7 @@ const XARGS_SPECS: &[FlagSpec] = &[
     FlagSpec::usize_range("max_args", Some('n'), Some("max-args"), 1, usize::MAX),
     FlagSpec::usize_range("max_procs", Some('P'), Some("max-procs"), 0, usize::MAX),
     FlagSpec::str("replace", Some('I'), Some("replace")),
+    FlagSpec::flag("help", Some('h'), Some("help")),
 ];
 
 pub(crate) fn run_xargs_sync(
@@ -613,6 +823,19 @@ pub(crate) fn run_xargs_sync(
             return 1;
         }
     };
+    if parsed.has("help") {
+        let usage = PosixArgParser::format_usage(
+            "xargs",
+            "[OPTIONS] [COMMAND [INITIAL-ARGS...]]",
+            "Build and execute command lines from standard input.",
+            XARGS_SPECS,
+        );
+        pipe_bytes(stdout, stderr, usage.as_bytes(), b"");
+        return 0;
+    }
+    if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+        return 124;
+    }
     let null_sep = parsed.has("null");
     let no_run_empty = parsed.has("no_run_empty");
     let max_args = parsed.last_usize("max_args");
@@ -632,6 +855,9 @@ pub(crate) fn run_xargs_sync(
         let _ = stderr.write_line(&format!("xargs: {e}"));
         return 1;
     }
+    if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+        return 124;
+    }
     let items = split_xargs_items(&data, null_sep, replace_str.is_some());
     let (cmd_name, base_args): (String, Vec<String>) = if let Some(first) = pos.first() {
         (first.clone(), pos[1..].to_vec())
@@ -648,7 +874,11 @@ pub(crate) fn run_xargs_sync(
             ctx.stats.used_external.store(true, Ordering::Relaxed);
         }
         pipe_bytes(stdout, stderr, o.as_bytes(), e.as_bytes());
-        return code;
+        return if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+            124
+        } else {
+            code
+        };
     }
 
     let invocations: Vec<Vec<String>> = if let Some(ref repl) = replace_str {
@@ -669,13 +899,16 @@ pub(crate) fn run_xargs_sync(
     if max_procs <= 1 || invocations.len() <= 1 {
         for inv in invocations {
             if ctx.stats.abort_flag.load(Ordering::Relaxed) {
-                return if overall_code != 0 { overall_code } else { 124 };
+                return 124;
             }
             let (code, o, e, used_ext) = dispatch_subcommand(&cmd_name, &inv, cwd, env, ctx, None);
             if used_ext {
                 ctx.stats.used_external.store(true, Ordering::Relaxed);
             }
             pipe_bytes(stdout, stderr, o.as_bytes(), e.as_bytes());
+            if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                return 124;
+            }
             if code != 0 {
                 overall_code = code;
             }
@@ -709,7 +942,7 @@ pub(crate) fn run_xargs_sync(
             }
         }
         if ctx.stats.abort_flag.load(Ordering::Relaxed) {
-            return if overall_code != 0 { overall_code } else { 124 };
+            return 124;
         }
     }
     overall_code
@@ -749,6 +982,7 @@ const NL_SPECS: &[FlagSpec] = &[
     FlagSpec::usize_range("width", Some('w'), Some("number-width"), 1, usize::MAX),
     FlagSpec::str("sep", Some('s'), Some("number-separator")),
     FlagSpec::usize_range("start", Some('v'), Some("starting-line-number"), 0, usize::MAX),
+    FlagSpec::flag("help", Some('h'), Some("help")),
 ];
 
 pub(crate) fn run_nl_sync(
@@ -766,6 +1000,16 @@ pub(crate) fn run_nl_sync(
             return 1;
         }
     };
+    if parsed.has("help") {
+        let usage = PosixArgParser::format_usage(
+            "nl",
+            "[OPTIONS] [FILE...]",
+            "Number lines of files or standard input.",
+            NL_SPECS,
+        );
+        pipe_bytes(stdout, stderr, usage.as_bytes(), b"");
+        return 0;
+    }
     let number_empty = match parsed.last_str("body_numbering") {
         None | Some("t") => false,
         Some("a") => true,
@@ -824,14 +1068,128 @@ impl ShellCommand for StatCommand {
     }
 }
 
-const STAT_SPECS: &[FlagSpec] = &[FlagSpec::flag("lines", Some('l'), Some("lines"))];
+const STAT_SPECS: &[FlagSpec] = &[
+    FlagSpec::flag("lines", Some('l'), Some("lines")),
+    FlagSpec::str("format", Some('c'), Some("format")),
+    FlagSpec::flag("help", Some('h'), Some("help")),
+];
+
+fn system_time_epoch_secs(res: std::io::Result<SystemTime>) -> u64 {
+    res.ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn format_stat_line(
+    fmt: &str,
+    display_name: &str,
+    meta: &fs::Metadata,
+    is_symlink: bool,
+) -> String {
+    let mut out = String::new();
+    let mut chars = fmt.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '%' {
+            match chars.next() {
+                Some('%') => out.push('%'),
+                Some('s') => out.push_str(&meta.len().to_string()),
+                Some('n') => out.push_str(display_name),
+                Some('N') => {
+                    out.push('\'');
+                    out.push_str(display_name);
+                    out.push('\'');
+                }
+                Some('F') => {
+                    let desc = if is_symlink {
+                        "symbolic link"
+                    } else if meta.is_dir() {
+                        "directory"
+                    } else if meta.is_file() {
+                        "regular file"
+                    } else {
+                        "other"
+                    };
+                    out.push_str(desc);
+                }
+                Some('Y') => out.push_str(&system_time_epoch_secs(meta.modified()).to_string()),
+                Some('X') => out.push_str(&system_time_epoch_secs(meta.accessed()).to_string()),
+                Some('Z') | Some('W') => {
+                    out.push_str(&system_time_epoch_secs(meta.created()).to_string())
+                }
+                Some('b') => out.push_str(&meta.len().div_ceil(512).to_string()),
+                Some('B') => out.push_str("512"),
+                Some('a') => {
+                    let mode = if meta.permissions().readonly() {
+                        "444"
+                    } else if meta.is_dir() {
+                        "755"
+                    } else {
+                        "644"
+                    };
+                    out.push_str(mode);
+                }
+                Some('A') => {
+                    let perm = if is_symlink {
+                        "lrwxrwxrwx"
+                    } else if meta.is_dir() {
+                        if meta.permissions().readonly() {
+                            "dr-xr-xr-x"
+                        } else {
+                            "drwxr-xr-x"
+                        }
+                    } else if meta.permissions().readonly() {
+                        "-r--r--r--"
+                    } else {
+                        "-rw-r--r--"
+                    };
+                    out.push_str(perm);
+                }
+                Some(other) => {
+                    out.push('%');
+                    out.push(other);
+                }
+                None => out.push('%'),
+            }
+        } else if ch == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('r') => out.push('\r'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\n');
+    out
+}
 
 pub(crate) fn run_stat_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, String, String) {
     let parsed = match PosixArgParser::parse("stat", STAT_SPECS, args, ParseOptions::default()) {
         Ok(p) => p,
         Err(e) => return (1, String::new(), format!("{e}\n")),
     };
+    if parsed.has("help") {
+        return (
+            0,
+            PosixArgParser::format_usage(
+                "stat",
+                "[OPTIONS] FILE...",
+                "Display file or directory metadata.",
+                STAT_SPECS,
+            ),
+            String::new(),
+        );
+    }
     let show_lines = parsed.has("lines");
+    let custom_fmt = parsed.last_str("format").map(str::to_string);
     let paths = parsed.into_positionals();
     if paths.is_empty() {
         return (1, String::new(), "stat: missing operand\n".to_string());
@@ -848,23 +1206,37 @@ pub(crate) fn run_stat_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32,
                 continue;
             }
         };
+        let is_symlink = fs::symlink_metadata(&full)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
         match fs::metadata(&full) {
             Ok(meta) => {
-                let kind = if meta.is_dir() {
-                    "dir"
-                } else if meta.is_file() {
-                    "file"
+                if let Some(ref fmt) = custom_fmt {
+                    out.push_str(&format_stat_line(fmt, &p, &meta, is_symlink));
                 } else {
-                    "other"
-                };
-                if show_lines && meta.is_file() {
-                    let lines = workspace_cache::global()
-                        .read_file_verified(&full)
-                        .map(|b| memchr::memchr_iter(b'\n', &b).count())
-                        .unwrap_or(0);
-                    out.push_str(&format!("{p}\t{kind}\t{}\t{lines} lines\n", meta.len()));
-                } else {
-                    out.push_str(&format!("{p}\t{kind}\t{} bytes\n", meta.len()));
+                    let kind = if meta.is_dir() {
+                        "dir"
+                    } else if meta.is_file() {
+                        "file"
+                    } else {
+                        "other"
+                    };
+                    if show_lines && meta.is_file() {
+                        let lines = workspace_cache::global()
+                            .read_file_verified(&full)
+                            .map(|b| {
+                                if b.is_empty() {
+                                    0
+                                } else {
+                                    let nl = memchr::memchr_iter(b'\n', &b).count();
+                                    if b.ends_with(b"\n") { nl } else { nl + 1 }
+                                }
+                            })
+                            .unwrap_or(0);
+                        out.push_str(&format!("{p}\t{kind}\t{}\t{lines} lines\n", meta.len()));
+                    } else {
+                        out.push_str(&format!("{p}\t{kind}\t{} bytes\n", meta.len()));
+                    }
                 }
             }
             Err(e) => {
@@ -906,13 +1278,48 @@ const DU_SPECS: &[FlagSpec] = &[
     FlagSpec::flag("summarize", Some('s'), Some("summarize")),
     FlagSpec::flag("human", Some('h'), Some("human-readable")),
     FlagSpec::usize_range("max_depth", Some('d'), Some("max-depth"), 0, usize::MAX),
+    FlagSpec::flag("help", None, Some("help")),
 ];
+
+fn normalize_drive_upper_str(s: &str) -> String {
+    let b = s.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        let mut out = String::with_capacity(s.len());
+        out.push((b[0] as char).to_ascii_uppercase());
+        out.push_str(&s[1..]);
+        out
+    } else {
+        s.to_string()
+    }
+}
+
+fn normalize_drive_upper_path(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    let norm = normalize_drive_upper_str(&s);
+    if norm == s.as_ref() {
+        p.to_path_buf()
+    } else {
+        PathBuf::from(norm)
+    }
+}
 
 pub(crate) fn run_du_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, String, String) {
     let parsed = match PosixArgParser::parse("du", DU_SPECS, args, ParseOptions::default()) {
         Ok(p) => p,
         Err(e) => return (1, String::new(), format!("{e}\n")),
     };
+    if parsed.has("help") {
+        return (
+            0,
+            PosixArgParser::format_usage(
+                "du",
+                "[OPTIONS] [PATH...]",
+                "Estimate file and directory space usage.",
+                DU_SPECS,
+            ),
+            String::new(),
+        );
+    }
     let summarize = parsed.has("summarize");
     let human = parsed.has("human");
     let max_depth = parsed.last_usize("max_depth");
@@ -925,7 +1332,10 @@ pub(crate) fn run_du_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
     let mut err = String::new();
     let mut code = 0;
     for p in paths {
-        let root = match ctx.resolve_path(cwd, &p, PathAccess::Read) {
+        if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+            return (124, String::new(), String::new());
+        }
+        let root_raw = match ctx.resolve_path(cwd, &p, PathAccess::Read) {
             Ok(r) => r,
             Err(msg) => {
                 err.push_str(&format!("{msg}\n"));
@@ -933,6 +1343,8 @@ pub(crate) fn run_du_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
                 continue;
             }
         };
+        let root = normalize_drive_upper_path(&root_raw);
+        let p_disp = normalize_drive_upper_str(&p.replace('\\', "/"));
         let meta = match fs::metadata(&root) {
             Ok(m) => m,
             Err(e) => {
@@ -948,13 +1360,16 @@ pub(crate) fn run_du_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
             } else {
                 format!("{}", sz.div_ceil(1024))
             };
-            out.push_str(&format!("{disp}\t{p}\n"));
+            out.push_str(&format!("{disp}\t{p_disp}\n"));
             continue;
         }
 
         let mut totals: HashMap<PathBuf, u64> = HashMap::new();
         totals.insert(root.clone(), 0);
         for entry in WalkBuilder::new(&root).standard_filters(false).threads(4).build().flatten() {
+            if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                return (124, String::new(), String::new());
+            }
             if ctx.root.is_some()
                 && entry.path_is_symlink()
                 && ctx
@@ -964,13 +1379,14 @@ pub(crate) fn run_du_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
                 continue;
             }
             if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                totals.entry(entry.path().to_path_buf()).or_insert(0);
+                totals.entry(normalize_drive_upper_path(entry.path())).or_insert(0);
             } else if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
                 let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
                 let mut cur = entry.path().parent();
                 while let Some(dir) = cur {
-                    *totals.entry(dir.to_path_buf()).or_insert(0) += sz;
-                    if dir == root {
+                    let dir_norm = normalize_drive_upper_path(dir);
+                    *totals.entry(dir_norm.clone()).or_insert(0) += sz;
+                    if dir_norm == root {
                         break;
                     }
                     cur = dir.parent();
@@ -984,7 +1400,7 @@ pub(crate) fn run_du_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
             } else {
                 format!("{}", tot.div_ceil(1024))
             };
-            out.push_str(&format!("{disp}\t{p}\n"));
+            out.push_str(&format!("{disp}\t{p_disp}\n"));
         } else {
             let mut rows: Vec<(PathBuf, u64)> = totals.into_iter().collect();
             rows.sort_by(|a, b| a.0.cmp(&b.0));
@@ -996,7 +1412,7 @@ pub(crate) fn run_du_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
                     } else {
                         format!("{}", sz.div_ceil(1024))
                     };
-                    let rel = dir.strip_prefix(cwd).unwrap_or(&dir).to_string_lossy().replace('\\', "/");
+                    let rel = normalize_drive_upper_str(&format_path_display(cwd, &dir));
                     let label = if rel.is_empty() { "." } else { &rel };
                     out.push_str(&format!("{disp}\t{label}\n"));
                 }
@@ -1031,6 +1447,8 @@ impl ShellCommand for PathUtilCommand {
     }
 }
 
+const PATH_UTIL_SPECS: &[FlagSpec] = &[FlagSpec::flag("help", Some('h'), Some("help"))];
+
 pub(crate) fn run_path_util_sync(
     kind: PathUtilKind,
     args: &[String],
@@ -1042,10 +1460,22 @@ pub(crate) fn run_path_util_sync(
         PathUtilKind::Dirname => "dirname",
         PathUtilKind::Realpath => "realpath",
     };
-    let parsed = match PosixArgParser::parse(cmd_name, &[], args, ParseOptions::default()) {
+    let parsed = match PosixArgParser::parse(cmd_name, PATH_UTIL_SPECS, args, ParseOptions::default()) {
         Ok(p) => p,
         Err(e) => return (1, String::new(), format!("{e}\n")),
     };
+    if parsed.has("help") {
+        let (synopsis, desc) = match kind {
+            PathUtilKind::Basename => ("NAME [SUFFIX]", "Strip directory and optional suffix from filenames."),
+            PathUtilKind::Dirname => ("NAME", "Strip last component from file name."),
+            PathUtilKind::Realpath => ("PATH", "Print the resolved canonical path."),
+        };
+        return (
+            0,
+            PosixArgParser::format_usage(cmd_name, synopsis, desc, PATH_UTIL_SPECS),
+            String::new(),
+        );
+    }
     let positional = parsed.into_positionals();
     let Some(raw) = positional.first() else {
         return (1, String::new(), "missing path operand\n".to_string());
@@ -1118,13 +1548,28 @@ impl ShellCommand for TouchCommand {
     }
 }
 
-const TOUCH_SPECS: &[FlagSpec] = &[FlagSpec::flag("no_create", Some('c'), Some("no-create"))];
+const TOUCH_SPECS: &[FlagSpec] = &[
+    FlagSpec::flag("no_create", Some('c'), Some("no-create")),
+    FlagSpec::flag("help", Some('h'), Some("help")),
+];
 
 pub(crate) fn run_touch_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, String, String) {
     let parsed = match PosixArgParser::parse("touch", TOUCH_SPECS, args, ParseOptions::default()) {
         Ok(p) => p,
         Err(e) => return (1, String::new(), format!("{e}\n")),
     };
+    if parsed.has("help") {
+        return (
+            0,
+            PosixArgParser::format_usage(
+                "touch",
+                "[OPTIONS] FILE...",
+                "Update file or directory timestamps or create empty files.",
+                TOUCH_SPECS,
+            ),
+            String::new(),
+        );
+    }
     let no_create = parsed.has("no_create");
     let files = parsed.into_positionals();
     if files.is_empty() {
@@ -1142,7 +1587,27 @@ pub(crate) fn run_touch_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32
             }
         };
         if clean.exists() {
-            match OpenOptions::new().write(true).open(&clean) {
+            #[cfg(windows)]
+            let open_res = {
+                use std::os::windows::fs::OpenOptionsExt;
+                use windows_sys::Win32::Storage::FileSystem::{
+                    FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ,
+                    FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES,
+                };
+                if clean.is_dir() {
+                    OpenOptions::new()
+                        .access_mode(FILE_WRITE_ATTRIBUTES)
+                        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                        .open(&clean)
+                } else {
+                    OpenOptions::new().write(true).open(&clean)
+                }
+            };
+            #[cfg(not(windows))]
+            let open_res = OpenOptions::new().write(true).open(&clean);
+
+            match open_res {
                 Ok(file) => {
                     if let Err(e) = file.set_modified(SystemTime::now()) {
                         err.push_str(&format!("touch: {a}: {e}\n"));
@@ -1183,13 +1648,15 @@ impl ShellCommand for PrintfCommand {
     }
 }
 
+const PRINTF_SPECS: &[FlagSpec] = &[FlagSpec::flag("help", Some('h'), Some("help"))];
+
 pub(crate) fn run_printf_sync(args: &[String]) -> (i32, String, String) {
     if args.is_empty() {
         return (0, String::new(), String::new());
     }
     let parsed = match PosixArgParser::parse(
         "printf",
-        &[],
+        PRINTF_SPECS,
         args,
         ParseOptions {
             stop_at_first_positional: true,
@@ -1199,6 +1666,18 @@ pub(crate) fn run_printf_sync(args: &[String]) -> (i32, String, String) {
         Ok(p) => p,
         Err(e) => return (1, String::new(), format!("{e}\n")),
     };
+    if parsed.has("help") {
+        return (
+            0,
+            PosixArgParser::format_usage(
+                "printf",
+                "FORMAT [ARGUMENT...]",
+                "Format and print data.",
+                PRINTF_SPECS,
+            ),
+            String::new(),
+        );
+    }
     let pos = parsed.into_positionals();
     if pos.is_empty() {
         return (0, String::new(), String::new());
@@ -1208,20 +1687,30 @@ pub(crate) fn run_printf_sync(args: &[String]) -> (i32, String, String) {
 }
 
 pub fn format_printf(fmt: &str, args: &[String]) -> String {
-    format_printf_inner(fmt, args, true)
+    format_printf_inner(fmt, args, true, true)
 }
 
 fn parse_printf_i64(val: &str) -> i64 {
     let t = val.trim();
+    if let Some(rest) = t.strip_prefix('\'').or_else(|| t.strip_prefix('"')) {
+        return rest.chars().next().map(|c| c as i64).unwrap_or(0);
+    }
     if let Ok(n) = t.parse::<i64>() {
         return n;
     }
     if let Ok(u) = t.parse::<u64>() {
         return u as i64;
     }
-    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+    let (neg, body) = if let Some(r) = t.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = t.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, t)
+    };
+    if let Some(hex) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
         if let Ok(u) = u64::from_str_radix(hex, 16) {
-            return u as i64;
+            return if neg { (u as i64).wrapping_neg() } else { u as i64 };
         }
     }
     t.parse::<f64>().unwrap_or(0.0) as i64
@@ -1229,18 +1718,145 @@ fn parse_printf_i64(val: &str) -> i64 {
 
 fn parse_printf_u64(val: &str) -> u64 {
     let t = val.trim();
+    if let Some(rest) = t.strip_prefix('\'').or_else(|| t.strip_prefix('"')) {
+        return rest.chars().next().map(|c| c as u64).unwrap_or(0);
+    }
     if let Ok(u) = t.parse::<u64>() {
         return u;
     }
     if let Ok(n) = t.parse::<i64>() {
         return n as u64;
     }
-    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+    let (neg, body) = if let Some(r) = t.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = t.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, t)
+    };
+    if let Some(hex) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
         if let Ok(u) = u64::from_str_radix(hex, 16) {
-            return u;
+            return if neg { u.wrapping_neg() } else { u };
         }
     }
     t.parse::<f64>().unwrap_or(0.0).max(0.0) as u64
+}
+
+fn apply_int_precision(digits: String, prec: Option<usize>) -> String {
+    let Some(p) = prec else {
+        return digits;
+    };
+    if p == 0 && digits == "0" {
+        return String::new();
+    }
+    let p = p.min(MAX_FMT_WIDTH);
+    if digits.len() < p {
+        format!("{}{digits}", "0".repeat(p - digits.len()))
+    } else {
+        digits
+    }
+}
+
+fn decode_printf_hex(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    max_digits: usize,
+) -> Option<u32> {
+    let mut val = 0u32;
+    let mut count = 0usize;
+    while count < max_digits {
+        let Some(&hc) = chars.peek() else { break };
+        let Some(d) = hc.to_digit(16) else { break };
+        chars.next();
+        val = val.saturating_mul(16).saturating_add(d);
+        count += 1;
+    }
+    (count > 0).then_some(val)
+}
+
+fn push_printf_escape(
+    out: &mut String,
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    is_b_spec: bool,
+) -> bool {
+    match chars.next() {
+        Some('n') => out.push('\n'),
+        Some('t') => out.push('\t'),
+        Some('r') => out.push('\r'),
+        Some('\\') => out.push('\\'),
+        Some('"') => out.push('"'),
+        Some('\'') => out.push('\''),
+        Some('a') => out.push('\x07'),
+        Some('b') => out.push('\x08'),
+        Some('e') | Some('E') => out.push('\x1b'),
+        Some('f') => out.push('\x0c'),
+        Some('v') => out.push('\x0b'),
+        Some('c') if is_b_spec => return true,
+        Some('x') => {
+            if let Some(v) = decode_printf_hex(chars, 2) {
+                if let Some(c) = char::from_u32(v) {
+                    out.push(c);
+                }
+            } else {
+                out.push_str("\\x");
+            }
+        }
+        Some('u') => {
+            if let Some(v) = decode_printf_hex(chars, 4) {
+                if let Some(c) = char::from_u32(v) {
+                    out.push(c);
+                }
+            } else {
+                out.push_str("\\u");
+            }
+        }
+        Some('U') => {
+            if let Some(v) = decode_printf_hex(chars, 8) {
+                if let Some(c) = char::from_u32(v) {
+                    out.push(c);
+                }
+            } else {
+                out.push_str("\\U");
+            }
+        }
+        Some(d @ '0'..='7') => {
+            let extra = if is_b_spec && d == '0' { 3 } else { 2 };
+            let mut val = (d as u8 - b'0') as u32;
+            for _ in 0..extra {
+                if let Some(&nd @ '0'..='7') = chars.peek() {
+                    chars.next();
+                    val = val * 8 + (nd as u8 - b'0') as u32;
+                } else {
+                    break;
+                }
+            }
+            if let Some(c) = char::from_u32(val) {
+                out.push(c);
+            }
+        }
+        Some(o) => {
+            if is_b_spec {
+                out.push('\\');
+            }
+            out.push(o);
+        }
+        None => out.push('\\'),
+    }
+    false
+}
+
+fn unescape_printf_b_arg(arg: &str) -> (String, bool) {
+    let mut out = String::with_capacity(arg.len());
+    let mut chars = arg.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if push_printf_escape(&mut out, &mut chars, true) {
+                return (out, true);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    (out, false)
 }
 
 fn format_printf_arg_padded(rendered: String, left_align: bool, zero_pad: bool, width: usize) -> String {
@@ -1265,7 +1881,7 @@ fn format_printf_arg_padded(rendered: String, left_align: bool, zero_pad: bool, 
     }
 }
 
-fn format_printf_inner(fmt: &str, args: &[String], unescape_fmt: bool) -> String {
+fn format_printf_inner(fmt: &str, args: &[String], unescape_fmt: bool, repeat_fmt: bool) -> String {
     let mut out = String::new();
     let mut arg_idx = 0usize;
     loop {
@@ -1273,34 +1889,7 @@ fn format_printf_inner(fmt: &str, args: &[String], unescape_fmt: bool) -> String
         let mut chars = fmt.chars().peekable();
         while let Some(ch) = chars.next() {
             if unescape_fmt && ch == '\\' {
-                match chars.next() {
-                    Some('n') => out.push('\n'),
-                    Some('t') => out.push('\t'),
-                    Some('r') => out.push('\r'),
-                    Some('\\') => out.push('\\'),
-                    Some('"') => out.push('"'),
-                    Some('\'') => out.push('\''),
-                    Some('a') => out.push('\x07'),
-                    Some('b') => out.push('\x08'),
-                    Some('f') => out.push('\x0c'),
-                    Some('v') => out.push('\x0b'),
-                    Some(d @ '0'..='7') => {
-                        let mut val = (d as u8 - b'0') as u32;
-                        for _ in 0..2 {
-                            if let Some(&nd @ '0'..='7') = chars.peek() {
-                                chars.next();
-                                val = val * 8 + (nd as u8 - b'0') as u32;
-                            } else {
-                                break;
-                            }
-                        }
-                        if let Some(c) = char::from_u32(val) {
-                            out.push(c);
-                        }
-                    }
-                    Some(o) => out.push(o),
-                    None => out.push('\\'),
-                }
+                let _ = push_printf_escape(&mut out, &mut chars, false);
             } else if ch == '%' {
                 if chars.peek() == Some(&'%') {
                     chars.next();
@@ -1370,48 +1959,56 @@ fn format_printf_inner(fmt: &str, args: &[String], unescape_fmt: bool) -> String
                 let kind = chars.next().unwrap_or('s');
                 let val = args.get(arg_idx).map(String::as_str).unwrap_or("");
                 arg_idx += 1;
+                let int_zero_pad = zero_pad && prec.is_none();
                 match kind {
                     'd' | 'i' => {
                         let n = parse_printf_i64(val);
-                        let s = if n >= 0 && plus_sign {
-                            format!("+{n}")
-                        } else if n >= 0 && space_sign {
-                            format!(" {n}")
+                        let digits = apply_int_precision(n.unsigned_abs().to_string(), prec);
+                        let s = if n < 0 {
+                            format!("-{digits}")
+                        } else if plus_sign {
+                            format!("+{digits}")
+                        } else if space_sign {
+                            format!(" {digits}")
                         } else {
-                            n.to_string()
+                            digits
                         };
-                        out.push_str(&format_printf_arg_padded(s, left_align, zero_pad, width));
+                        out.push_str(&format_printf_arg_padded(s, left_align, int_zero_pad, width));
                     }
                     'u' => {
                         let n = parse_printf_u64(val);
-                        out.push_str(&format_printf_arg_padded(n.to_string(), left_align, zero_pad, width));
+                        let digits = apply_int_precision(n.to_string(), prec);
+                        out.push_str(&format_printf_arg_padded(digits, left_align, int_zero_pad, width));
                     }
                     'x' => {
                         let n = parse_printf_u64(val);
+                        let digits = apply_int_precision(format!("{n:x}"), prec);
                         let raw = if alt_form && n != 0 {
-                            format!("0x{n:x}")
+                            format!("0x{digits}")
                         } else {
-                            format!("{n:x}")
+                            digits
                         };
-                        out.push_str(&format_printf_arg_padded(raw, left_align, zero_pad, width));
+                        out.push_str(&format_printf_arg_padded(raw, left_align, int_zero_pad, width));
                     }
                     'X' => {
                         let n = parse_printf_u64(val);
+                        let digits = apply_int_precision(format!("{n:X}"), prec);
                         let raw = if alt_form && n != 0 {
-                            format!("0X{n:X}")
+                            format!("0X{digits}")
                         } else {
-                            format!("{n:X}")
+                            digits
                         };
-                        out.push_str(&format_printf_arg_padded(raw, left_align, zero_pad, width));
+                        out.push_str(&format_printf_arg_padded(raw, left_align, int_zero_pad, width));
                     }
                     'o' => {
                         let n = parse_printf_u64(val);
-                        let raw = if alt_form && n != 0 {
-                            format!("0{n:o}")
+                        let digits = apply_int_precision(format!("{n:o}"), prec);
+                        let raw = if alt_form && n != 0 && !digits.starts_with('0') {
+                            format!("0{digits}")
                         } else {
-                            format!("{n:o}")
+                            digits
                         };
-                        out.push_str(&format_printf_arg_padded(raw, left_align, zero_pad, width));
+                        out.push_str(&format_printf_arg_padded(raw, left_align, int_zero_pad, width));
                     }
                     'f' | 'F' => {
                         let n = val.trim().parse::<f64>().unwrap_or(0.0);
@@ -1430,6 +2027,18 @@ fn format_printf_inner(fmt: &str, args: &[String], unescape_fmt: bool) -> String
                         let c_str = val.chars().next().map(|c| c.to_string()).unwrap_or_default();
                         out.push_str(&format_printf_arg_padded(c_str, left_align, false, width));
                     }
+                    'b' => {
+                        let (decoded, stop) = unescape_printf_b_arg(val);
+                        let s = if let Some(p) = prec {
+                            decoded.chars().take(p).collect::<String>()
+                        } else {
+                            decoded
+                        };
+                        out.push_str(&format_printf_arg_padded(s, left_align, false, width));
+                        if stop {
+                            return out;
+                        }
+                    }
                     _ => {
                         let s = if let Some(p) = prec {
                             val.chars().take(p).collect::<String>()
@@ -1443,7 +2052,7 @@ fn format_printf_inner(fmt: &str, args: &[String], unescape_fmt: bool) -> String
                 out.push(ch);
             }
         }
-        if arg_idx >= args.len() || arg_idx == start_arg_idx {
+        if !repeat_fmt || arg_idx >= args.len() || arg_idx == start_arg_idx {
             break;
         }
     }
@@ -1469,6 +2078,7 @@ impl ShellCommand for WhichCommand {
 const WHICH_SPECS: &[FlagSpec] = &[
     FlagSpec::flag("all", Some('a'), Some("all")),
     FlagSpec::flag("silent", Some('s'), Some("silent")),
+    FlagSpec::flag("help", Some('h'), Some("help")),
 ];
 
 pub(crate) fn run_which_sync(
@@ -1480,6 +2090,18 @@ pub(crate) fn run_which_sync(
         Ok(p) => p,
         Err(e) => return (1, String::new(), format!("{e}\n")),
     };
+    if parsed.has("help") {
+        return (
+            0,
+            PosixArgParser::format_usage(
+                "which",
+                "[OPTIONS] COMMAND...",
+                "Locate a command as a built-in or on PATH.",
+                WHICH_SPECS,
+            ),
+            String::new(),
+        );
+    }
     let silent = parsed.has("silent");
     let names = parsed.into_positionals();
     let mut code = 0;
@@ -1537,6 +2159,7 @@ impl ShellCommand for EnvCommand {
 const ENV_SPECS: &[FlagSpec] = &[
     FlagSpec::flag("ignore_env", Some('i'), Some("ignore-environment")),
     FlagSpec::str("unset", Some('u'), Some("unset")),
+    FlagSpec::flag("help", Some('h'), Some("help")),
 ];
 
 pub(crate) fn run_env_sync(
@@ -1563,6 +2186,16 @@ pub(crate) fn run_env_sync(
             return 125;
         }
     };
+    if parsed.has("help") {
+        let usage = PosixArgParser::format_usage(
+            "env",
+            "[OPTIONS] [NAME=VALUE...] [COMMAND [ARG...]]",
+            "Run a program in a modified environment or print environment variables.",
+            ENV_SPECS,
+        );
+        pipe_bytes(stdout, stderr, usage.as_bytes(), b"");
+        return 0;
+    }
     let clear_env = parsed.has("ignore_env");
     let unsets: Vec<String> = parsed.strs("unset").into_iter().map(str::to_string).collect();
     let pos = parsed.into_positionals();
@@ -1706,6 +2339,7 @@ const FOLD_SPECS: &[FlagSpec] = &[
     FlagSpec::flag("spaces", Some('s'), Some("spaces")),
     FlagSpec::flag("bytes", Some('b'), Some("bytes")),
     FlagSpec::usize_range("width", Some('w'), Some("width"), 1, usize::MAX),
+    FlagSpec::flag("help", Some('h'), Some("help")),
 ];
 
 pub(crate) fn run_fold_sync(
@@ -1723,6 +2357,16 @@ pub(crate) fn run_fold_sync(
             return 1;
         }
     };
+    if parsed.has("help") {
+        let usage = PosixArgParser::format_usage(
+            "fold",
+            "[OPTIONS] [FILE...]",
+            "Wrap each input line to fit in specified width.",
+            FOLD_SPECS,
+        );
+        pipe_bytes(stdout, stderr, usage.as_bytes(), b"");
+        return 0;
+    }
     let width = parsed.last_usize("width").unwrap_or(80);
     let break_spaces = parsed.has("spaces");
     let by_bytes = parsed.has("bytes");
@@ -1765,6 +2409,8 @@ impl ShellCommand for CompactCommand {
     }
 }
 
+const COMPACT_SPECS: &[FlagSpec] = &[FlagSpec::flag("help", Some('h'), Some("help"))];
+
 pub(crate) fn run_compact_sync(
     args: &[String],
     cwd: &Path,
@@ -1773,13 +2419,23 @@ pub(crate) fn run_compact_sync(
     stdout: &mut ShellPipeWriter,
     stderr: &mut ShellPipeWriter,
 ) -> i32 {
-    let parsed = match PosixArgParser::parse("compact", &[], args, ParseOptions::default()) {
+    let parsed = match PosixArgParser::parse("compact", COMPACT_SPECS, args, ParseOptions::default()) {
         Ok(p) => p,
         Err(e) => {
             let _ = stderr.write_line(&e);
             return 1;
         }
     };
+    if parsed.has("help") {
+        let usage = PosixArgParser::format_usage(
+            "compact",
+            "[OPTIONS] [FILE...]",
+            "Strip ANSI escapes and collapse repetitive log lines.",
+            COMPACT_SPECS,
+        );
+        pipe_bytes(stdout, stderr, usage.as_bytes(), b"");
+        return 0;
+    }
     let files = parsed.into_positionals();
     let lines = match read_text_inputs(&files, cwd, ctx, &stdin, "compact", stderr) {
         Ok(l) => l,
@@ -2551,7 +3207,7 @@ impl AwkVm {
                 for a in &args[1..] {
                     vals.push(self.eval_expr(a, depth + 1)?.to_awk_str().into_owned());
                 }
-                Ok(AwkVal::Str(format_printf_inner(&fmt, &vals, false)))
+                Ok(AwkVal::Str(format_printf_inner(&fmt, &vals, false, false)))
             }
             "substr" => {
                 if args.len() < 2 {
@@ -2766,7 +3422,7 @@ impl AwkVm {
                         for e in &exprs[1..] {
                             vals.push(self.eval_expr(e, 0)?.to_awk_str().into_owned());
                         }
-                        self.out.push_str(&format_printf_inner(&fmt, &vals, false));
+                        self.out.push_str(&format_printf_inner(&fmt, &vals, false, false));
                     }
                 }
                 AwkStmt::If { cond, then_b, else_b } => {
@@ -3998,6 +4654,8 @@ fn parse_awk_simple(toks: &[AwkTok]) -> Result<AwkStmt, String> {
 const AWK_SPECS: &[FlagSpec] = &[
     FlagSpec::str("field_sep", Some('F'), Some("field-separator")),
     FlagSpec::str("var", Some('v'), Some("assign")),
+    FlagSpec::str("progfile", Some('f'), Some("file")),
+    FlagSpec::flag("help", Some('h'), Some("help")),
 ];
 
 pub(crate) fn run_awk_sync(
@@ -4023,6 +4681,16 @@ pub(crate) fn run_awk_sync(
             return 2;
         }
     };
+    if parsed.has("help") {
+        let usage = PosixArgParser::format_usage(
+            "awk",
+            "[OPTIONS] 'PROGRAM' [FILE...]\n       awk [OPTIONS] -f PROGFILE [FILE...]",
+            "Pattern scanning and text processing language.",
+            AWK_SPECS,
+        );
+        pipe_bytes(stdout, stderr, usage.as_bytes(), b"");
+        return 0;
+    }
 
     let mut vm = AwkVm {
         fs: " ".to_string(),
@@ -4049,14 +4717,42 @@ pub(crate) fn run_awk_sync(
         vm.set_var(k.to_string(), AwkVal::from_input(unesc));
     }
 
+    let progfiles: Vec<String> = parsed.strs("progfile").into_iter().map(str::to_string).collect();
     let pos = parsed.into_positionals();
-    let Some(prog_src) = pos.first() else {
-        let _ = stderr.write_line("awk: missing program");
-        return 2;
+    let (prog_src, files): (String, Vec<String>) = if !progfiles.is_empty() {
+        let mut combined = String::new();
+        for pf in progfiles {
+            let full = match ctx.resolve_path(cwd, &pf, PathAccess::Read) {
+                Ok(p) => p,
+                Err(msg) => {
+                    let _ = stderr.write_line(&msg);
+                    return 1;
+                }
+            };
+            let bytes = match workspace_cache::global().read_file_verified(&full) {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = stderr.write_line(&format!("awk: {pf}: {e}"));
+                    return 2;
+                }
+            };
+            let raw = String::from_utf8_lossy(&bytes);
+            let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+            if !combined.is_empty() {
+                combined.push('\n');
+            }
+            combined.push_str(clean);
+        }
+        (combined, pos)
+    } else {
+        let Some(first) = pos.first() else {
+            let _ = stderr.write_line("awk: missing program");
+            return 2;
+        };
+        (first.clone(), pos[1..].to_vec())
     };
-    let files = pos[1..].to_vec();
 
-    let rules = match parse_awk_program(prog_src) {
+    let rules = match parse_awk_program(&prog_src) {
         Ok(r) => r,
         Err(e) => {
             let _ = stderr.write_line(&e);
@@ -4220,9 +4916,14 @@ mod tests {
         let reused = format_printf("%s,", &["a".into(), "b".into(), "c".into()]);
         assert_eq!(reused, "a,b,c,");
 
-        // In awk printf (unescape_fmt = false), %s values must never be escape-decoded.
-        let awk_out = format_printf_inner("%s\n", &[r"a\nb".into()], false);
+        // In awk printf (unescape_fmt = false, repeat_fmt = false), %s values must never be escape-decoded.
+        let awk_out = format_printf_inner("%s\n", &[r"a\nb".into()], false, false);
         assert_eq!(awk_out, "a\\nb\n");
+
+        // awk printf must NOT repeat format string across extra args (Issue #19)
+        let awk_no_repeat =
+            format_printf_inner("%s,", &["a".into(), "b".into(), "c".into()], false, false);
+        assert_eq!(awk_no_repeat, "a,");
     }
 
     #[test]
@@ -4496,6 +5197,303 @@ mod tests {
         }
 
         workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn wave3_track2_awk_printf_progfile_and_coreutils_polish() {
+        let base = std::env::temp_dir().join(format!("fastsh_w3_t2_text_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        let outside = base.join("outside");
+        fs::create_dir_all(repo.join("sub")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let repo_str = repo.to_string_lossy().into_owned();
+
+        // 1. [Issue #19] awk POSIX printf (no repeat) + sprintf (no repeat)
+        let awk_printf = crate::shell::run_command(
+            r#"awk 'BEGIN{printf "%s,", "a","b","c"}'"#,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(awk_printf.exit_code, 0, "stderr: {}", awk_printf.stderr);
+        assert_eq!(awk_printf.stdout, "a,");
+
+        let awk_sprintf = crate::shell::run_command(
+            r#"awk 'BEGIN{print sprintf("%s,", "a","b","c")}'"#,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(awk_sprintf.exit_code, 0, "stderr: {}", awk_sprintf.stderr);
+        assert_eq!(awk_sprintf.stdout, "a,\n");
+
+        // 2. [Issue #19] awk -f <progfile> + --root fence
+        fs::write(repo.join("prog.awk"), "BEGIN { sum = 0 }\n{ sum += $1 }\nEND { printf \"%d\\n\", sum }\n").unwrap();
+        fs::write(repo.join("nums.txt"), "10\n20\n12\n").unwrap();
+        fs::write(outside.join("bad.awk"), "BEGIN { print \"escaped\" }\n").unwrap();
+
+        let awk_f = crate::shell::run_command_with_root(
+            "awk -f prog.awk nums.txt",
+            Some(&repo_str),
+            None,
+            Some(&repo),
+        )
+        .await
+        .unwrap();
+        assert_eq!(awk_f.exit_code, 0, "stderr: {}", awk_f.stderr);
+        assert_eq!(awk_f.stdout, "42\n");
+
+        let awk_f_blocked = crate::shell::run_command_with_root(
+            "awk -f ../outside/bad.awk nums.txt",
+            Some(&repo_str),
+            None,
+            Some(&repo),
+        )
+        .await
+        .unwrap();
+        assert_ne!(awk_f_blocked.exit_code, 0);
+        assert!(awk_f_blocked.stderr.contains("--root"));
+
+        // 3. printf 64-bit, -0xff, %#x, %b, \xHH, \uHHHH, \c
+        let pf_res = crate::shell::run_command(
+            r#"printf '%d %d %#x %b \x41\u0042 %s\n' 9007199254740993 -0xff 255 'a\tb\012c\x43\u0044' '\x41'"#,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(pf_res.exit_code, 0, "stderr: {}", pf_res.stderr);
+        assert_eq!(pf_res.stdout, "9007199254740993 -255 0xff a\tb\ncCD AB \\x41\n");
+
+        let pf_stop = format_printf("%b-%s", &[r"hi\cignored".into(), "never".into()]);
+        assert_eq!(pf_stop, "hi");
+
+        // 4. tr: 3-digit octals, full POSIX [:class:], binary/CP932 byte preservation
+        let tr_oct = crate::shell::run_command("printf 'a b\\n' | tr ' ' '\\012'", None, None)
+            .await
+            .unwrap();
+        assert_eq!(tr_oct.exit_code, 0, "stderr: {}", tr_oct.stderr);
+        assert_eq!(tr_oct.stdout.replace("\r\n", "\n"), "a\nb\n");
+
+        let tr_classes = crate::shell::run_command(
+            "printf 'Ab1! \\t\\n' | tr -d '[:punct:][:blank:]' | tr '[:lower:]' '[:upper:]'",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(tr_classes.exit_code, 0, "stderr: {}", tr_classes.stderr);
+        assert_eq!(tr_classes.stdout.replace("\r\n", "\n"), "AB1\n");
+
+        let tr_xdigit = crate::shell::run_command(
+            "printf '09afAFZ!' | tr -cd '[:xdigit:]'",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(tr_xdigit.exit_code, 0);
+        assert_eq!(tr_xdigit.stdout, "09afAF");
+
+        // Binary / CP932 byte-safety in `tr` (non-UTF-8 bytes [0x8a, 0xbf] preserved verbatim)
+        let ctx_plain = ExecCtx {
+            stats: Arc::new(ExecStats::default()),
+            root: None,
+            abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
+        };
+        let (tr_r, tr_w) = deno_task_shell::pipe();
+        let (out_r, mut out_w) = deno_task_shell::pipe();
+        let (err_r, mut err_w) = deno_task_shell::pipe();
+        let mut writer = tr_w;
+        writer.write_all(&[0x8a, 0xbf, b'a', b'b', 0xff]).unwrap();
+        drop(writer);
+        let tr_code = run_tr_sync(&["a".into(), "A".into()], tr_r, &mut out_w, &mut err_w);
+        drop(out_w);
+        drop(err_w);
+        let mut tr_out = Vec::new();
+        out_r.pipe_to(&mut tr_out).unwrap();
+        let mut tr_err = Vec::new();
+        err_r.pipe_to(&mut tr_err).unwrap();
+        assert_eq!(tr_code, 0);
+        assert_eq!(tr_out, vec![0x8a, 0xbf, b'A', b'b', 0xff]);
+        assert!(tr_err.is_empty());
+
+        // 5. cut: true -b byte slicing (non-UTF-8 safe) & error on -f 0 / inverted range -f 5-2
+        let bin_file = repo.join("raw.bin");
+        fs::write(&bin_file, [0x8a, 0xbf, b'X', b'Y', b'\n']).unwrap();
+        let (cut_out_r, mut cut_out_w) = deno_task_shell::pipe();
+        let (_cut_err_r, mut cut_err_w) = deno_task_shell::pipe();
+        let (_empty_in_r, empty_in_w) = deno_task_shell::pipe();
+        drop(empty_in_w);
+        let cut_code = run_cut_sync(
+            &["-b1-3".into(), "raw.bin".into()],
+            &repo,
+            &ctx_plain,
+            _empty_in_r,
+            &mut cut_out_w,
+            &mut cut_err_w,
+        );
+        drop(cut_out_w);
+        drop(cut_err_w);
+        let mut cut_bytes = Vec::new();
+        cut_out_r.pipe_to(&mut cut_bytes).unwrap();
+        assert_eq!(cut_code, 0);
+        assert_eq!(cut_bytes, vec![0x8a, 0xbf, b'X', b'\n']);
+
+        for bad_cut in [
+            "printf 'a:b\\n' | cut -d: -f 0",
+            "printf 'a:b\\n' | cut -d: -f 0-2",
+            "printf 'a:b\\n' | cut -d: -f 5-2",
+            "printf 'abcdef\\n' | cut -b 5-2",
+            "printf 'abcdef\\n' | cut -b 0",
+        ] {
+            let r = crate::shell::run_command(bad_cut, None, None).await.unwrap();
+            assert_ne!(r.exit_code, 0, "expected cut error for `{bad_cut}`");
+        }
+
+        // 6. stat: -c/--format and 1-line no-newline --lines
+        fs::write(repo.join("one_no_nl.txt"), "hello").unwrap();
+        fs::write(repo.join("empty.txt"), "").unwrap();
+        fs::write(repo.join("two_no_nl.txt"), "a\nb").unwrap();
+
+        let (sc1, sout1, serr1) = run_stat_sync(&["-l".into(), "one_no_nl.txt".into()], &repo, &ctx_plain);
+        assert_eq!(sc1, 0, "err: {serr1}");
+        assert!(sout1.contains("5\t1 lines\n"), "sout1: {sout1}");
+
+        let (sc0, sout0, serr0) = run_stat_sync(&["--lines".into(), "empty.txt".into()], &repo, &ctx_plain);
+        assert_eq!(sc0, 0, "err: {serr0}");
+        assert!(sout0.contains("0\t0 lines\n"), "sout0: {sout0}");
+
+        let (sc2, sout2, serr2) = run_stat_sync(&["-l".into(), "two_no_nl.txt".into()], &repo, &ctx_plain);
+        assert_eq!(sc2, 0, "err: {serr2}");
+        assert!(sout2.contains("3\t2 lines\n"), "sout2: {sout2}");
+
+        let (scf, soutf, serrf) = run_stat_sync(
+            &["-c".into(), "%n:%s:%F".into(), "one_no_nl.txt".into()],
+            &repo,
+            &ctx_plain,
+        );
+        assert_eq!(scf, 0, "err: {serrf}");
+        assert_eq!(soutf, "one_no_nl.txt:5:regular file\n");
+
+        // 7. touch on existing Windows directory succeeds without Access Denied & enforces --root
+        let (tc_dir, _tout, terr) = run_touch_sync(&["sub".into()], &repo, &ctx_plain);
+        assert_eq!(tc_dir, 0, "touch dir err: {terr}");
+
+        let touch_blocked = crate::shell::run_command_with_root(
+            "touch ../outside/newfile.txt",
+            Some(&repo_str),
+            None,
+            Some(&repo),
+        )
+        .await
+        .unwrap();
+        assert_ne!(touch_blocked.exit_code, 0);
+        assert!(touch_blocked.stderr.contains("--root"));
+
+        // 8. du: Windows drive-letter case normalization + -h remains human-readable while --help works
+        let lower_cwd_s = {
+            let s = repo.to_string_lossy().into_owned();
+            let mut chars = s.chars();
+            if let Some(first) = chars.next() {
+                format!("{}{}", first.to_ascii_lowercase(), chars.as_str())
+            } else {
+                s
+            }
+        };
+        let (dc, dout, derr) = run_du_sync(&["-h".into(), ".".into()], Path::new(&lower_cwd_s), &ctx_plain);
+        assert_eq!(dc, 0, "du err: {derr}");
+        assert!(dout.contains("\t.\n"), "dout: {dout}");
+        assert!(dout.contains("\tsub\n"), "dout: {dout}");
+
+        let (dc_abs, dout_abs, derr_abs) = run_du_sync(&["-s".into(), lower_cwd_s.clone()], &repo, &ctx_plain);
+        assert_eq!(dc_abs, 0, "du abs err: {derr_abs}");
+        if let Some(first_ch) = repo_str.chars().next().filter(|c| c.is_ascii_alphabetic()) {
+            let upper_prefix = format!("{}:", first_ch.to_ascii_uppercase());
+            assert!(dout_abs.contains(&upper_prefix), "dout_abs: {dout_abs}");
+        }
+
+        // 9. xargs -P returns 124 cleanly when aborted by timeout (even when child failed)
+        let aborted_ctx = ExecCtx {
+            stats: Arc::new(ExecStats::default()),
+            root: None,
+            abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
+        };
+        aborted_ctx.stats.abort_flag.store(true, Ordering::Relaxed);
+        let (xin_r, mut xin_w) = deno_task_shell::pipe();
+        xin_w.write_all(b"a\nb\nc\nd\n").unwrap();
+        drop(xin_w);
+        let (_xout_r, mut xout_w) = deno_task_shell::pipe();
+        let (_xerr_r, mut xerr_w) = deno_task_shell::pipe();
+        let x_code = run_xargs_sync(
+            &["-P".into(), "2".into(), "-n1".into(), "echo".into()],
+            &repo,
+            &HashMap::new(),
+            &aborted_ctx,
+            xin_r,
+            &mut xout_w,
+            &mut xerr_w,
+        );
+        assert_eq!(x_code, 124);
+
+        let x_timeout = crate::shell::run_command(
+            "printf '1\\n2\\n3\\n4\\n' | xargs -P 2 -n1 awk 'BEGIN{for(i=0;i<90000000;i++){}}'",
+            Some(&repo_str),
+            Some(150),
+        )
+        .await
+        .unwrap();
+        assert_eq!(x_timeout.exit_code, 124, "stderr: {}", x_timeout.stderr);
+
+        // 10. --help / -h exits 0 cleanly across all builtins_text commands
+        for cmd in [
+            "awk --help",
+            "awk -h",
+            "printf --help",
+            "printf -h",
+            "tr --help",
+            "tr -h",
+            "cut --help",
+            "cut -h",
+            "tee --help",
+            "tee -h",
+            "xargs --help",
+            "xargs -h",
+            "nl --help",
+            "nl -h",
+            "stat --help",
+            "stat -h",
+            "du --help",
+            "basename --help",
+            "basename -h",
+            "dirname --help",
+            "dirname -h",
+            "realpath --help",
+            "realpath -h",
+            "touch --help",
+            "touch -h",
+            "which --help",
+            "which -h",
+            "env --help",
+            "env -h",
+            "fold --help",
+            "fold -h",
+            "compact --help",
+            "compact -h",
+        ] {
+            let r = crate::shell::run_command(cmd, Some(&repo_str), None).await.unwrap();
+            assert_eq!(r.exit_code, 0, "cmd={cmd} stderr={}", r.stderr);
+            assert!(r.stdout.starts_with("usage: "), "cmd={cmd} out={}", r.stdout);
+            assert!(r.stderr.is_empty(), "cmd={cmd} stderr={}", r.stderr);
+        }
+
+        workspace_cache::global().unwatch_root(&repo);
         let _ = fs::remove_dir_all(&base);
     }
 }

@@ -396,6 +396,68 @@ impl PosixArgParser {
             dash_number,
         })
     }
+
+    /// Formats concise POSIX/GNU-style usage help from declarative `FlagSpec` entries.
+    pub fn format_usage(
+        cmd_name: &str,
+        synopsis: &str,
+        description: &str,
+        specs: &[FlagSpec],
+    ) -> String {
+        let mut out = format!("usage: {cmd_name}");
+        if !synopsis.is_empty() {
+            out.push(' ');
+            out.push_str(synopsis);
+        }
+        out.push('\n');
+        if !description.is_empty() {
+            out.push_str(description);
+            out.push('\n');
+        }
+        if !specs.is_empty() {
+            out.push_str("options:\n");
+            for spec in specs {
+                let mut lhs = String::from("  ");
+                match (spec.short, spec.long) {
+                    (Some(s), Some(l)) => {
+                        lhs.push('-');
+                        lhs.push(s);
+                        lhs.push_str(", --");
+                        lhs.push_str(l);
+                    }
+                    (Some(s), None) => {
+                        lhs.push('-');
+                        lhs.push(s);
+                    }
+                    (None, Some(l)) => {
+                        lhs.push_str("    --");
+                        lhs.push_str(l);
+                    }
+                    (None, None) => continue,
+                }
+                match spec.arg_type {
+                    ArgType::Flag => {}
+                    ArgType::Str => lhs.push_str(" <val>"),
+                    ArgType::OptStr => lhs.push_str("[=<val>]"),
+                    ArgType::Usize { .. } | ArgType::U64 { .. } => lhs.push_str(" <n>"),
+                }
+                if !spec.long_aliases.is_empty() {
+                    lhs.push_str(" (aliases: ");
+                    for (idx, a) in spec.long_aliases.iter().enumerate() {
+                        if idx > 0 {
+                            lhs.push_str(", ");
+                        }
+                        lhs.push_str("--");
+                        lhs.push_str(a);
+                    }
+                    lhs.push(')');
+                }
+                out.push_str(&lhs);
+                out.push('\n');
+            }
+        }
+        out
+    }
 }
 
 #[cfg(test)]
@@ -803,5 +865,28 @@ mod tests {
         let ok = PosixArgParser::parse("cmd", &specs, &s(&["-s日本語"]), ParseOptions::default())
             .unwrap();
         assert_eq!(ok.last_str("s"), Some("日本語"));
+    }
+
+    #[test]
+    fn format_usage_lists_short_long_aliases_and_value_kinds() {
+        let specs = [
+            FlagSpec::flag("raw", Some('r'), Some("raw")),
+            FlagSpec::str("file", Some('f'), Some("file")).with_aliases(&["prog-file"]),
+            FlagSpec::opt_str("in_place", Some('i'), Some("in-place")),
+            FlagSpec::usize_range("max_lines", Some('n'), Some("max-lines"), 0, usize::MAX),
+            FlagSpec::flag("help", None, Some("help")),
+        ];
+        let usage = PosixArgParser::format_usage(
+            "demo",
+            "[OPTIONS] [FILE...]",
+            "Demo command summary.",
+            &specs,
+        );
+        assert!(usage.starts_with("usage: demo [OPTIONS] [FILE...]\nDemo command summary.\noptions:\n"));
+        assert!(usage.contains("  -r, --raw\n"));
+        assert!(usage.contains("  -f, --file <val> (aliases: --prog-file)\n"));
+        assert!(usage.contains("  -i, --in-place[=<val>]\n"));
+        assert!(usage.contains("  -n, --max-lines <n>\n"));
+        assert!(usage.contains("      --help\n"));
     }
 }

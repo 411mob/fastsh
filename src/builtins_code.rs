@@ -50,10 +50,12 @@ impl ShellCommand for JqCommand {
 const JQ_SPECS: &[FlagSpec] = &[
     FlagSpec::flag("raw_output", Some('r'), Some("raw-output")),
     FlagSpec::flag("compact_output", Some('c'), Some("compact-output")),
+    FlagSpec::flag("null_input", Some('n'), Some("null-input")),
     FlagSpec::flag("slurp", Some('s'), Some("slurp")),
     FlagSpec::flag("exit_status", Some('e'), Some("exit-status")),
     FlagSpec::flag("monochrome", Some('M'), Some("monochrome-output")),
     FlagSpec::flag("sort_keys", Some('S'), Some("sort-keys")),
+    FlagSpec::flag("help", Some('h'), Some("help")),
 ];
 
 pub(crate) fn run_jq_sync(
@@ -71,8 +73,19 @@ pub(crate) fn run_jq_sync(
             return 2;
         }
     };
+    if parsed.has("help") {
+        let usage = PosixArgParser::format_usage(
+            "jq",
+            "[OPTIONS] [FILTER] [FILE...]",
+            "Filter and transform JSON inputs.",
+            JQ_SPECS,
+        );
+        let _ = stdout.write_all(usage.as_bytes());
+        return 0;
+    }
     let raw_out = parsed.has("raw_output");
     let compact = parsed.has("compact_output");
+    let null_input = parsed.has("null_input");
     let slurp = parsed.has("slurp");
     let exit_status = parsed.has("exit_status");
     let pos = parsed.into_positionals();
@@ -86,58 +99,62 @@ pub(crate) fn run_jq_sync(
         }
     };
 
-    let targets = if files.is_empty() {
-        vec!["-".to_string()]
+    let roots = if null_input {
+        vec![Value::Null]
     } else {
-        files
-    };
-
-    let mut inputs: Vec<Value> = Vec::new();
-    for t in targets {
-        if ctx.stats.abort_flag.load(Ordering::Relaxed) {
-            return 124;
-        }
-        let raw_bytes = if t == "-" {
-            let mut b = Vec::new();
-            if let Err(e) = stdin.clone().pipe_to(&mut b) {
-                let _ = stderr.write_line(&format!("jq: {e}"));
-                return 2;
-            }
-            b
+        let targets = if files.is_empty() {
+            vec!["-".to_string()]
         } else {
-            let full = match ctx.resolve_path(cwd, &t, PathAccess::Read) {
-                Ok(p) => p,
-                Err(msg) => {
-                    let _ = stderr.write_line(&msg);
-                    return 1;
-                }
-            };
-            match workspace_cache::global().read_file_verified(&full) {
-                Ok(b) => (*b).clone(),
-                Err(e) => {
-                    let _ = stderr.write_line(&format!("jq: {t}: {e}"));
-                    return 2;
-                }
-            }
+            files
         };
-        let raw_text = String::from_utf8_lossy(&raw_bytes);
-        let text = raw_text.strip_prefix('\u{feff}').unwrap_or(&raw_text);
-        let de = serde_json::Deserializer::from_str(text).into_iter::<Value>();
-        for item in de {
+
+        let mut inputs: Vec<Value> = Vec::new();
+        for t in targets {
             if ctx.stats.abort_flag.load(Ordering::Relaxed) {
                 return 124;
             }
-            match item {
-                Ok(v) => inputs.push(v),
-                Err(e) => {
-                    let _ = stderr.write_line(&format!("jq: JSON parse error: {e}"));
-                    return 4;
+            let raw_bytes = if t == "-" {
+                let mut b = Vec::new();
+                if let Err(e) = stdin.clone().pipe_to(&mut b) {
+                    let _ = stderr.write_line(&format!("jq: {e}"));
+                    return 2;
+                }
+                b
+            } else {
+                let full = match ctx.resolve_path(cwd, &t, PathAccess::Read) {
+                    Ok(p) => p,
+                    Err(msg) => {
+                        let _ = stderr.write_line(&msg);
+                        return 1;
+                    }
+                };
+                match workspace_cache::global().read_file_verified(&full) {
+                    Ok(b) => (*b).clone(),
+                    Err(e) => {
+                        let _ = stderr.write_line(&format!("jq: {t}: {e}"));
+                        return 2;
+                    }
+                }
+            };
+            let raw_text = String::from_utf8_lossy(&raw_bytes);
+            let text = raw_text.strip_prefix('\u{feff}').unwrap_or(&raw_text);
+            let de = serde_json::Deserializer::from_str(text).into_iter::<Value>();
+            for item in de {
+                if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                    return 124;
+                }
+                match item {
+                    Ok(v) => inputs.push(v),
+                    Err(e) => {
+                        let _ = stderr.write_line(&format!("jq: JSON parse error: {e}"));
+                        return 4;
+                    }
                 }
             }
         }
-    }
 
-    let roots = if slurp { vec![Value::Array(inputs)] } else { inputs };
+        if slurp { vec![Value::Array(inputs)] } else { inputs }
+    };
     let mut results = Vec::new();
     for root in roots {
         if ctx.stats.abort_flag.load(Ordering::Relaxed) {
@@ -239,6 +256,7 @@ enum JqTokKind {
     Minus,
     Star,
     Slash,
+    Alt,
     Percent,
 }
 
@@ -374,6 +392,10 @@ fn tokenize_jq(src: &str) -> Result<Vec<JqTok>, String> {
 
         let two = src.get(i..i + 2).unwrap_or("");
         let kind = match two {
+            "//" => {
+                i += 2;
+                JqTokKind::Alt
+            }
             "==" => {
                 i += 2;
                 JqTokKind::Eq
@@ -468,19 +490,20 @@ impl JqParser {
             let (l_bp, r_bp, op_name): (u8, u8, &str) = match &tok.kind {
                 JqTokKind::Pipe => (1, 2, "|"),
                 JqTokKind::Comma if allow_comma => (3, 4, ","),
-                JqTokKind::Ident(id) if id == "or" => (5, 6, "or"),
-                JqTokKind::Ident(id) if id == "and" => (7, 8, "and"),
-                JqTokKind::Eq => (9, 10, "=="),
-                JqTokKind::Ne => (9, 10, "!="),
-                JqTokKind::Lt => (9, 10, "<"),
-                JqTokKind::Le => (9, 10, "<="),
-                JqTokKind::Gt => (9, 10, ">"),
-                JqTokKind::Ge => (9, 10, ">="),
-                JqTokKind::Plus => (11, 12, "+"),
-                JqTokKind::Minus => (11, 12, "-"),
-                JqTokKind::Star => (13, 14, "*"),
-                JqTokKind::Slash => (13, 14, "/"),
-                JqTokKind::Percent => (13, 14, "%"),
+                JqTokKind::Alt => (6, 5, "//"),
+                JqTokKind::Ident(id) if id == "or" => (7, 8, "or"),
+                JqTokKind::Ident(id) if id == "and" => (9, 10, "and"),
+                JqTokKind::Eq => (11, 12, "=="),
+                JqTokKind::Ne => (11, 12, "!="),
+                JqTokKind::Lt => (11, 12, "<"),
+                JqTokKind::Le => (11, 12, "<="),
+                JqTokKind::Gt => (11, 12, ">"),
+                JqTokKind::Ge => (11, 12, ">="),
+                JqTokKind::Plus => (13, 14, "+"),
+                JqTokKind::Minus => (13, 14, "-"),
+                JqTokKind::Star => (15, 16, "*"),
+                JqTokKind::Slash => (15, 16, "/"),
+                JqTokKind::Percent => (15, 16, "%"),
                 _ => break,
             };
             if l_bp < min_bp {
@@ -529,7 +552,7 @@ impl JqParser {
                 }
             }
             JqTokKind::Minus => {
-                let rhs = self.parse_expr(15, true, depth + 1)?;
+                let rhs = self.parse_expr(17, true, depth + 1)?;
                 match rhs {
                     JqExpr::Literal(Value::Number(ref n)) => {
                         if n.as_u64() == Some((i64::MAX as u64) + 1) {
@@ -1189,6 +1212,14 @@ fn eval_jq_depth(
             Ok(objs.into_iter().map(Value::Object).collect())
         }
         JqExpr::BinOp(op, l, r) => {
+            if op == "//" {
+                let l_vals = eval_jq_depth(l, input, depth + 1, abort)?;
+                let truthy: Vec<Value> = l_vals.into_iter().filter(jq_truthy).collect();
+                if !truthy.is_empty() {
+                    return Ok(truthy);
+                }
+                return eval_jq_depth(r, input, depth + 1, abort);
+            }
             if op == "and" {
                 let l_vals = eval_jq_depth(l, input, depth + 1, abort)?;
                 let mut out = Vec::new();
@@ -1654,6 +1685,7 @@ pub(crate) fn looks_like_code_symbol(line: &str) -> bool {
 
 const OUTLINE_SPECS: &[FlagSpec] = &[
     FlagSpec::usize_range("max_lines", Some('n'), Some("max-lines"), 0, usize::MAX),
+    FlagSpec::flag("help", Some('h'), Some("help")),
 ];
 
 pub(crate) fn run_outline_sync(
@@ -1665,6 +1697,18 @@ pub(crate) fn run_outline_sync(
         Ok(p) => p,
         Err(e) => return (1, String::new(), format!("{e}\n")),
     };
+    if parsed.has("help") {
+        return (
+            0,
+            PosixArgParser::format_usage(
+                "outline",
+                "[OPTIONS] [PATH...]",
+                "Print structural code outlines for source files or directories.",
+                OUTLINE_SPECS,
+            ),
+            String::new(),
+        );
+    }
     let max_lines: usize = parsed.last_usize("max_lines").unwrap_or(200);
     let mut targets = parsed.into_positionals();
     if targets.is_empty() {
@@ -1844,6 +1888,7 @@ fn parse_slice_spec(spec: &str, default_ctx: usize) -> Option<(&str, usize, usiz
 const SLICE_SPECS: &[FlagSpec] = &[
     FlagSpec::usize_range("context", Some('C'), Some("context"), 0, usize::MAX),
     FlagSpec::flag("no_line_number", Some('N'), Some("no-line-number")),
+    FlagSpec::flag("help", Some('h'), Some("help")),
 ];
 
 pub(crate) fn run_slice_sync(
@@ -1855,6 +1900,18 @@ pub(crate) fn run_slice_sync(
         Ok(p) => p,
         Err(e) => return (1, String::new(), format!("{e}\n")),
     };
+    if parsed.has("help") {
+        return (
+            0,
+            PosixArgParser::format_usage(
+                "slice",
+                "[OPTIONS] <file:start-end | file:line> [...]",
+                "View line ranges from one or more files.",
+                SLICE_SPECS,
+            ),
+            String::new(),
+        );
+    }
     let context = parsed.last_usize("context").unwrap_or(10);
     let show_nums = !parsed.has("no_line_number");
     let specs = parsed.into_positionals();
@@ -2221,5 +2278,64 @@ mod tests {
         crate::workspace_cache::global().unwatch_root(&repo);
         crate::workspace_cache::global().unwatch_root(&repo.join("src"));
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn jq_null_input_alternative_operator_and_code_help_flags() {
+        let no_abort = AtomicBool::new(false);
+
+        // 1. jq alternative operator `//` semantics, precedence, and short-circuiting
+        let doc = serde_json::json!({
+            "hooks": null,
+            "flag": false,
+            "zero": 0,
+            "empty_str": "",
+            "nested": {"b": "val"}
+        });
+        for (expr, expected) in [
+            (r#".hooks // "none""#, vec![serde_json::json!("none")]),
+            (r#".flag // "none""#, vec![serde_json::json!("none")]),
+            (r#".zero // "none""#, vec![serde_json::json!(0)]),
+            (r#".empty_str // "none""#, vec![serde_json::json!("")]),
+            (r#".hooks // .flag // .nested.b // "fb""#, vec![serde_json::json!("val")]),
+            (r#"empty // "fallback""#, vec![serde_json::json!("fallback")]),
+            (r#"(null, 1, false, 2) // 9"#, vec![serde_json::json!(1), serde_json::json!(2)]),
+            (r#"(null, false) // 9"#, vec![serde_json::json!(9)]),
+            (r#"1 // (1 / 0)"#, vec![serde_json::json!(1)]),
+            (r#"{h: (.hooks // "none"), z: .zero // 99}"#, vec![serde_json::json!({"h": "none", "z": 0})]),
+            (r#"1, null // 2"#, vec![serde_json::json!(1), serde_json::json!(2)]),
+        ] {
+            let ast = parse_jq_expr(expr).unwrap();
+            assert_eq!(eval_jq(&ast, &doc, &no_abort).unwrap(), expected, "expr: {expr}");
+        }
+
+        // 2. jq -n / --null-input via CLI without stdin
+        let jq_n = crate::shell::run_command(r#"jq -n '{"a": 1, "b": (null // "fb")}'"#, None, None)
+            .await
+            .unwrap();
+        assert_eq!(jq_n.exit_code, 0, "stderr: {}", jq_n.stderr);
+        let parsed_val: Value = serde_json::from_str(&jq_n.stdout).unwrap();
+        assert_eq!(parsed_val, serde_json::json!({"a": 1, "b": "fb"}));
+
+        let jq_long_n = crate::shell::run_command(r#"jq --null-input -c '{x: (2 + 3)}'"#, None, None)
+            .await
+            .unwrap();
+        assert_eq!(jq_long_n.exit_code, 0, "stderr: {}", jq_long_n.stderr);
+        assert_eq!(jq_long_n.stdout.trim(), r#"{"x":5}"#);
+
+        // 3. --help / -h exits 0 cleanly for jq, outline, slice
+        for cmd in [
+            "jq --help",
+            "jq -h",
+            "outline --help",
+            "outline -h",
+            "slice --help",
+            "slice -h",
+        ] {
+            let r = crate::shell::run_command(cmd, None, None).await.unwrap();
+            assert_eq!(r.exit_code, 0, "cmd={cmd} stderr={}", r.stderr);
+            assert!(r.stdout.starts_with("usage: "), "cmd={cmd} out={}", r.stdout);
+            assert!(r.stderr.is_empty(), "cmd={cmd} stderr={}", r.stderr);
+        }
     }
 }
