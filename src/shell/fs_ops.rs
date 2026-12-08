@@ -1,7 +1,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -679,6 +679,109 @@ fn execute_head_or_tail(
     .boxed_local()
 }
 
+fn stream_file_tail_from<R: Read>(
+    file: &mut R,
+    stdout: &mut ShellPipeWriter,
+    stderr: &mut ShellPipeWriter,
+    cmd_name: &str,
+    abort_flag: &std::sync::atomic::AtomicBool,
+) -> Result<(), i32> {
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        if abort_flag.load(Ordering::Relaxed) {
+            return Err(124);
+        }
+        match file.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(got) => {
+                if stdout.write_all(&buf[..got]).is_err() {
+                    return Ok(());
+                }
+            }
+            Err(e) => {
+                let _ = stderr.write_line(&format!("{cmd_name}: {e}"));
+                return Err(1);
+            }
+        }
+    }
+}
+
+fn try_tail_seek_regular_file(
+    file: &mut File,
+    count: &SliceCount,
+    abort_flag: &std::sync::atomic::AtomicBool,
+    stdout: &mut ShellPipeWriter,
+    stderr: &mut ShellPipeWriter,
+) -> Option<i32> {
+    let file_len = file.seek(SeekFrom::End(0)).ok()?;
+    match count {
+        SliceCount::Bytes(n) => {
+            if *n == 0 || file_len == 0 {
+                return Some(0);
+            }
+            let start = file_len.saturating_sub(*n as u64);
+            if file.seek(SeekFrom::Start(start)).is_err() {
+                return None;
+            }
+            match stream_file_tail_from(file, stdout, stderr, "tail", abort_flag) {
+                Ok(()) => Some(0),
+                Err(code) => Some(code),
+            }
+        }
+        SliceCount::Lines(n) => {
+            if *n == 0 || file_len == 0 {
+                return Some(0);
+            }
+            const CHUNK_SIZE: u64 = 64 * 1024;
+            let mut buf = vec![0u8; CHUNK_SIZE as usize];
+            let mut pos = file_len;
+            let mut newlines_seen = 0usize;
+            let mut start_offset = 0u64;
+            let mut found = false;
+
+            while pos > 0 {
+                if abort_flag.load(Ordering::Relaxed) {
+                    return Some(124);
+                }
+                let read_start = pos.saturating_sub(CHUNK_SIZE);
+                let chunk_len = (pos - read_start) as usize;
+                if file.seek(SeekFrom::Start(read_start)).is_err() {
+                    return None;
+                }
+                if let Err(e) = file.read_exact(&mut buf[..chunk_len]) {
+                    let _ = stderr.write_line(&format!("tail: {e}"));
+                    return Some(1);
+                }
+                let mut slice = &buf[..chunk_len];
+                if pos == file_len && slice.last() == Some(&b'\n') {
+                    slice = &slice[..slice.len() - 1];
+                }
+                for rel_idx in memchr::memchr_iter(b'\n', slice).rev() {
+                    newlines_seen += 1;
+                    if newlines_seen == *n {
+                        start_offset = read_start + rel_idx as u64 + 1;
+                        found = true;
+                        break;
+                    }
+                }
+                if found {
+                    break;
+                }
+                pos = read_start;
+            }
+
+            if file.seek(SeekFrom::Start(start_offset)).is_err() {
+                return None;
+            }
+            match stream_file_tail_from(file, stdout, stderr, "tail", abort_flag) {
+                Ok(()) => Some(0),
+                Err(code) => Some(code),
+            }
+        }
+        SliceCount::FromLine(_) => None,
+    }
+}
+
 pub(super) fn run_head_or_tail_sync(
     is_head: bool,
     args: &[String],
@@ -743,6 +846,7 @@ pub(super) fn run_head_or_tail_sync(
         if ctx.stats.abort_flag.load(Ordering::Relaxed) {
             return 124;
         }
+        let mut wrote_header = false;
         let mut reader: Box<dyn BufRead> = if path_str == "-" {
             Box::new(BufReader::with_capacity(64 * 1024, PipeReadAdapter(stdin.clone())))
         } else {
@@ -754,17 +858,50 @@ pub(super) fn run_head_or_tail_sync(
                     continue;
                 }
             };
-            match File::open(&full) {
-                Ok(f) => Box::new(BufReader::with_capacity(64 * 1024, f)),
+            let mut f = match File::open(&full) {
+                Ok(f) => f,
                 Err(e) => {
                     let _ = stderr.write_line(&format!("{cmd_name}: {path_str}: {e}"));
                     exit_code = 1;
                     continue;
                 }
+            };
+            if !is_head && matches!(count, SliceCount::Lines(_) | SliceCount::Bytes(_)) {
+                if f.metadata().is_ok_and(|m| m.is_file()) {
+                    if show_headers {
+                        if idx > 0 {
+                            let _ = stdout.write_all(b"\n");
+                        }
+                        let _ = stdout.write_line(&format!("==> {path_str} <=="));
+                        wrote_header = true;
+                    }
+                    match try_tail_seek_regular_file(
+                        &mut f,
+                        &count,
+                        &ctx.stats.abort_flag,
+                        stdout,
+                        stderr,
+                    ) {
+                        Some(124) => return 124,
+                        Some(0) => continue,
+                        Some(code) => {
+                            exit_code = code;
+                            continue;
+                        }
+                        None => {
+                            let _ = f.seek(SeekFrom::Start(0));
+                            Box::new(BufReader::with_capacity(64 * 1024, f))
+                        }
+                    }
+                } else {
+                    Box::new(BufReader::with_capacity(64 * 1024, f))
+                }
+            } else {
+                Box::new(BufReader::with_capacity(64 * 1024, f))
             }
         };
 
-        if show_headers {
+        if show_headers && !wrote_header {
             if idx > 0 {
                 let _ = stdout.write_all(b"\n");
             }
@@ -1010,11 +1147,16 @@ pub(super) fn run_wc_sync(
                                 return Err("wc: aborted".to_string());
                             }
                             let full = ctx.resolve_path(cwd, f, PathAccess::Read)?;
-                            let data = workspace_cache::global()
-                                .read_file_verified(&full)
-                                .map_err(|e| format!("wc: {f}: {e}"))?;
-                            count_wc(&data, show_w, show_m, show_max, Some(&ctx.stats.abort_flag))
-                                .ok_or_else(|| "wc: aborted".to_string())
+                            count_wc_file(
+                                &full,
+                                f,
+                                show_l,
+                                show_w,
+                                show_c,
+                                show_m,
+                                show_max,
+                                Some(&ctx.stats.abort_flag),
+                            )
                         })
                         .collect::<Vec<_>>()
                 }));
@@ -1048,25 +1190,24 @@ pub(super) fn run_wc_sync(
             if ctx.stats.abort_flag.load(Ordering::Relaxed) {
                 return 124;
             }
-            let mut owned_buf = Vec::new();
-            let data_slice: Arc<Vec<u8>> = if f == "-" {
-                let mut r = stdin.clone();
-                let mut chunk = [0u8; 8192];
-                loop {
-                    if ctx.stats.abort_flag.load(Ordering::Relaxed) {
-                        return 124;
-                    }
-                    match r.read(&mut chunk) {
-                        Ok(0) => break,
-                        Ok(got) => owned_buf.extend_from_slice(&chunk[..got]),
-                        Err(e) => {
-                            let _ = stderr.write_line(&format!("wc: {f}: {e}"));
-                            exit_code = 1;
-                            break;
-                        }
+            let counts = if f == "-" {
+                let mut r = PipeReadAdapter(stdin.clone());
+                match count_wc_reader(
+                    &mut r,
+                    f,
+                    show_w,
+                    show_m,
+                    show_max,
+                    Some(&ctx.stats.abort_flag),
+                ) {
+                    Ok(Some(c)) => c,
+                    Ok(None) => return 124,
+                    Err(msg) => {
+                        let _ = stderr.write_line(&msg);
+                        exit_code = 1;
+                        continue;
                     }
                 }
-                Arc::new(owned_buf)
             } else {
                 let full = match ctx.resolve_path(cwd, f, PathAccess::Read) {
                     Ok(p) => p,
@@ -1076,17 +1217,26 @@ pub(super) fn run_wc_sync(
                         continue;
                     }
                 };
-                match workspace_cache::global().read_file_verified(&full) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        let _ = stderr.write_line(&format!("wc: {f}: {e}"));
+                match count_wc_file(
+                    &full,
+                    f,
+                    show_l,
+                    show_w,
+                    show_c,
+                    show_m,
+                    show_max,
+                    Some(&ctx.stats.abort_flag),
+                ) {
+                    Ok(c) => c,
+                    Err(msg) => {
+                        if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                            return 124;
+                        }
+                        let _ = stderr.write_line(&msg);
                         exit_code = 1;
                         continue;
                     }
                 }
-            };
-            let Some(counts) = count_wc(&data_slice, show_w, show_m, show_max, Some(&ctx.stats.abort_flag)) else {
-                return 124;
             };
             total.lines += counts.lines;
             total.words += counts.words;
@@ -1125,6 +1275,196 @@ pub(super) fn run_wc_sync(
     exit_code
 }
 
+struct WcCounter {
+    counts: WcCounts,
+    need_words: bool,
+    need_chars: bool,
+    need_max: bool,
+    in_word: bool,
+    cur_line_len: usize,
+    utf8_tail: [u8; 4],
+    utf8_tail_len: usize,
+}
+
+impl WcCounter {
+    fn new(need_words: bool, need_chars: bool, need_max: bool) -> Self {
+        Self {
+            counts: WcCounts::default(),
+            need_words,
+            need_chars,
+            need_max,
+            in_word: false,
+            cur_line_len: 0,
+            utf8_tail: [0u8; 4],
+            utf8_tail_len: 0,
+        }
+    }
+
+    fn is_incomplete_utf8_prefix(bytes: &[u8]) -> bool {
+        if bytes.is_empty() || bytes.len() > 3 {
+            return false;
+        }
+        let expected_len = match bytes[0] {
+            0xC2..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF4 => 4,
+            _ => return false,
+        };
+        if bytes.len() >= expected_len {
+            return false;
+        }
+        if bytes.len() >= 2 {
+            match (bytes[0], bytes[1]) {
+                (0xE0, 0xA0..=0xBF)
+                | (0xE1..=0xEC, 0x80..=0xBF)
+                | (0xED, 0x80..=0x9F)
+                | (0xEE..=0xEF, 0x80..=0xBF)
+                | (0xF0, 0x90..=0xBF)
+                | (0xF1..=0xF3, 0x80..=0xBF)
+                | (0xF4, 0x80..=0x8F) => {}
+                _ => return false,
+            }
+        }
+        bytes[1..].iter().all(|&b| (0x80..=0xBF).contains(&b))
+    }
+
+    fn count_utf8_chunk(&mut self, mut chunk: &[u8]) {
+        if self.utf8_tail_len > 0 {
+            let mut consumed = 0usize;
+            while self.utf8_tail_len < 4 && consumed < chunk.len() {
+                self.utf8_tail[self.utf8_tail_len] = chunk[consumed];
+                self.utf8_tail_len += 1;
+                consumed += 1;
+                match std::str::from_utf8(&self.utf8_tail[..self.utf8_tail_len]) {
+                    Ok(s) => {
+                        self.counts.chars += s.chars().count();
+                        self.utf8_tail_len = 0;
+                        chunk = &chunk[consumed..];
+                        break;
+                    }
+                    Err(e) if e.error_len().is_some() => {
+                        // The pending tail bytes did not form a valid char with chunk[consumed-1].
+                        // Emit 1 replacement char for the tail and reprocess chunk from the start.
+                        self.counts.chars += 1;
+                        self.utf8_tail_len = 0;
+                        break;
+                    }
+                    Err(_) => {
+                        // Still incomplete UTF-8 prefix; keep reading bytes from chunk.
+                    }
+                }
+            }
+            if self.utf8_tail_len > 0 {
+                return;
+            }
+        }
+
+        let mut iter = chunk.utf8_chunks().peekable();
+        while let Some(c) = iter.next() {
+            self.counts.chars += c.valid().chars().count();
+            if !c.invalid().is_empty() {
+                if iter.peek().is_none() && Self::is_incomplete_utf8_prefix(c.invalid()) {
+                    let inv = c.invalid();
+                    self.utf8_tail[..inv.len()].copy_from_slice(inv);
+                    self.utf8_tail_len = inv.len();
+                } else {
+                    self.counts.chars += 1;
+                }
+            }
+        }
+    }
+
+    fn update(&mut self, chunk: &[u8]) {
+        self.counts.bytes += chunk.len();
+        self.counts.lines += memchr::memchr_iter(b'\n', chunk).count();
+        if self.need_words || self.need_max {
+            for &b in chunk {
+                if self.need_max {
+                    if b == b'\n' {
+                        self.counts.max_line = self.counts.max_line.max(self.cur_line_len);
+                        self.cur_line_len = 0;
+                    } else if b != b'\r' {
+                        self.cur_line_len += 1;
+                    }
+                }
+                if self.need_words {
+                    if b.is_ascii_whitespace() {
+                        self.in_word = false;
+                    } else if !self.in_word {
+                        self.in_word = true;
+                        self.counts.words += 1;
+                    }
+                }
+            }
+        }
+        if self.need_chars {
+            self.count_utf8_chunk(chunk);
+        }
+    }
+
+    fn finish(mut self) -> WcCounts {
+        if self.need_max {
+            self.counts.max_line = self.counts.max_line.max(self.cur_line_len);
+        }
+        if self.need_chars && self.utf8_tail_len > 0 {
+            self.counts.chars += 1;
+        }
+        self.counts
+    }
+}
+
+fn count_wc_reader<R: Read>(
+    reader: &mut R,
+    display: &str,
+    need_words: bool,
+    need_chars: bool,
+    need_max: bool,
+    abort_flag: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Option<WcCounts>, String> {
+    let mut counter = WcCounter::new(need_words, need_chars, need_max);
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        if abort_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            return Ok(None);
+        }
+        match reader.read(&mut buf) {
+            Ok(0) => return Ok(Some(counter.finish())),
+            Ok(got) => counter.update(&buf[..got]),
+            Err(e) => return Err(format!("wc: {display}: {e}")),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn count_wc_file(
+    full: &Path,
+    display: &str,
+    need_lines: bool,
+    need_words: bool,
+    need_bytes: bool,
+    need_chars: bool,
+    need_max: bool,
+    abort_flag: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<WcCounts, String> {
+    if need_bytes && !need_lines && !need_words && !need_chars && !need_max {
+        if let Ok(meta) = fs::metadata(full) {
+            if meta.is_file() {
+                return Ok(WcCounts {
+                    bytes: meta.len() as usize,
+                    ..Default::default()
+                });
+            }
+        }
+    }
+    if let Some(cached) = workspace_cache::global().get_cached_bytes(full) {
+        return count_wc(&cached, need_words, need_chars, need_max, abort_flag)
+            .ok_or_else(|| "wc: aborted".to_string());
+    }
+    let mut file = File::open(full).map_err(|e| format!("wc: {display}: {e}"))?;
+    count_wc_reader(&mut file, display, need_words, need_chars, need_max, abort_flag)?
+        .ok_or_else(|| "wc: aborted".to_string())
+}
+
 fn count_wc(
     data: &[u8],
     need_words: bool,
@@ -1132,59 +1472,17 @@ fn count_wc(
     need_max: bool,
     abort_flag: Option<&std::sync::atomic::AtomicBool>,
 ) -> Option<WcCounts> {
+    let mut counter = WcCounter::new(need_words, need_chars, need_max);
+    for chunk in data.chunks(65_536) {
+        if abort_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            return None;
+        }
+        counter.update(chunk);
+    }
     if abort_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
         return None;
     }
-    let lines = memchr::memchr_iter(b'\n', data).count();
-    let mut words = 0usize;
-    let mut max_line = 0usize;
-
-    if need_words || need_max {
-        let mut in_word = false;
-        let mut cur_line_len = 0usize;
-        for chunk in data.chunks(65_536) {
-            if abort_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
-                return None;
-            }
-            for &b in chunk {
-                if need_max {
-                    if b == b'\n' {
-                        max_line = max_line.max(cur_line_len);
-                        cur_line_len = 0;
-                    } else if b != b'\r' {
-                        cur_line_len += 1;
-                    }
-                }
-                if need_words {
-                    if b.is_ascii_whitespace() {
-                        in_word = false;
-                    } else if !in_word {
-                        in_word = true;
-                        words += 1;
-                    }
-                }
-            }
-        }
-        if need_max {
-            max_line = max_line.max(cur_line_len);
-        }
-    }
-
-    if abort_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
-        return None;
-    }
-    let chars = if need_chars {
-        String::from_utf8_lossy(data).chars().count()
-    } else {
-        0
-    };
-    Some(WcCounts {
-        lines,
-        words,
-        bytes: data.len(),
-        chars,
-        max_line,
-    })
+    Some(counter.finish())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1235,45 +1533,75 @@ fn format_wc_row(
 
 pub(super) struct GuardedCdCommand {
     pub stats: Arc<ExecStats>,
-    pub root: PathBuf,
+    pub root: Option<PathBuf>,
 }
 
 impl ShellCommand for GuardedCdCommand {
     fn execute(&self, mut context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
         self.stats.used_builtin.store(true, Ordering::Relaxed);
         let args = arg_strings(&context.args);
+        if args.len() > 1 {
+            let _ = context.stderr.write_line("cd: too many arguments");
+            return Box::pin(futures::future::ready(ExecuteResult::from_exit_code(1)));
+        }
         let cwd = context.state.cwd().clone();
+        let mut print_dir = false;
         let target = if args.is_empty() {
-            self.root.clone()
-        } else if args[0] == "-" {
-            context
+            if let Some(ref root) = self.root {
+                root.clone()
+            } else if let Some(home) = context
                 .state
-                .get_var(OsStr::new("OLDPWD"))
-                .map(PathBuf::from)
-                .unwrap_or_else(|| self.root.clone())
+                .get_var(OsStr::new("HOME"))
+                .or_else(|| context.state.get_var(OsStr::new("USERPROFILE")))
+            {
+                PathBuf::from(home)
+            } else {
+                let _ = context.stderr.write_line("cd: HOME not set");
+                return Box::pin(futures::future::ready(ExecuteResult::from_exit_code(1)));
+            }
+        } else if args[0] == "-" {
+            match context.state.get_var(OsStr::new("OLDPWD")) {
+                Some(old) if !old.is_empty() => {
+                    print_dir = true;
+                    PathBuf::from(old)
+                }
+                _ => {
+                    let _ = context.stderr.write_line("cd: OLDPWD not set");
+                    return Box::pin(futures::future::ready(ExecuteResult::from_exit_code(1)));
+                }
+            }
         } else {
             resolve_arg_path(&cwd, &args[0])
         };
 
-        match check_path_within_root(&self.root, &target) {
-            Ok(clean) => {
-                if !clean.is_dir() {
-                    let _ = context
-                        .stderr
-                        .write_line(&format!("cd: {}: Not a directory", target.display()));
+        let clean = match self.root {
+            Some(ref root) => match check_path_within_root(root, &target) {
+                Ok(c) => c,
+                Err(msg) => {
+                    let _ = context.stderr.write_line(&msg);
                     return Box::pin(futures::future::ready(ExecuteResult::from_exit_code(1)));
                 }
-                Box::pin(futures::future::ready(ExecuteResult::Continue(
-                    0,
-                    vec![EnvChange::Cd(clean)],
-                    Vec::new(),
-                )))
-            }
-            Err(msg) => {
-                let _ = context.stderr.write_line(&msg);
-                Box::pin(futures::future::ready(ExecuteResult::from_exit_code(1)))
-            }
+            },
+            None => canonicalize_clean(&target).unwrap_or_else(|_| normalize_lexical_components(&target)),
+        };
+
+        if !clean.is_dir() {
+            let _ = context
+                .stderr
+                .write_line(&format!("cd: {}: Not a directory", target.display()));
+            return Box::pin(futures::future::ready(ExecuteResult::from_exit_code(1)));
         }
+        if print_dir {
+            let _ = context.stdout.write_line(&clean.to_string_lossy());
+        }
+        Box::pin(futures::future::ready(ExecuteResult::Continue(
+            0,
+            vec![
+                EnvChange::SetEnvVar(OsString::from("OLDPWD"), cwd.into_os_string()),
+                EnvChange::Cd(clean),
+            ],
+            Vec::new(),
+        )))
     }
 }
 

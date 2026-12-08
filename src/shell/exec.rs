@@ -42,8 +42,9 @@ use super::fs_ops::{
     LsCommand, PipeReadAdapter, TailCommand, WcCommand,
 };
 use super::preprocess::{
-    collect_ast_commands, literal_simple_command, preprocess_command, rewrite_dynamic_commands,
-    uppercase_var_names, AstWalkInfo, FetchPipeSpec, DYN_EXEC_INTERNAL,
+    collect_ast_commands, eval_arith_expr, literal_simple_command, preprocess_arithmetic,
+    preprocess_command, rewrite_dynamic_commands, uppercase_var_names, AstWalkInfo, FetchPipeSpec,
+    ARITH_EXEC_INTERNAL, DYN_EXEC_INTERNAL,
 };
 use super::search::{
     run_fd_sync, run_find_sync, run_search_sync, FdCommand, FindCommand, SearchCommand,
@@ -82,6 +83,7 @@ struct BuiltinSpec {
     direct_dispatch: Option<DirectDispatchFn>,
     direct_tier: DirectTier,
     case_sensitive_deno: bool,
+    control_flow: bool,
 }
 
 impl BuiltinSpec {
@@ -89,6 +91,7 @@ impl BuiltinSpec {
         name: &'static str,
         deno_factory: Option<DenoFactory>,
         case_sensitive_deno: bool,
+        control_flow: bool,
     ) -> Self {
         Self {
             name,
@@ -96,6 +99,7 @@ impl BuiltinSpec {
             direct_dispatch: None,
             direct_tier: DirectTier::None,
             case_sensitive_deno,
+            control_flow,
         }
     }
 
@@ -105,6 +109,7 @@ impl BuiltinSpec {
         direct_dispatch: DirectDispatchFn,
         direct_tier: DirectTier,
         case_sensitive_deno: bool,
+        control_flow: bool,
     ) -> Self {
         Self {
             name,
@@ -112,6 +117,7 @@ impl BuiltinSpec {
             direct_dispatch: Some(direct_dispatch),
             direct_tier,
             case_sensitive_deno,
+            control_flow,
         }
     }
 }
@@ -333,7 +339,7 @@ fn d_diff(
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
-    run_with_captured_pipes(stdin, |_st, out, err| run_diff_sync(args, cwd, ctx, out, err))
+    run_with_captured_pipes(stdin, |st, out, err| run_diff_sync(args, cwd, ctx, st, out, err))
 }
 
 fn d_mkdir(
@@ -614,7 +620,8 @@ fn d_fetch(
     _stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
     let opts = match parse_fetch_args(args, cwd, None, ctx) {
-        Ok(o) => o,
+        Ok(Some(o)) => o,
+        Ok(None) => return (0, FETCH_USAGE.to_string(), String::new()),
         Err(msg) => {
             let code = if msg.starts_with("[blocked by --root") { 1 } else { 2 };
             return (code, String::new(), format!("{msg}\n"));
@@ -649,7 +656,8 @@ fn d_websearch(
     _stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
     let opts = match parse_websearch_args(args) {
-        Ok(o) => o,
+        Ok(Some(o)) => o,
+        Ok(None) => return (0, WEBSEARCH_USAGE.to_string(), String::new()),
         Err(msg) => return (2, String::new(), format!("{msg}\n")),
     };
     let res = block_on_tokio_future(web::run_websearch_with_env(opts, env));
@@ -669,41 +677,41 @@ fn d_websearch(
 }
 
 static BUILTIN_REGISTRY: &[BuiltinSpec] = &[
-    BuiltinSpec::full("rg", Some(|c, _, _| Some(Rc::new(SearchCommand { is_rg: true, ctx: c.clone() }))), d_search, DirectTier::Fast, false),
-    BuiltinSpec::full("grep", Some(|c, _, _| Some(Rc::new(SearchCommand { is_rg: false, ctx: c.clone() }))), d_search, DirectTier::Fast, false),
-    BuiltinSpec::full("fd", Some(|c, _, _| Some(Rc::new(FdCommand { ctx: c.clone() }))), d_fd, DirectTier::Fast, false),
-    BuiltinSpec::full("find", Some(|c, _, _| Some(Rc::new(FindCommand { ctx: c.clone() }))), d_find, DirectTier::None, false),
-    BuiltinSpec::full("ls", Some(|c, _, _| Some(Rc::new(LsCommand { ctx: c.clone() }))), d_ls, DirectTier::Fast, false),
-    BuiltinSpec::full("cat", Some(|c, _, _| Some(Rc::new(CatCommand { ctx: c.clone() }))), d_cat, DirectTier::Fast, false),
-    BuiltinSpec::full("head", Some(|c, _, _| Some(Rc::new(HeadCommand { ctx: c.clone() }))), d_head_tail, DirectTier::Fast, false),
-    BuiltinSpec::full("tail", Some(|c, _, _| Some(Rc::new(TailCommand { ctx: c.clone() }))), d_head_tail, DirectTier::Fast, false),
-    BuiltinSpec::full("wc", Some(|c, _, _| Some(Rc::new(WcCommand { ctx: c.clone() }))), d_wc, DirectTier::Fast, false),
-    BuiltinSpec::full("sort", Some(|c, _, _| Some(Rc::new(SortCommand { ctx: c.clone() }))), d_sort, DirectTier::Fast, false),
-    BuiltinSpec::full("uniq", Some(|c, _, _| Some(Rc::new(UniqCommand { ctx: c.clone() }))), d_uniq, DirectTier::Fast, false),
-    BuiltinSpec::full("sed", Some(|c, _, _| Some(Rc::new(SedCommand { ctx: c.clone() }))), d_sed, DirectTier::Fast, false),
-    BuiltinSpec::full("diff", Some(|c, _, _| Some(Rc::new(DiffCommand { ctx: c.clone() }))), d_diff, DirectTier::Fast, false),
-    BuiltinSpec::full("[", Some(|c, _, _| Some(Rc::new(BracketTestCommand { stats: c.stats.clone() }))), d_test, DirectTier::None, false),
-    BuiltinSpec::full("cut", Some(|c, _, _| Some(Rc::new(CutCommand { ctx: c.clone() }))), d_cut, DirectTier::Fast, false),
-    BuiltinSpec::full("tr", Some(|c, _, _| Some(Rc::new(TrCommand { stats: c.stats.clone() }))), d_tr, DirectTier::Fast, false),
-    BuiltinSpec::full("tee", Some(|c, _, _| Some(Rc::new(TeeCommand { ctx: c.clone() }))), d_tee, DirectTier::None, false),
-    BuiltinSpec::full("xargs", Some(|c, _, _| Some(Rc::new(XargsCommand { ctx: c.clone() }))), d_xargs, DirectTier::None, false),
-    BuiltinSpec::full("nl", Some(|c, _, _| Some(Rc::new(NlCommand { ctx: c.clone() }))), d_nl, DirectTier::Fast, false),
-    BuiltinSpec::full("stat", Some(|c, _, _| Some(Rc::new(StatCommand { ctx: c.clone() }))), d_stat, DirectTier::Fast, false),
-    BuiltinSpec::full("du", Some(|c, _, _| Some(Rc::new(DuCommand { ctx: c.clone() }))), d_du, DirectTier::Fast, false),
-    BuiltinSpec::full("basename", Some(|c, _, _| Some(Rc::new(PathUtilCommand { ctx: c.clone(), kind: PathUtilKind::Basename }))), d_path_util, DirectTier::Instant, false),
-    BuiltinSpec::full("dirname", Some(|c, _, _| Some(Rc::new(PathUtilCommand { ctx: c.clone(), kind: PathUtilKind::Dirname }))), d_path_util, DirectTier::Instant, false),
-    BuiltinSpec::full("realpath", Some(|c, _, _| Some(Rc::new(PathUtilCommand { ctx: c.clone(), kind: PathUtilKind::Realpath }))), d_path_util, DirectTier::Instant, false),
-    BuiltinSpec::full("touch", Some(|c, _, _| Some(Rc::new(TouchCommand { ctx: c.clone() }))), d_touch, DirectTier::None, false),
-    BuiltinSpec::full("printf", Some(|c, _, _| Some(Rc::new(PrintfCommand { stats: c.stats.clone() }))), d_printf, DirectTier::Fast, false),
-    BuiltinSpec::full("which", Some(|c, _, _| Some(Rc::new(WhichCommand { stats: c.stats.clone() }))), d_which, DirectTier::None, false),
-    BuiltinSpec::full("env", Some(|c, _, _| Some(Rc::new(EnvCommand { ctx: c.clone() }))), d_env, DirectTier::None, false),
-    BuiltinSpec::full("fold", Some(|c, _, _| Some(Rc::new(FoldCommand { ctx: c.clone() }))), d_fold, DirectTier::Fast, false),
-    BuiltinSpec::full("compact", Some(|c, _, _| Some(Rc::new(CompactCommand { ctx: c.clone() }))), d_compact, DirectTier::Fast, false),
-    BuiltinSpec::full("awk", Some(|c, _, _| Some(Rc::new(AwkCommand { ctx: c.clone() }))), d_awk, DirectTier::Fast, false),
-    BuiltinSpec::full("jq", Some(|c, _, _| Some(Rc::new(JqCommand { ctx: c.clone() }))), d_jq, DirectTier::Fast, false),
-    BuiltinSpec::full("iconv", Some(|c, _, _| Some(Rc::new(IconvCommand { ctx: c.clone() }))), d_iconv, DirectTier::Fast, false),
-    BuiltinSpec::full("outline", Some(|c, _, _| Some(Rc::new(OutlineCommand { ctx: c.clone() }))), d_outline, DirectTier::Fast, false),
-    BuiltinSpec::full("slice", Some(|c, _, _| Some(Rc::new(SliceCommand { ctx: c.clone() }))), d_slice, DirectTier::Fast, false),
+    BuiltinSpec::full("rg", Some(|c, _, _| Some(Rc::new(SearchCommand { is_rg: true, ctx: c.clone() }))), d_search, DirectTier::Fast, false, false),
+    BuiltinSpec::full("grep", Some(|c, _, _| Some(Rc::new(SearchCommand { is_rg: false, ctx: c.clone() }))), d_search, DirectTier::Fast, false, false),
+    BuiltinSpec::full("fd", Some(|c, _, _| Some(Rc::new(FdCommand { ctx: c.clone() }))), d_fd, DirectTier::Fast, false, false),
+    BuiltinSpec::full("find", Some(|c, _, _| Some(Rc::new(FindCommand { ctx: c.clone() }))), d_find, DirectTier::None, false, false),
+    BuiltinSpec::full("ls", Some(|c, _, _| Some(Rc::new(LsCommand { ctx: c.clone() }))), d_ls, DirectTier::Fast, false, false),
+    BuiltinSpec::full("cat", Some(|c, _, _| Some(Rc::new(CatCommand { ctx: c.clone() }))), d_cat, DirectTier::Fast, false, false),
+    BuiltinSpec::full("head", Some(|c, _, _| Some(Rc::new(HeadCommand { ctx: c.clone() }))), d_head_tail, DirectTier::Fast, false, false),
+    BuiltinSpec::full("tail", Some(|c, _, _| Some(Rc::new(TailCommand { ctx: c.clone() }))), d_head_tail, DirectTier::Fast, false, false),
+    BuiltinSpec::full("wc", Some(|c, _, _| Some(Rc::new(WcCommand { ctx: c.clone() }))), d_wc, DirectTier::Fast, false, false),
+    BuiltinSpec::full("sort", Some(|c, _, _| Some(Rc::new(SortCommand { ctx: c.clone() }))), d_sort, DirectTier::Fast, false, false),
+    BuiltinSpec::full("uniq", Some(|c, _, _| Some(Rc::new(UniqCommand { ctx: c.clone() }))), d_uniq, DirectTier::Fast, false, false),
+    BuiltinSpec::full("sed", Some(|c, _, _| Some(Rc::new(SedCommand { ctx: c.clone() }))), d_sed, DirectTier::Fast, false, false),
+    BuiltinSpec::full("diff", Some(|c, _, _| Some(Rc::new(DiffCommand { ctx: c.clone() }))), d_diff, DirectTier::Fast, false, false),
+    BuiltinSpec::full("[", Some(|c, _, _| Some(Rc::new(BracketTestCommand { ctx: c.clone() }))), d_test, DirectTier::None, false, false),
+    BuiltinSpec::full("cut", Some(|c, _, _| Some(Rc::new(CutCommand { ctx: c.clone() }))), d_cut, DirectTier::Fast, false, false),
+    BuiltinSpec::full("tr", Some(|c, _, _| Some(Rc::new(TrCommand { stats: c.stats.clone() }))), d_tr, DirectTier::Fast, false, false),
+    BuiltinSpec::full("tee", Some(|c, _, _| Some(Rc::new(TeeCommand { ctx: c.clone() }))), d_tee, DirectTier::None, false, false),
+    BuiltinSpec::full("xargs", Some(|c, _, _| Some(Rc::new(XargsCommand { ctx: c.clone() }))), d_xargs, DirectTier::None, false, false),
+    BuiltinSpec::full("nl", Some(|c, _, _| Some(Rc::new(NlCommand { ctx: c.clone() }))), d_nl, DirectTier::Fast, false, false),
+    BuiltinSpec::full("stat", Some(|c, _, _| Some(Rc::new(StatCommand { ctx: c.clone() }))), d_stat, DirectTier::Fast, false, false),
+    BuiltinSpec::full("du", Some(|c, _, _| Some(Rc::new(DuCommand { ctx: c.clone() }))), d_du, DirectTier::Fast, false, false),
+    BuiltinSpec::full("basename", Some(|c, _, _| Some(Rc::new(PathUtilCommand { ctx: c.clone(), kind: PathUtilKind::Basename }))), d_path_util, DirectTier::Instant, false, false),
+    BuiltinSpec::full("dirname", Some(|c, _, _| Some(Rc::new(PathUtilCommand { ctx: c.clone(), kind: PathUtilKind::Dirname }))), d_path_util, DirectTier::Instant, false, false),
+    BuiltinSpec::full("realpath", Some(|c, _, _| Some(Rc::new(PathUtilCommand { ctx: c.clone(), kind: PathUtilKind::Realpath }))), d_path_util, DirectTier::Instant, false, false),
+    BuiltinSpec::full("touch", Some(|c, _, _| Some(Rc::new(TouchCommand { ctx: c.clone() }))), d_touch, DirectTier::None, false, false),
+    BuiltinSpec::full("printf", Some(|c, _, _| Some(Rc::new(PrintfCommand { stats: c.stats.clone() }))), d_printf, DirectTier::Fast, false, false),
+    BuiltinSpec::full("which", Some(|c, _, _| Some(Rc::new(WhichCommand { stats: c.stats.clone() }))), d_which, DirectTier::None, false, false),
+    BuiltinSpec::full("env", Some(|c, _, _| Some(Rc::new(EnvCommand { ctx: c.clone() }))), d_env, DirectTier::None, false, false),
+    BuiltinSpec::full("fold", Some(|c, _, _| Some(Rc::new(FoldCommand { ctx: c.clone() }))), d_fold, DirectTier::Fast, false, false),
+    BuiltinSpec::full("compact", Some(|c, _, _| Some(Rc::new(CompactCommand { ctx: c.clone() }))), d_compact, DirectTier::Fast, false, false),
+    BuiltinSpec::full("awk", Some(|c, _, _| Some(Rc::new(AwkCommand { ctx: c.clone() }))), d_awk, DirectTier::Fast, false, false),
+    BuiltinSpec::full("jq", Some(|c, _, _| Some(Rc::new(JqCommand { ctx: c.clone() }))), d_jq, DirectTier::Fast, false, false),
+    BuiltinSpec::full("iconv", Some(|c, _, _| Some(Rc::new(IconvCommand { ctx: c.clone() }))), d_iconv, DirectTier::Fast, false, false),
+    BuiltinSpec::full("outline", Some(|c, _, _| Some(Rc::new(OutlineCommand { ctx: c.clone() }))), d_outline, DirectTier::Fast, false, false),
+    BuiltinSpec::full("slice", Some(|c, _, _| Some(Rc::new(SliceCommand { ctx: c.clone() }))), d_slice, DirectTier::Fast, false, false),
     BuiltinSpec::full(
         "fetch",
         Some(|c, info, _| {
@@ -717,22 +725,25 @@ static BUILTIN_REGISTRY: &[BuiltinSpec] = &[
         d_fetch,
         DirectTier::None,
         false,
+        false,
     ),
-    BuiltinSpec::full("websearch", Some(|c, _, _| Some(Rc::new(WebsearchCommand { stats: c.stats.clone() }))), d_websearch, DirectTier::None, false),
-    BuiltinSpec::full("mkdir", Some(|c, _, _| Some(Rc::new(GuardedMkdirCommand { ctx: c.clone() }))), d_mkdir, DirectTier::None, false),
-    BuiltinSpec::full("rm", Some(|c, _, _| Some(Rc::new(GuardedRmCommand { ctx: c.clone() }))), d_rm, DirectTier::None, false),
-    BuiltinSpec::full("cp", Some(|c, _, _| Some(Rc::new(GuardedCpCommand { ctx: c.clone() }))), d_cp, DirectTier::None, false),
-    BuiltinSpec::full("mv", Some(|c, _, _| Some(Rc::new(GuardedMvCommand { ctx: c.clone() }))), d_mv, DirectTier::None, false),
-    BuiltinSpec::deno_only("unset", Some(|c, _, _| Some(Rc::new(WindowsUnsetCommand { stats: c.stats.clone() }))), false),
+    BuiltinSpec::full("websearch", Some(|c, _, _| Some(Rc::new(WebsearchCommand { stats: c.stats.clone() }))), d_websearch, DirectTier::None, false, false),
+    BuiltinSpec::full("mkdir", Some(|c, _, _| Some(Rc::new(GuardedMkdirCommand { ctx: c.clone() }))), d_mkdir, DirectTier::None, false, false),
+    BuiltinSpec::full("rm", Some(|c, _, _| Some(Rc::new(GuardedRmCommand { ctx: c.clone() }))), d_rm, DirectTier::None, false, false),
+    BuiltinSpec::full("cp", Some(|c, _, _| Some(Rc::new(GuardedCpCommand { ctx: c.clone() }))), d_cp, DirectTier::None, false, false),
+    BuiltinSpec::full("mv", Some(|c, _, _| Some(Rc::new(GuardedMvCommand { ctx: c.clone() }))), d_mv, DirectTier::None, false, false),
+    BuiltinSpec::deno_only("unset", Some(|c, _, _| Some(Rc::new(WindowsUnsetCommand { stats: c.stats.clone() }))), false, true),
     BuiltinSpec::deno_only(
         "cd",
-        Some(|c, _, _| c.root.as_ref().map(|r| Rc::new(GuardedCdCommand { stats: c.stats.clone(), root: r.clone() }) as Rc<dyn ShellCommand>)),
+        Some(|c, _, _| Some(Rc::new(GuardedCdCommand { stats: c.stats.clone(), root: c.root.clone() }) as Rc<dyn ShellCommand>)),
         false,
+        true,
     ),
     BuiltinSpec::deno_only(
         "export",
         Some(|c, _, _| c.root.as_ref().map(|_| Rc::new(GuardedExportCommand { stats: c.stats.clone() }) as Rc<dyn ShellCommand>)),
         false,
+        true,
     ),
     BuiltinSpec::full(
         "test",
@@ -740,16 +751,17 @@ static BUILTIN_REGISTRY: &[BuiltinSpec] = &[
         d_test,
         DirectTier::None,
         false,
+        false,
     ),
-    BuiltinSpec::full("echo", None, d_echo, DirectTier::Instant, true),
-    BuiltinSpec::full("true", None, d_true, DirectTier::Instant, true),
-    BuiltinSpec::full("false", None, d_false, DirectTier::Instant, true),
-    BuiltinSpec::full(":", None, d_true, DirectTier::Instant, true),
-    BuiltinSpec::full("pwd", None, d_pwd, DirectTier::Instant, true),
-    BuiltinSpec::deno_only("exit", None, false),
-    BuiltinSpec::deno_only("set", None, false),
-    BuiltinSpec::deno_only("shopt", None, false),
-    BuiltinSpec::deno_only("sleep", None, false),
+    BuiltinSpec::full("echo", None, d_echo, DirectTier::Instant, true, true),
+    BuiltinSpec::full("true", None, d_true, DirectTier::Instant, true, true),
+    BuiltinSpec::full("false", None, d_false, DirectTier::Instant, true, true),
+    BuiltinSpec::full(":", None, d_true, DirectTier::Instant, true, true),
+    BuiltinSpec::full("pwd", None, d_pwd, DirectTier::Instant, true, true),
+    BuiltinSpec::deno_only("exit", None, false, true),
+    BuiltinSpec::deno_only("set", None, false, true),
+    BuiltinSpec::deno_only("shopt", None, false, true),
+    BuiltinSpec::deno_only("sleep", None, false, true),
 ];
 
 fn lookup_builtin(name: &str) -> Option<&'static BuiltinSpec> {
@@ -761,6 +773,116 @@ pub fn is_builtin_name(name: &str) -> bool {
     lookup_builtin(name).is_some()
 }
 
+pub(super) fn is_control_flow_builtin(name: &str, has_root: bool) -> bool {
+    match lookup_builtin(name) {
+        Some(spec) => {
+            if matches!(spec.name, "export" | "test") {
+                !has_root
+            } else {
+                spec.deno_factory.is_none()
+            }
+        }
+        None => false,
+    }
+}
+
+fn parse_no_builtin_opt_out(raw: &str, name: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("no")
+    {
+        return false;
+    }
+    if trimmed == "1" || trimmed == "*" || trimmed.eq_ignore_ascii_case("all") {
+        return true;
+    }
+    trimmed
+        .split(',')
+        .any(|part| part.trim().eq_ignore_ascii_case(name))
+}
+
+fn lookup_env_ci<'a>(env: &'a HashMap<OsString, OsString>, key: &str) -> Option<&'a OsString> {
+    env.iter()
+        .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(key))
+        .map(|(_, v)| v)
+}
+
+fn is_builtin_opted_out_env(
+    spec: &BuiltinSpec,
+    env: Option<&HashMap<OsString, OsString>>,
+) -> bool {
+    if spec.control_flow {
+        return false;
+    }
+    let val_opt = match env {
+        Some(map) => lookup_env_ci(map, "FASTSH_NO_BUILTIN").map(|v| v.to_string_lossy().into_owned()),
+        None => std::env::var_os("FASTSH_NO_BUILTIN").map(|v| v.to_string_lossy().into_owned()),
+    };
+    val_opt.is_some_and(|v| parse_no_builtin_opt_out(&v, spec.name))
+}
+
+fn is_builtin_opted_out_state(spec: &BuiltinSpec, state: &ShellState) -> bool {
+    if spec.control_flow {
+        return false;
+    }
+    state
+        .get_var(OsStr::new("FASTSH_NO_BUILTIN"))
+        .map(|v| v.to_string_lossy())
+        .is_some_and(|v| parse_no_builtin_opt_out(&v, spec.name))
+}
+
+struct OptOutBuiltinCommand {
+    spec: &'static BuiltinSpec,
+    builtin: Rc<dyn ShellCommand>,
+    ctx: ExecCtx,
+    deadline: Option<Instant>,
+}
+
+impl ShellCommand for OptOutBuiltinCommand {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        if is_builtin_opted_out_state(self.spec, &context.state) {
+            ExternalWinCommand {
+                command_name: self.spec.name.to_string(),
+                ctx: self.ctx.clone(),
+                deadline: self.deadline,
+            }
+            .execute(context)
+        } else {
+            self.builtin.execute(context)
+        }
+    }
+}
+
+struct ArithCommand {
+    ctx: ExecCtx,
+}
+
+impl ShellCommand for ArithCommand {
+    fn execute(&self, mut context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
+        let expr = arg_strings(&context.args).join(" ");
+        let res = eval_arith_expr(&expr, &|name| {
+            context
+                .state
+                .get_var(OsStr::new(name))
+                .map(|v| v.to_string_lossy().into_owned())
+        });
+        match res {
+            Ok(val) => {
+                let _ = context.stdout.write_line(&val.to_string());
+                Box::pin(futures::future::ready(ExecuteResult::from_exit_code(0)))
+            }
+            Err(msg) => {
+                self.ctx.stats.arith_failed.store(true, Ordering::Relaxed);
+                let _ = context.stderr.write_line(&format!("arithmetic error: {msg}"));
+                Box::pin(futures::future::ready(ExecuteResult::from_exit_code(1)))
+            }
+        }
+    }
+}
+
 fn build_custom_commands(
     ctx: &ExecCtx,
     info: &AstWalkInfo,
@@ -770,7 +892,17 @@ fn build_custom_commands(
     for spec in BUILTIN_REGISTRY {
         if let Some(factory) = spec.deno_factory {
             if let Some(cmd) = factory(ctx, info, deadline) {
-                map.insert(spec.name.to_string(), cmd);
+                let wrapped: Rc<dyn ShellCommand> = if spec.control_flow {
+                    cmd
+                } else {
+                    Rc::new(OptOutBuiltinCommand {
+                        spec,
+                        builtin: cmd,
+                        ctx: ctx.clone(),
+                        deadline,
+                    })
+                };
+                map.insert(spec.name.to_string(), wrapped);
             }
         }
     }
@@ -780,6 +912,10 @@ fn build_custom_commands(
             ctx: ctx.clone(),
             deadline,
         }),
+    );
+    map.insert(
+        ARITH_EXEC_INTERNAL.to_string(),
+        Rc::new(ArithCommand { ctx: ctx.clone() }),
     );
     for alias in &info.builtin_aliases {
         let lower = alias.to_ascii_lowercase();
@@ -945,23 +1081,19 @@ impl ShellCommand for GuardedTestCommand {
 }
 
 struct BracketTestCommand {
-    stats: Arc<ExecStats>,
+    ctx: ExecCtx,
 }
 
 impl ShellCommand for BracketTestCommand {
     fn execute(&self, mut context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
-        self.stats.used_builtin.store(true, Ordering::Relaxed);
-        if context.args.last().and_then(|s| s.to_str()) != Some("]") {
-            let mut stderr = context.stderr;
-            let _ = stderr.write_line("[: missing ']'");
-            return Box::pin(futures::future::ready(ExecuteResult::from_exit_code(2)));
+        self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
+        let args = arg_strings(&context.args);
+        let cwd = context.state.cwd().clone();
+        let (code, _, err) = run_test_sync(&args, &cwd, &self.ctx, true);
+        if !err.is_empty() {
+            let _ = context.stderr.write_all(err.as_bytes());
         }
-        context.args.pop();
-        if let Some(test_cmd) = context.state.resolve_custom_command(OsStr::new("test")) {
-            test_cmd.execute(context)
-        } else {
-            Box::pin(futures::future::ready(ExecuteResult::from_exit_code(2)))
-        }
+        Box::pin(futures::future::ready(ExecuteResult::from_exit_code(code)))
     }
 }
 
@@ -1061,7 +1193,23 @@ async fn write_pipes_async(
     .await;
 }
 
+const FETCH_USAGE: &str = "\
+Usage: fetch <url> [OPTIONS]
+Options:
+  --raw              Print raw response without smart digest
+  --fresh            Bypass 1-hour cache
+  --links            Preserve markdown links in output
+  --max-chars N      Maximum output characters
+  -n, --lines A-B    Extract line range (or N for 1..=N)
+  --find REGEX       Filter lines matching regex
+  --section HEADING  Extract matching section
+  -q, --query TEXT   Search/rank sections by query
+  --timeout MS       Request timeout in milliseconds
+  -o, --output FILE  Save response body to file
+  -h, --help         Show this help message\n";
+
 const FETCH_FLAGS: &[FlagSpec] = &[
+    FlagSpec::flag("help", Some('h'), Some("help")),
     FlagSpec::flag("raw", None, Some("raw")),
     FlagSpec::flag("fresh", None, Some("fresh")),
     FlagSpec::flag("links", None, Some("links")),
@@ -1105,7 +1253,11 @@ impl ShellCommand for FetchCommand {
             };
 
             let opts = match parse_fetch_args(&args, &cwd, pipe_lines.map(|n| (1, n)), &ctx) {
-                Ok(o) => o,
+                Ok(Some(o)) => o,
+                Ok(None) => {
+                    write_pipes_async(stdout, stderr, FETCH_USAGE.as_bytes().to_vec(), Vec::new()).await;
+                    return ExecuteResult::from_exit_code(0);
+                }
                 Err(msg) => {
                     let _ = stderr.write_line(&msg);
                     let code = if msg.starts_with("[blocked by --root") { 1 } else { 2 };
@@ -1186,8 +1338,11 @@ fn parse_fetch_args(
     cwd: &Path,
     default_lines: Option<(usize, usize)>,
     ctx: &ExecCtx,
-) -> Result<web::FetchOptions, String> {
+) -> Result<Option<web::FetchOptions>, String> {
     let parsed = PosixArgParser::parse("fetch", FETCH_FLAGS, args, ParseOptions::default())?;
+    if parsed.has("help") {
+        return Ok(None);
+    }
     let lines = match parsed.last_str("lines") {
         Some(v) => Some(parse_fetch_line_range(v)?),
         None => default_lines,
@@ -1205,7 +1360,7 @@ fn parse_fetch_args(
         return Err(format!("fetch: unexpected extra argument '{extra}'"));
     }
 
-    Ok(web::FetchOptions {
+    Ok(Some(web::FetchOptions {
         url,
         raw: parsed.has("raw"),
         fresh: parsed.has("fresh"),
@@ -1217,10 +1372,21 @@ fn parse_fetch_args(
         query: parsed.last_str("query").map(str::to_string),
         timeout_ms: parsed.last_u64("timeout"),
         out_file,
-    })
+    }))
 }
 
+const WEBSEARCH_USAGE: &str = "\
+Usage: websearch <query>... [OPTIONS]
+Options:
+  -n, --limit N      Maximum search results (default 8)
+  --fetch N          Fetch and digest top N result pages
+  --max-chars N      Maximum output characters per page
+  --fresh            Bypass search/page cache
+  --timeout MS       Request timeout in milliseconds
+  -h, --help         Show this help message\n";
+
 const WEBSEARCH_FLAGS: &[FlagSpec] = &[
+    FlagSpec::flag("help", Some('h'), Some("help")),
     FlagSpec::flag("fresh", None, Some("fresh")),
     FlagSpec::usize_range("limit", Some('n'), Some("limit"), 0, usize::MAX),
     FlagSpec::usize_range("fetch", None, Some("fetch"), 0, usize::MAX),
@@ -1243,7 +1409,11 @@ impl ShellCommand for WebsearchCommand {
 
             let env = context.state.env_vars().clone();
             let opts = match parse_websearch_args(&args) {
-                Ok(o) => o,
+                Ok(Some(o)) => o,
+                Ok(None) => {
+                    write_pipes_async(stdout, stderr, WEBSEARCH_USAGE.as_bytes().to_vec(), Vec::new()).await;
+                    return ExecuteResult::from_exit_code(0);
+                }
                 Err(msg) => {
                     let _ = stderr.write_line(&msg);
                     return ExecuteResult::from_exit_code(2);
@@ -1270,8 +1440,11 @@ impl ShellCommand for WebsearchCommand {
     }
 }
 
-fn parse_websearch_args(args: &[String]) -> Result<web::SearchOptions, String> {
+fn parse_websearch_args(args: &[String]) -> Result<Option<web::SearchOptions>, String> {
     let parsed = PosixArgParser::parse("websearch", WEBSEARCH_FLAGS, args, ParseOptions::default())?;
+    if parsed.has("help") {
+        return Ok(None);
+    }
     let limit = parsed.last_usize("limit").unwrap_or(8);
     let fetch_count = parsed.last_usize("fetch").unwrap_or(0);
     let query_parts = parsed.positionals();
@@ -1282,14 +1455,14 @@ fn parse_websearch_args(args: &[String]) -> Result<web::SearchOptions, String> {
         );
     }
     let effective_limit = limit.max(fetch_count).max(1);
-    Ok(web::SearchOptions {
+    Ok(Some(web::SearchOptions {
         query: query_parts.join(" "),
         limit: effective_limit,
         fetch_count,
         max_chars: parsed.last_usize("max_chars"),
         fresh: parsed.has("fresh"),
         timeout_ms: parsed.last_u64("timeout"),
-    })
+    }))
 }
 
 struct ExternalWinCommand {
@@ -1458,6 +1631,7 @@ async fn try_direct_builtin(
     if spec.direct_tier == DirectTier::None
         || (spec.case_sensitive_deno && name != lower)
         || (lower == "pwd" && args.iter().any(|a| a.starts_with('-')))
+        || is_builtin_opted_out_env(spec, None)
     {
         return Ok(None);
     }
@@ -1484,6 +1658,11 @@ async fn try_direct_builtin(
     if used_external {
         stats.used_external.store(true, Ordering::Relaxed);
     }
+    let exit_code = if exit_code == 0 && stats.arith_failed.load(Ordering::Relaxed) {
+        1
+    } else {
+        exit_code
+    };
     let elapsed = start.elapsed();
     Ok(Some(RunOutput {
         stdout,
@@ -1539,8 +1718,10 @@ pub(super) async fn run_command_with_root_env_and_files_cancel(
     }
 
     let normalized_cmd = preprocess_command(cmd);
+    let arith_cmd =
+        preprocess_arithmetic(&normalized_cmd).map_err(anyhow::Error::msg)?;
     let mut list =
-        parser::parse(&normalized_cmd).map_err(|e| anyhow::anyhow!("shell parse error: {e}"))?;
+        parser::parse(&arith_cmd).map_err(|e| anyhow::anyhow!("shell parse error: {e}"))?;
 
     let mut ast_info = AstWalkInfo::default();
     if let Some(extra) = extra_env {
@@ -1584,6 +1765,20 @@ pub(super) async fn run_command_with_root_env_and_files_cancel(
     let abort_event = runner_win::create_manual_reset_event().ok().map(Arc::new);
 
     let mut env_vars = runner_win::cached_process_env();
+    if let Some(live_val) = std::env::var_os("FASTSH_NO_BUILTIN") {
+        let stale_key = env_vars
+            .keys()
+            .find(|existing| {
+                existing
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case("FASTSH_NO_BUILTIN")
+            })
+            .cloned();
+        if let Some(sk) = stale_key {
+            env_vars.remove(&sk);
+        }
+        env_vars.insert(OsString::from("FASTSH_NO_BUILTIN"), live_val);
+    }
     if let Some(extra) = extra_env {
         for (k, v) in extra {
             let stale_key = env_vars
@@ -1762,6 +1957,11 @@ pub(super) async fn run_command_with_root_env_and_files_cancel(
         })
         .await??;
 
+    let exit_code = if exit_code == 0 && stats.arith_failed.load(Ordering::Relaxed) {
+        1
+    } else {
+        exit_code
+    };
     let elapsed = start.elapsed();
     let elapsed_ms = elapsed.as_millis();
     let elapsed_us = elapsed.as_micros();
@@ -1852,9 +2052,11 @@ pub(crate) fn dispatch_subcommand(
 ) -> (i32, String, String, bool) {
     let lower = cmd_name.to_ascii_lowercase();
     if let Some(spec) = BUILTIN_REGISTRY.iter().find(|b| b.name == lower) {
-        if let Some(dispatch) = spec.direct_dispatch {
-            let (c, o, e) = dispatch(&lower, args, cwd, env, ctx, stdin_opt);
-            return (c, o, e, false);
+        if !is_builtin_opted_out_env(spec, Some(env)) {
+            if let Some(dispatch) = spec.direct_dispatch {
+                let (c, o, e) = dispatch(&lower, args, cwd, env, ctx, stdin_opt);
+                return (c, o, e, false);
+            }
         }
     }
 
