@@ -349,6 +349,12 @@ fn resolve_mcp_client_with_env(
     if has_prefix("HERMES_") {
         return "hermes".to_string();
     }
+    if has_prefix("OPENCODE_") {
+        return "opencode".to_string();
+    }
+    if has_prefix("MUSE_") {
+        return "muse".to_string();
+    }
     "other".to_string()
 }
 
@@ -395,6 +401,16 @@ pub fn normalize_client(raw: &str) -> String {
     if low.contains("hermes") {
         return "hermes".to_string();
     }
+    if low.contains("opencode") {
+        return "opencode".to_string();
+    }
+    if low == "muse"
+        || low.starts_with("muse-")
+        || low.starts_with("muse_")
+        || low.contains("muse code")
+    {
+        return "muse".to_string();
+    }
     "other".to_string()
 }
 
@@ -410,6 +426,8 @@ fn client_display_name(id: &str) -> String {
         "dsh" => "DSH".to_string(),
         "grok" => "Grok".to_string(),
         "hermes" => "Hermes".to_string(),
+        "opencode" => "OpenCode".to_string(),
+        "muse" => "Muse".to_string(),
         "cli" => "CLI".to_string(),
         _ => "Other".to_string(),
     }
@@ -1747,6 +1765,19 @@ mod tests {
 
         let hermes_env = vec![("HERMES_HOME".to_string(), "C:\\Users\\demo\\.hermes".to_string())];
         assert_eq!(resolve_mcp_client_with_env("", hermes_env), "hermes");
+
+        assert_eq!(normalize_client("opencode-cli"), "opencode");
+        assert_eq!(normalize_client("muse"), "muse");
+        assert_eq!(normalize_client("Muse Code"), "muse");
+        assert_eq!(normalize_client("amusement"), "other");
+        assert_eq!(client_display_name("opencode"), "OpenCode");
+        assert_eq!(client_display_name("muse"), "Muse");
+
+        let oc_env = vec![("OPENCODE_CONFIG".to_string(), "C:\\cfg".to_string())];
+        assert_eq!(resolve_mcp_client_with_env("", oc_env), "opencode");
+
+        let muse_env = vec![("MUSE_HOME".to_string(), "C:\\Users\\demo\\.muse".to_string())];
+        assert_eq!(resolve_mcp_client_with_env("", muse_env), "muse");
     }
 
     #[test]

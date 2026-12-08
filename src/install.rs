@@ -51,6 +51,7 @@ pub struct HomePaths {
     pub user_profile: PathBuf,
     pub appdata: PathBuf,
     pub local_appdata: PathBuf,
+    pub xdg_config: PathBuf,
     pub hermes_home: PathBuf,
 }
 
@@ -66,6 +67,10 @@ impl HomePaths {
         let local_appdata = std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(|| user_profile.join("AppData").join("Local"));
+        let xdg_config = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| user_profile.join(".config"));
         let hermes_home = std::env::var_os("HERMES_HOME")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
@@ -83,16 +88,28 @@ impl HomePaths {
             user_profile,
             appdata,
             local_appdata,
+            xdg_config,
             hermes_home,
         })
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JsonServerShape {
+    /// `{ "command": "<exe>", "args": [...] }` (Antigravity, Claude, Cursor, Windsurf).
+    Standard,
+    /// `{ "type": "stdio", "command": "<exe>", "args": [...], "enabled": true }` (ZCode, Muse).
+    TypedStdio,
+    /// `{ "type": "local", "command": ["<exe>", ...args] }` (OpenCode `Mcp.LocalConfigEncoded`).
+    LocalArgv,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConfigKind {
     JsonServers {
         path: &'static [&'static str],
-        typed_enabled: bool,
+        shape: JsonServerShape,
+        ensure_schema_version: Option<u64>,
     },
     TomlServers,
     DshCordisYaml,
@@ -114,7 +131,7 @@ struct AgentTarget {
 fn detect_targets(homes: &HomePaths) -> Vec<AgentTarget> {
     let mut targets = Vec::new();
     const MCP_SERVERS_PATH: &[&str] = &["mcpServers"];
-    const ZCODE_SERVERS_PATH: &[&str] = &["mcp", "servers"];
+    const MCP_NESTED_SERVERS_PATH: &[&str] = &["mcp", "servers"];
 
     // 1. Antigravity (supports both App ~/.gemini/config/mcp_config.json and IDE ~/.gemini/antigravity/mcp_config.json)
     let agy_cfg_dir = homes.user_profile.join(".gemini").join("config");
@@ -123,7 +140,8 @@ fn detect_targets(homes: &HomePaths) -> Vec<AgentTarget> {
     let agy_ide_file = agy_ide_dir.join("mcp_config.json");
     let agy_kind = ConfigKind::JsonServers {
         path: MCP_SERVERS_PATH,
-        typed_enabled: false,
+        shape: JsonServerShape::Standard,
+        ensure_schema_version: None,
     };
 
     if agy_cfg_file.is_file() || (agy_cfg_dir.is_dir() && !agy_ide_dir.is_dir()) {
@@ -225,8 +243,9 @@ fn detect_targets(homes: &HomePaths) -> Vec<AgentTarget> {
         detected: zcode_cfg.is_file() || zcode_dir.is_dir(),
         config_path: zcode_cfg,
         kind: ConfigKind::JsonServers {
-            path: ZCODE_SERVERS_PATH,
-            typed_enabled: true,
+            path: MCP_NESTED_SERVERS_PATH,
+            shape: JsonServerShape::TypedStdio,
+            ensure_schema_version: None,
         },
     });
 
@@ -275,6 +294,44 @@ fn detect_targets(homes: &HomePaths) -> Vec<AgentTarget> {
         config_path: hermes_cfg,
         kind: ConfigKind::YamlMapServers {
             section: "mcp_servers",
+        },
+    });
+
+    // 11. OpenCode ($XDG_CONFIG_HOME/opencode/opencode.json[c] with `mcp.servers` + `local` command array)
+    let opencode_dir = homes.xdg_config.join("opencode");
+    let opencode_jsonc = opencode_dir.join("opencode.jsonc");
+    let opencode_json = opencode_dir.join("opencode.json");
+    let opencode_cfg = if opencode_jsonc.is_file() {
+        opencode_jsonc
+    } else {
+        opencode_json
+    };
+    targets.push(AgentTarget {
+        id: "opencode",
+        canonical_name: "OpenCode",
+        name: "OpenCode",
+        detected: opencode_cfg.is_file() || opencode_dir.is_dir(),
+        config_path: opencode_cfg,
+        kind: ConfigKind::JsonServers {
+            path: MCP_NESTED_SERVERS_PATH,
+            shape: JsonServerShape::LocalArgv,
+            ensure_schema_version: None,
+        },
+    });
+
+    // 12. Muse ($XDG_CONFIG_HOME/muse/settings.json with `schema_version: 1` + `mcpServers` stdio)
+    let muse_dir = homes.xdg_config.join("muse");
+    let muse_cfg = muse_dir.join("settings.json");
+    targets.push(AgentTarget {
+        id: "muse",
+        canonical_name: "Muse",
+        name: "Muse",
+        detected: muse_cfg.is_file() || muse_dir.is_dir(),
+        config_path: muse_cfg,
+        kind: ConfigKind::JsonServers {
+            path: MCP_SERVERS_PATH,
+            shape: JsonServerShape::TypedStdio,
+            ensure_schema_version: Some(1),
         },
     });
 
@@ -518,8 +575,8 @@ fn is_target_configured(t: &AgentTarget) -> bool {
         return false;
     };
     match t.kind {
-        ConfigKind::JsonServers { path, typed_enabled } => {
-            json_servers_has_fastsh(&raw, path, typed_enabled)
+        ConfigKind::JsonServers { path, shape, .. } => {
+            json_servers_has_fastsh(&raw, path, shape)
         }
         ConfigKind::TomlServers => has_codex_fastsh_section(&raw),
         ConfigKind::DshCordisYaml => dsh_cordis_has_fastsh(&raw),
@@ -576,6 +633,10 @@ fn detect_rule_targets(homes: &HomePaths, targets: &[AgentTarget]) -> Vec<RuleTa
     let grok_detected = grok_dir.join("config.toml").is_file() || grok_dir.is_dir();
     let hermes_dir = &homes.hermes_home;
     let hermes_detected = hermes_dir.join("config.yaml").is_file() || hermes_dir.is_dir();
+    let opencode_dir = homes.xdg_config.join("opencode");
+    let opencode_detected = opencode_dir.join("opencode.jsonc").is_file()
+        || opencode_dir.join("opencode.json").is_file()
+        || opencode_dir.is_dir();
 
     vec![
         RuleTarget::OwnedFile {
@@ -612,6 +673,11 @@ fn detect_rule_targets(homes: &HomePaths, targets: &[AgentTarget]) -> Vec<RuleTa
             path: hermes_dir.join("SOUL.md"),
             content: AGENT_RULE_CONTENT,
             detected: hermes_detected,
+        },
+        RuleTarget::MarkedBlock {
+            path: opencode_dir.join("AGENTS.md"),
+            content: AGENT_RULE_CONTENT,
+            detected: opencode_detected,
         },
     ]
 }
@@ -798,9 +864,18 @@ pub fn run_install_with_opts(
         }
 
         let res = match t.kind {
-            ConfigKind::JsonServers { path, typed_enabled } => {
-                upsert_json_servers(&t.config_path, path, typed_enabled, &target_exe, &args)
-            }
+            ConfigKind::JsonServers {
+                path,
+                shape,
+                ensure_schema_version,
+            } => upsert_json_servers(
+                &t.config_path,
+                path,
+                shape,
+                ensure_schema_version,
+                &target_exe,
+                &args,
+            ),
             ConfigKind::TomlServers => upsert_codex_toml_config(&t.config_path, &target_exe, &args),
             ConfigKind::DshCordisYaml => upsert_dsh_cordis_yaml(&t.config_path, &target_exe, &args),
             ConfigKind::YamlMapServers { section } => {
@@ -1472,26 +1547,118 @@ fn json_get_obj_path_mut<'a>(
     cur.as_object_mut()
 }
 
-fn json_servers_has_fastsh(raw: &str, path: &[&str], typed_enabled: bool) -> bool {
-    let Ok(val) = serde_json::from_str::<Value>(strip_bom(raw)) else {
+fn strip_jsonc(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut no_comments = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    let mut in_str = false;
+    let mut esc = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            no_comments.push(b);
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+        } else if b == b'"' {
+            in_str = true;
+            no_comments.push(b);
+            i += 1;
+        } else if bytes[i..].starts_with(b"//") {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if bytes[i..].starts_with(b"/*") {
+            i += 2;
+            while i < bytes.len() {
+                if bytes[i..].starts_with(b"*/") {
+                    i += 2;
+                    break;
+                }
+                i += 1;
+            }
+        } else {
+            no_comments.push(b);
+            i += 1;
+        }
+    }
+
+    let mut clean = Vec::with_capacity(no_comments.len());
+    let mut j = 0;
+    in_str = false;
+    esc = false;
+    while j < no_comments.len() {
+        let b = no_comments[j];
+        if in_str {
+            clean.push(b);
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+        } else if b == b'"' {
+            in_str = true;
+            clean.push(b);
+        } else if b == b',' {
+            let mut k = j + 1;
+            while k < no_comments.len() && no_comments[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if !matches!(no_comments.get(k), Some(&b'}') | Some(&b']')) {
+                clean.push(b);
+            }
+        } else {
+            clean.push(b);
+        }
+        j += 1;
+    }
+
+    String::from_utf8(clean).unwrap_or_else(|_| raw.to_string())
+}
+
+fn parse_json_str(raw: &str) -> Result<Value, String> {
+    let clean = strip_jsonc(strip_bom(raw));
+    serde_json::from_str::<Value>(&clean).map_err(|e| format!("invalid JSON: {e}"))
+}
+
+fn json_servers_has_fastsh(raw: &str, path: &[&str], shape: JsonServerShape) -> bool {
+    let Ok(val) = parse_json_str(raw) else {
         return false;
     };
     let Some(entry) = json_get_path(&val, path).and_then(|s| s.get("fastsh")) else {
         return false;
     };
-    !typed_enabled || entry.get("enabled").and_then(|b| b.as_bool()) != Some(false)
+    match shape {
+        JsonServerShape::Standard => true,
+        JsonServerShape::TypedStdio => entry.get("enabled").and_then(|b| b.as_bool()) != Some(false),
+        JsonServerShape::LocalArgv => entry.get("disabled").and_then(|b| b.as_bool()) != Some(true),
+    }
 }
 
 fn upsert_json_servers(
     file_path: &Path,
     json_path: &[&str],
-    typed_enabled: bool,
+    shape: JsonServerShape,
+    ensure_schema_version: Option<u64>,
     command: &Path,
     args: &[String],
 ) -> Result<bool, String> {
     let mut root_val = read_json_object_or_empty(file_path)?;
-    if !root_val.is_object() {
-        return Err("top-level JSON value must be an object".to_string());
+    let root_obj = root_val
+        .as_object_mut()
+        .ok_or_else(|| "top-level JSON value must be an object".to_string())?;
+    if let Some(sv) = ensure_schema_version {
+        root_obj
+            .entry("schema_version".to_string())
+            .or_insert_with(|| json!(sv));
     }
     let servers_obj = json_ensure_obj_path(&mut root_val, json_path)?;
     let mut entry = servers_obj
@@ -1499,19 +1666,43 @@ fn upsert_json_servers(
         .and_then(|v| v.as_object())
         .cloned()
         .unwrap_or_default();
-    if typed_enabled {
-        entry.insert("type".to_string(), Value::String("stdio".to_string()));
-    }
-    entry.insert(
-        "command".to_string(),
-        Value::String(command.to_string_lossy().into_owned()),
-    );
-    entry.insert(
-        "args".to_string(),
-        Value::Array(args.iter().cloned().map(Value::String).collect()),
-    );
-    if typed_enabled {
-        entry.insert("enabled".to_string(), Value::Bool(true));
+    match shape {
+        JsonServerShape::Standard => {
+            entry.insert(
+                "command".to_string(),
+                Value::String(command.to_string_lossy().into_owned()),
+            );
+            entry.insert(
+                "args".to_string(),
+                Value::Array(args.iter().cloned().map(Value::String).collect()),
+            );
+        }
+        JsonServerShape::TypedStdio => {
+            entry.insert("type".to_string(), Value::String("stdio".to_string()));
+            entry.insert(
+                "command".to_string(),
+                Value::String(command.to_string_lossy().into_owned()),
+            );
+            entry.insert(
+                "args".to_string(),
+                Value::Array(args.iter().cloned().map(Value::String).collect()),
+            );
+            entry.insert("enabled".to_string(), Value::Bool(true));
+        }
+        JsonServerShape::LocalArgv => {
+            let mut full = vec![command.to_string_lossy().into_owned()];
+            full.extend(args.iter().cloned());
+            entry.insert("type".to_string(), Value::String("local".to_string()));
+            entry.insert(
+                "command".to_string(),
+                Value::Array(full.into_iter().map(Value::String).collect()),
+            );
+            entry.remove("args");
+            entry.remove("enabled");
+            if entry.get("disabled").and_then(|b| b.as_bool()) == Some(true) {
+                entry.remove("disabled");
+            }
+        }
     }
     servers_obj.insert("fastsh".to_string(), Value::Object(entry));
     write_json_pretty(file_path, &root_val)
@@ -1523,8 +1714,7 @@ fn remove_json_servers(file_path: &Path, json_path: &[&str]) -> Result<bool, Str
     if trimmed.is_empty() {
         return Ok(false);
     }
-    let mut root_val =
-        serde_json::from_str::<Value>(trimmed).map_err(|e| format!("invalid JSON: {e}"))?;
+    let mut root_val = parse_json_str(trimmed)?;
     let Some(servers_obj) = json_get_obj_path_mut(&mut root_val, json_path) else {
         return Ok(false);
     };
@@ -1544,7 +1734,7 @@ fn read_json_object_or_empty(path: &Path) -> Result<Value, String> {
     if trimmed.is_empty() {
         return Ok(Value::Object(Map::new()));
     }
-    serde_json::from_str::<Value>(trimmed).map_err(|e| format!("invalid JSON: {e}"))
+    parse_json_str(trimmed)
 }
 
 fn write_json_pretty(path: &Path, val: &Value) -> Result<bool, String> {
@@ -2685,6 +2875,7 @@ mod tests {
         (
             base,
             HomePaths {
+                xdg_config: up.join(".config"),
                 user_profile: up,
                 appdata: app,
                 local_appdata: loc.clone(),
@@ -3347,5 +3538,110 @@ model:
         assert_eq!(fs::read_to_string(&flow_cfg).unwrap(), flow_src);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn opencode_and_muse_install_uninstall_handle_jsonc_and_schema() {
+        // 1. OpenCode with existing opencode.jsonc (comments + URL string + trailing commas) + AGENTS.md
+        let (base, homes) = temp_homes("opencode_muse");
+        let exe = std::env::current_exe().unwrap();
+        let oc_dir = homes.xdg_config.join("opencode");
+        fs::create_dir_all(&oc_dir).unwrap();
+        let oc_jsonc = oc_dir.join("opencode.jsonc");
+        fs::write(
+            &oc_jsonc,
+            r#"{
+  // Global OpenCode config
+  "$schema": "https://opencode.ai/config.json",
+  /* existing servers */
+  "mcp": {
+    "servers": {
+      "github": {
+        "type": "local",
+        "command": ["npx", "-y", "@modelcontextprotocol/server-github"],
+      },
+    },
+  },
+}
+"#,
+        )
+        .unwrap();
+        let oc_rules = oc_dir.join("AGENTS.md");
+        let orig_oc_rules = "# OpenCode rules\nStay concise.\n";
+        fs::write(&oc_rules, orig_oc_rules).unwrap();
+
+        // 2. Muse fresh `{}` -> adds schema_version: 1 + TypedStdio fastsh
+        let muse_dir = homes.xdg_config.join("muse");
+        fs::create_dir_all(&muse_dir).unwrap();
+        let muse_cfg = muse_dir.join("settings.json");
+        fs::write(&muse_cfg, "{}").unwrap();
+
+        let out = run_install_with_opts(&homes, &exe, false, None, true, false).unwrap();
+        assert!(out.contains("OpenCode") && out.contains("Muse"), "out: {out}");
+        assert!(out.contains("AGENTS.md"), "out: {out}");
+        assert!(!oc_dir.join("opencode.json").exists(), "should update existing opencode.jsonc");
+        assert!(oc_dir.join("opencode.jsonc.fastsh.bak").is_file());
+
+        let oc_val: Value = serde_json::from_str(&fs::read_to_string(&oc_jsonc).unwrap()).unwrap();
+        assert_eq!(oc_val["$schema"], "https://opencode.ai/config.json");
+        assert_eq!(oc_val["mcp"]["servers"]["github"]["type"], "local");
+        let oc_fastsh = oc_val["mcp"]["servers"]["fastsh"].as_object().unwrap();
+        assert_eq!(oc_fastsh["type"], "local");
+        let cmd_arr = oc_fastsh["command"].as_array().unwrap();
+        assert_eq!(cmd_arr.last().unwrap(), "mcp");
+        assert!(!oc_fastsh.contains_key("args"));
+        assert!(!oc_fastsh.contains_key("enabled"));
+        assert!(fs::read_to_string(&oc_rules).unwrap().contains(RULE_BLOCK_START));
+
+        // OpenCode `disabled: true` is treated as unconfigured, and reinstall clears it
+        let mut disabled_oc = oc_val.clone();
+        disabled_oc["mcp"]["servers"]["fastsh"]["disabled"] = json!(true);
+        fs::write(&oc_jsonc, serde_json::to_string_pretty(&disabled_oc).unwrap()).unwrap();
+        assert!(!json_servers_has_fastsh(
+            &fs::read_to_string(&oc_jsonc).unwrap(),
+            &["mcp", "servers"],
+            JsonServerShape::LocalArgv
+        ));
+        run_install_with_opts(&homes, &exe, false, None, false, false).unwrap();
+        let re_enabled_oc: Value = serde_json::from_str(&fs::read_to_string(&oc_jsonc).unwrap()).unwrap();
+        assert!(re_enabled_oc["mcp"]["servers"]["fastsh"].get("disabled").is_none());
+
+        let muse_val: Value = serde_json::from_str(&fs::read_to_string(&muse_cfg).unwrap()).unwrap();
+        assert_eq!(muse_val["schema_version"], 1);
+        assert_eq!(muse_val["mcpServers"]["fastsh"]["type"], "stdio");
+        assert_eq!(muse_val["mcpServers"]["fastsh"]["enabled"], true);
+
+        // Existing Muse schema_version: 2 + sibling server survive install/uninstall
+        run_uninstall_with_paths(&homes, false).unwrap();
+        let oc_after: Value = serde_json::from_str(&fs::read_to_string(&oc_jsonc).unwrap()).unwrap();
+        assert!(oc_after["mcp"]["servers"].get("fastsh").is_none());
+        assert_eq!(oc_after["mcp"]["servers"]["github"]["type"], "local");
+        assert_eq!(fs::read_to_string(&oc_rules).unwrap(), orig_oc_rules);
+
+        let muse_v2 = r#"{"schema_version":2,"mcpServers":{"other":{"type":"stdio","command":"o.exe","args":[]}}}"#;
+        fs::write(&muse_cfg, muse_v2).unwrap();
+        run_install_with_opts(&homes, &exe, false, None, false, false).unwrap();
+        let muse_v2_installed: Value = serde_json::from_str(&fs::read_to_string(&muse_cfg).unwrap()).unwrap();
+        assert_eq!(muse_v2_installed["schema_version"], 2);
+        assert!(muse_v2_installed["mcpServers"]["fastsh"].is_object());
+        run_uninstall_with_paths(&homes, false).unwrap();
+        let muse_v2_after: Value = serde_json::from_str(&fs::read_to_string(&muse_cfg).unwrap()).unwrap();
+        assert_eq!(muse_v2_after["schema_version"], 2);
+        assert!(muse_v2_after["mcpServers"].get("fastsh").is_none());
+        assert!(muse_v2_after["mcpServers"].get("other").is_some());
+
+        // 3. OpenCode with existing `opencode.json` updates in place without creating `.jsonc`
+        let (base2, homes2) = temp_homes("opencode_json_only");
+        let oc_dir2 = homes2.xdg_config.join("opencode");
+        fs::create_dir_all(&oc_dir2).unwrap();
+        let oc_json2 = oc_dir2.join("opencode.json");
+        fs::write(&oc_json2, "{}").unwrap();
+        run_install_with_opts(&homes2, &exe, false, None, false, false).unwrap();
+        assert!(!oc_dir2.join("opencode.jsonc").exists());
+        let oc2_val: Value = serde_json::from_str(&fs::read_to_string(&oc_json2).unwrap()).unwrap();
+        assert_eq!(oc2_val["mcp"]["servers"]["fastsh"]["type"], "local");
+
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&base2);
     }
 }
