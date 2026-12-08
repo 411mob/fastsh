@@ -934,4 +934,13 @@ mod tests {
         );
         let _ = fs::remove_file(&tmp);
     }
+
+    #[test]
+    fn ui_html_exposes_language_selector_and_english_fallback_i18n() {
+        assert!(UI_HTML_TEMPLATE.contains("id=\"langSel\""));
+        assert!(UI_HTML_TEMPLATE.contains("const I18N = {"));
+        assert!(UI_HTML_TEMPLATE.contains("function tr(key, vars)"));
+        assert!(UI_HTML_TEMPLATE.contains("I18N.en"));
+        assert!(UI_HTML_TEMPLATE.contains("fastsh_lang"));
+    }
 }
