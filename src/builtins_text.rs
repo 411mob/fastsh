@@ -1976,6 +1976,9 @@ enum AwkStmt {
 struct AwkVm {
     vars: HashMap<String, String>,
     arrays: HashMap<String, HashMap<String, String>>,
+    num_vars: HashMap<String, f64>,
+    num_arrs: HashMap<String, HashMap<String, f64>>,
+    pinned: u8,
     fields: Vec<String>,
     nr: usize,
     fnr: usize,
@@ -1990,39 +1993,43 @@ struct AwkVm {
 }
 
 impl AwkVm {
+    fn push_field(&mut self, n: &mut usize, s: &str) {
+        if *n < self.fields.len() { self.fields[*n].clear(); self.fields[*n].push_str(s); }
+        else { self.fields.push(s.to_string()); }
+        *n += 1;
+    }
+
     fn split_fields(&mut self, line: &str) {
-        self.fields.clear();
-        self.fields.push(line.to_string());
+        let mut n = 0usize;
+        self.push_field(&mut n, line);
         if self.fs == " " {
             for part in line.split_whitespace() {
-                self.fields.push(part.to_string());
+                self.push_field(&mut n, part);
             }
         } else if self.fs.chars().count() == 1 {
             let delim = self.fs.chars().next().unwrap();
             for part in line.split(delim) {
-                self.fields.push(part.to_string());
+                self.push_field(&mut n, part);
             }
         } else if let Ok(rm) = RegexMatcherBuilder::new().build(&self.fs) {
             let mut last = 0usize;
             let _ = rm.find_iter(line.as_bytes(), |m| {
                 if let Some(seg) = line.get(last..m.start()) {
-                    self.fields.push(seg.to_string());
+                    self.push_field(&mut n, seg);
                     last = m.end();
                     true
                 } else {
                     false
                 }
             });
-            self.fields.push(line.get(last..).unwrap_or("").to_string());
+            self.push_field(&mut n, line.get(last..).unwrap_or(""));
         } else {
-            for part in line.split(&self.fs) {
-                self.fields.push(part.to_string());
+            for part in line.split(&self.fs.clone()) {
+                self.push_field(&mut n, part);
             }
         }
-        let nf = self.fields.len().saturating_sub(1);
-        self.vars.insert("NF".to_string(), nf.to_string());
-        self.vars.insert("NR".to_string(), self.nr.to_string());
-        self.vars.insert("FNR".to_string(), self.fnr.to_string());
+        self.fields.truncate(n);
+        self.pinned = 0;
     }
 
     fn field(&self, idx: usize) -> &str {
@@ -2044,15 +2051,35 @@ impl AwkVm {
         } else {
             self.fields[0] = rebuilt;
         }
-        let nf = self.fields.len().saturating_sub(1);
-        self.vars.insert("NF".to_string(), nf.to_string());
+        self.pinned &= !awk_pin("NF");
     }
 
     fn get_var(&self, name: &str) -> String {
+        let pin = awk_pin(name);
+        if pin != 0 && (self.pinned & pin) == 0 {
+            return match name { "NR" => self.nr.to_string(), "FNR" => self.fnr.to_string(), _ => self.fields.len().saturating_sub(1).to_string() };
+        }
+        if let Some(n) = self.num_vars.get(name) { return fmt_awk_num(*n); }
         self.vars.get(name).cloned().unwrap_or_default()
     }
 
+    fn set_var(&mut self, name: String, val: String) {
+        self.num_vars.remove(&name); self.pinned |= awk_pin(&name); self.vars.insert(name, val);
+    }
+
+    fn num_get_var(&self, name: &str) -> f64 {
+        let pin = awk_pin(name);
+        if pin == 0 || (self.pinned & pin) != 0 { if let Some(n) = self.num_vars.get(name) { return *n; } }
+        self.get_var(name).trim().parse().unwrap_or(0.0)
+    }
+
+    fn num_set_var(&mut self, name: &str, v: f64) {
+        self.pinned |= awk_pin(name);
+        if let Some(slot) = self.num_vars.get_mut(name) { *slot = v; } else { self.num_vars.insert(name.to_string(), v); }
+    }
+
     fn get_arr(&self, name: &str, key: &str) -> String {
+        if let Some(n) = self.num_arrs.get(name).and_then(|m| m.get(key)) { return fmt_awk_num(*n); }
         self.arrays
             .get(name)
             .and_then(|m| m.get(key))
@@ -2061,7 +2088,30 @@ impl AwkVm {
     }
 
     fn set_arr(&mut self, name: &str, key: String, val: String) {
+        if let Some(m) = self.num_arrs.get_mut(name) { m.remove(&key); }
         self.arrays.entry(name.to_string()).or_default().insert(key, val);
+    }
+
+    fn num_get_arr(&self, name: &str, key: &str) -> f64 {
+        self.num_arrs.get(name).and_then(|m| m.get(key)).copied().unwrap_or_else(|| self.get_arr(name, key).trim().parse().unwrap_or(0.0))
+    }
+
+    fn num_set_arr(&mut self, name: &str, key: String, v: f64) {
+        if let Some(slot) = self.num_arrs.get_mut(name).and_then(|m| m.get_mut(&key)) { *slot = v; return; }
+        let _ = self.arrays.entry(name.to_string()).or_default().entry(key.clone()).or_default();
+        self.num_arrs.entry(name.to_string()).or_default().insert(key, v);
+    }
+
+    fn num_assign(&mut self, name: &str, idx: &Option<Vec<AwkTok>>, op: &str, rval: &str) {
+        let b = rval.trim().parse::<f64>().unwrap_or(0.0);
+        if let Some(key_toks) = idx {
+            let key = self.eval_tokens(key_toks);
+            self.num_set_arr(name, key.clone(), awk_binop(op, self.num_get_arr(name, &key), b));
+        } else if name == "FS" || name == "OFS" {
+            let s = fmt_awk_num(awk_binop(op, self.num_get_var(name), b));
+            if name == "FS" { self.fs = s.clone(); } else { self.ofs = s.clone(); }
+            self.set_var(name.to_string(), s);
+        } else { self.num_set_var(name, awk_binop(op, self.num_get_var(name), b)); }
     }
 
     fn match_regex(&mut self, pat: &str, hay: &str) -> bool {
@@ -2330,6 +2380,7 @@ impl AwkVm {
                 hay.find(&needle).map(|b| hay[..b].chars().count() + 1).unwrap_or(0).to_string()
             }
             "match" => {
+                self.num_vars.remove("RSTART"); self.num_vars.remove("RLENGTH");
                 let hay = args.first().map(|a| self.eval_tokens(a)).unwrap_or_default();
                 let pat = match args.get(1).and_then(|a| a.first()) {
                     Some(AwkTok::Regex(r)) => r.clone(),
@@ -2387,6 +2438,7 @@ impl AwkVm {
                     s.split(&sep).map(|x| x.to_string()).collect()
                 };
                 let count = parts.len();
+                self.num_arrs.remove(&arr_name);
                 let map = self.arrays.entry(arr_name).or_default();
                 map.clear();
                 for (idx, part) in parts.into_iter().enumerate() {
@@ -2473,7 +2525,7 @@ impl AwkVm {
                 match target_dest {
                     SubTarget::WholeLine => self.split_fields(&res),
                     SubTarget::Var(v) => {
-                        self.vars.insert(v, res);
+                        self.set_var(v, res);
                     }
                     SubTarget::Arr(arr, key) => {
                         self.set_arr(&arr, key, res);
@@ -2515,7 +2567,9 @@ impl AwkVm {
                 }
                 AwkStmt::Assign { name, idx, op, rhs } => {
                     let rval = self.eval_tokens(rhs);
-                    if let Some(key_toks) = idx {
+                    if op != "=" {
+                        self.num_assign(name, idx, op, &rval);
+                    } else if let Some(key_toks) = idx {
                         let key = self.eval_tokens(key_toks);
                         let new_val = apply_assign_op(&self.get_arr(name, &key), op, &rval);
                         self.set_arr(name, key, new_val);
@@ -2527,7 +2581,7 @@ impl AwkVm {
                         } else if name == "OFS" {
                             self.ofs = new_val.clone();
                         }
-                        self.vars.insert(name.clone(), new_val);
+                        self.set_var(name.clone(), new_val);
                     }
                 }
                 AwkStmt::AssignField { idx_toks, op, rhs } => {
@@ -2539,11 +2593,9 @@ impl AwkVm {
                 AwkStmt::Inc { name, idx, delta } => {
                     if let Some(key_toks) = idx {
                         let key = self.eval_tokens(key_toks);
-                        let cur = self.get_arr(name, &key).trim().parse::<f64>().unwrap_or(0.0);
-                        self.set_arr(name, key, fmt_awk_num(cur + delta));
+                        self.num_set_arr(name, key.clone(), self.num_get_arr(name, &key) + *delta);
                     } else {
-                        let cur = self.get_var(name).trim().parse::<f64>().unwrap_or(0.0);
-                        self.vars.insert(name.clone(), fmt_awk_num(cur + delta));
+                        self.num_set_var(name, self.num_get_var(name) + *delta);
                     }
                 }
                 AwkStmt::If { cond, then_b, else_b } => {
@@ -2561,7 +2613,7 @@ impl AwkVm {
                         .unwrap_or_default();
                     keys.sort();
                     for k in keys {
-                        self.vars.insert(var.clone(), k);
+                        self.set_var(var.clone(), k);
                         self.exec_block(body);
                         if self.break_flag {
                             self.break_flag = false;
@@ -2630,8 +2682,10 @@ impl AwkVm {
                         if let Some(m) = self.arrays.get_mut(arr) {
                             m.remove(&key);
                         }
+                        if let Some(m) = self.num_arrs.get_mut(arr) { m.remove(&key); }
                     } else {
                         self.arrays.remove(arr);
+                        self.num_arrs.remove(arr);
                     }
                 }
                 AwkStmt::Break => self.break_flag = true,
@@ -2650,6 +2704,12 @@ impl AwkVm {
             }
         }
     }
+}
+
+fn awk_pin(name: &str) -> u8 { match name { "NF" => 1, "NR" => 2, "FNR" => 4, _ => 0 } }
+
+fn awk_binop(op: &str, a: f64, b: f64) -> f64 {
+    match op { "+=" => a + b, "-=" => a - b, "*=" => a * b, "/=" => if b != 0.0 { a / b } else { 0.0 }, _ => b }
 }
 
 fn fmt_awk_num(v: f64) -> String {
