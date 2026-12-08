@@ -9,9 +9,9 @@ use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::install;
 use crate::metrics::{self, TimeWindow};
@@ -23,6 +23,7 @@ const FAVICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 64 * 1024;
 const MAX_CONCURRENT_CONNS: usize = 32;
+const REQUEST_DEADLINE: Duration = Duration::from_secs(2);
 const MAX_LOCALE_FILES: usize = 32;
 const MAX_LOCALE_SCAN_ENTRIES: usize = 128;
 const MAX_LOCALE_DIR_ENTRIES: usize = 512;
@@ -144,6 +145,41 @@ fn is_reparse_point(meta: &fs::Metadata) -> bool {
     }
 }
 
+static KNOWN_EN_LOCALE_KEYS: OnceLock<HashSet<String>> = OnceLock::new();
+
+fn known_en_locale_keys() -> &'static HashSet<String> {
+    KNOWN_EN_LOCALE_KEYS.get_or_init(|| {
+        let mut keys = HashSet::new();
+        for single in [
+            "unit.turn",
+            "unit.cmd",
+            "unit.command",
+            "unit.batch",
+            "unit.run",
+            "unit.web",
+        ] {
+            keys.insert(single.to_string());
+        }
+        if let Some(start) = UI_HTML_TEMPLATE.find("\n    en: {") {
+            let after_start = &UI_HTML_TEMPLATE[start + "\n    en: {".len()..];
+            if let Some(end) = after_start.find("\n    },") {
+                for line in after_start[..end].lines() {
+                    let trimmed = line.trim();
+                    if let Some(rest) = trimmed.strip_prefix('"') {
+                        if let Some(q_end) = rest.find('"') {
+                            let key = &rest[..q_end];
+                            if rest[q_end + 1..].trim_start().starts_with(':') && !key.is_empty() {
+                                keys.insert(key.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        keys
+    })
+}
+
 fn load_custom_locales_from_dir(dir: &Path) -> Vec<CustomLocalePack> {
     let Ok(dir_meta) = fs::symlink_metadata(dir) else {
         return Vec::new();
@@ -214,9 +250,13 @@ fn load_custom_locales_from_dir(dir: &Path) -> Vec<CustomLocalePack> {
         let Some(strings_obj) = obj.get("strings").and_then(|v| v.as_object()) else {
             continue;
         };
+        let allowed_keys = known_en_locale_keys();
         let mut strings = HashMap::new();
         for (k, v) in strings_obj {
             if matches!(k.as_str(), "__proto__" | "constructor" | "prototype") {
+                continue;
+            }
+            if !allowed_keys.contains(k.as_str()) {
                 continue;
             }
             if let Some(s) = v.as_str() {
@@ -391,9 +431,19 @@ extern "system" {
     fn ShowWindow(h_wnd: *mut core::ffi::c_void, n_cmd_show: i32) -> i32;
 }
 
+fn is_double_click_ui_disabled_val(v: &str) -> bool {
+    matches!(
+        v.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
 #[cfg(windows)]
 pub fn launched_by_explorer_double_click() -> bool {
-    if std::env::var_os("FASTSH_NO_DOUBLE_CLICK_UI").is_some() {
+    if std::env::var("FASTSH_NO_DOUBLE_CLICK_UI")
+        .ok()
+        .is_some_and(|v| is_double_click_ui_disabled_val(&v))
+    {
         return false;
     }
     let mut pids = [0u32; 4];
@@ -536,7 +586,14 @@ fn serve_loop(listener: TcpListener, state: Arc<UiServerState>) {
                 handle_connection(&mut stream, &state_c);
             });
         } else {
-            handle_connection(&mut stream, &state);
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+            write_response(
+                &mut stream,
+                503,
+                "Service Unavailable",
+                "application/json",
+                br#"{"error":"too many concurrent connections"}"#,
+            );
         }
         if state.stop.load(Ordering::SeqCst) {
             break;
@@ -550,12 +607,31 @@ struct ParsedRequest {
     headers: HashMap<String, String>,
 }
 
+fn set_bounded_read_timeout(stream: &mut TcpStream, deadline: Instant) -> Result<(), &'static str> {
+    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+        return Err("request deadline exceeded");
+    };
+    if rem.is_zero() {
+        return Err("request deadline exceeded");
+    }
+    let _ = stream.set_read_timeout(Some(rem.min(Duration::from_millis(800))));
+    Ok(())
+}
+
 fn read_http_request(stream: &mut TcpStream) -> Result<ParsedRequest, &'static str> {
+    let deadline = Instant::now() + REQUEST_DEADLINE;
     let mut buf = Vec::with_capacity(2048);
     let mut tmp = [0u8; 2048];
     let header_end;
     loop {
-        let n = stream.read(&mut tmp).map_err(|_| "read timeout or error")?;
+        set_bounded_read_timeout(stream, deadline)?;
+        let n = stream.read(&mut tmp).map_err(|_| {
+            if Instant::now() >= deadline {
+                "request deadline exceeded"
+            } else {
+                "read timeout or error"
+            }
+        })?;
         if n == 0 {
             return Err("empty request");
         }
@@ -566,6 +642,9 @@ fn read_http_request(stream: &mut TcpStream) -> Result<ParsedRequest, &'static s
         }
         if buf.len() > MAX_HEADER_BYTES {
             return Err("headers too large");
+        }
+        if Instant::now() >= deadline {
+            return Err("request deadline exceeded");
         }
     }
 
@@ -595,12 +674,22 @@ fn read_http_request(stream: &mut TcpStream) -> Result<ParsedRequest, &'static s
     let body_already = buf.len().saturating_sub(header_end + 4);
     let mut remaining = content_len.saturating_sub(body_already);
     while remaining > 0 {
+        set_bounded_read_timeout(stream, deadline)?;
         let to_read = remaining.min(tmp.len());
-        let n = stream.read(&mut tmp[..to_read]).map_err(|_| "body read failed")?;
+        let n = stream.read(&mut tmp[..to_read]).map_err(|_| {
+            if Instant::now() >= deadline {
+                "request deadline exceeded"
+            } else {
+                "body read failed"
+            }
+        })?;
         if n == 0 {
             return Err("unexpected EOF in body");
         }
         remaining -= n;
+        if remaining > 0 && Instant::now() >= deadline {
+            return Err("request deadline exceeded");
+        }
     }
 
     Ok(ParsedRequest {
@@ -628,7 +717,12 @@ fn handle_connection(stream: &mut TcpStream, state: &UiServerState) {
     let req = match read_http_request(stream) {
         Ok(r) => r,
         Err(msg) => {
-            write_response(stream, 400, "Bad Request", "text/plain; charset=utf-8", msg.as_bytes());
+            let (code, reason) = if msg == "request deadline exceeded" {
+                (408, "Request Timeout")
+            } else {
+                (400, "Bad Request")
+            };
+            write_response(stream, code, reason, "text/plain; charset=utf-8", msg.as_bytes());
             return;
         }
     };
@@ -851,7 +945,7 @@ fn write_response(
     body: &[u8],
 ) {
     let head = format!(
-        "HTTP/1.1 {status_code} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status_code} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let _ = stream.write_all(head.as_bytes());
@@ -1198,5 +1292,136 @@ mod tests {
         assert!(!rendered.contains(&dir.to_string_lossy().into_owned()));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_locales_filter_unknown_keys_and_ui_html_invariants_hold() {
+        let dir = std::env::temp_dir().join(format!("fastsh-locales-filter-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        fs::write(
+            dir.join("fr.json"),
+            r#"{"name":"Français","locale":"fr-FR","strings":{"hdr.share":"Partager","unknown.injected.key":"should_not_appear","arbitraryPayload":"nope"}}"#,
+        )
+        .unwrap();
+
+        let packs = load_custom_locales_from_dir(&dir);
+        assert_eq!(packs.len(), 1);
+        assert_eq!(packs[0].strings.get("hdr.share").map(String::as_str), Some("Partager"));
+        assert!(!packs[0].strings.contains_key("unknown.injected.key"));
+        assert!(!packs[0].strings.contains_key("arbitraryPayload"));
+
+        let rendered = render_ui_html("tok", &dir);
+        assert!(!rendered.contains("unknown.injected.key"));
+        assert!(!rendered.contains("arbitraryPayload"));
+        assert!(!rendered.contains("should_not_appear"));
+
+        // Verify ui.html P1 fixes
+        assert!(!UI_HTML_TEMPLATE.contains("drawShareCard"));
+        assert!(UI_HTML_TEMPLATE.contains("if ($(\"shareModal\").classList.contains(\"open\")) renderShareCard();"));
+        assert!(UI_HTML_TEMPLATE.contains("traceIdBase(ev)"));
+        assert!(UI_HTML_TEMPLATE.contains("if (!document.hidden && !st.pollingPaused) refresh(false);"));
+        assert!(UI_HTML_TEMPLATE.contains("clientLabel(st.client)"));
+
+        // Verify FASTSH_NO_DOUBLE_CLICK_UI semantics
+        assert!(!is_double_click_ui_disabled_val(""));
+        assert!(!is_double_click_ui_disabled_val("0"));
+        assert!(!is_double_click_ui_disabled_val("false"));
+        assert!(!is_double_click_ui_disabled_val("no"));
+        assert!(!is_double_click_ui_disabled_val("off"));
+        assert!(is_double_click_ui_disabled_val("1"));
+        assert!(is_double_click_ui_disabled_val("true"));
+        assert!(is_double_click_ui_disabled_val("yes"));
+        assert!(is_double_click_ui_disabled_val(" ON "));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn http_headers_include_frame_guard_and_slowloris_hits_2s_deadline() {
+        let tmp = std::env::temp_dir().join(format!("fastsh-ui-hdr-deadline-{}.jsonl", std::process::id()));
+        let _ = fs::remove_file(&tmp);
+        let mut srv = start_ui_server_background(0, Some(tmp.clone())).unwrap();
+        let port = srv.addr.port();
+
+        // 1. Check security framing headers
+        let mut s = TcpStream::connect(srv.addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        s.write_all(format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes())
+            .unwrap();
+        s.flush().unwrap();
+        let mut resp = Vec::new();
+        let _ = s.read_to_end(&mut resp);
+        let text = String::from_utf8_lossy(&resp);
+        let head = text.split("\r\n\r\n").next().unwrap_or("");
+        assert!(head.contains("X-Frame-Options: DENY"), "missing X-Frame-Options: {head}");
+        assert!(
+            head.contains("Content-Security-Policy: frame-ancestors 'none'"),
+            "missing frame-ancestors CSP: {head}"
+        );
+
+        // 2. Slow-drip request trickling 1 byte every 500ms must hit total 2s deadline (not reset per read)
+        let mut slow = TcpStream::connect(srv.addr).unwrap();
+        slow.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+        slow.write_all(b"GET / HTTP/1.1\r\n").unwrap();
+        slow.flush().unwrap();
+        let start = Instant::now();
+        for _ in 0..8 {
+            thread::sleep(Duration::from_millis(450));
+            if slow.write_all(b"X-Pad: a\r\n").is_err() {
+                break;
+            }
+            let _ = slow.flush();
+        }
+        let mut slow_resp = Vec::new();
+        let _ = slow.read_to_end(&mut slow_resp);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(3600),
+            "slowloris request exceeded total deadline ({elapsed:?})"
+        );
+        let slow_txt = String::from_utf8_lossy(&slow_resp);
+        assert!(
+            slow_txt.contains("408 Request Timeout") || slow_txt.contains("400 Bad Request") || slow_resp.is_empty(),
+            "unexpected slowloris response: {slow_txt}"
+        );
+
+        srv.stop_and_join();
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn concurrency_cap_returns_503_without_stalling_accept_loop() {
+        let tmp = std::env::temp_dir().join(format!("fastsh-ui-503-{}.jsonl", std::process::id()));
+        let _ = fs::remove_file(&tmp);
+        let mut srv = start_ui_server_background(0, Some(tmp.clone())).unwrap();
+        let port = srv.addr.port();
+
+        // Hold 32 active connections open (not sending request headers yet)
+        let mut held = Vec::with_capacity(MAX_CONCURRENT_CONNS);
+        for _ in 0..MAX_CONCURRENT_CONNS {
+            let s = TcpStream::connect(srv.addr).unwrap();
+            held.push(s);
+        }
+        // Give accept loop a moment to spawn all 32 worker threads
+        thread::sleep(Duration::from_millis(80));
+
+        // 33rd connection must promptly receive 503 Service Unavailable
+        let t0 = Instant::now();
+        let (code, body) = send_raw_http(
+            srv.addr,
+            &format!("GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        );
+        assert_eq!(code, 503, "expected 503 when active >= 32, body={body}");
+        assert!(
+            t0.elapsed() < Duration::from_millis(800),
+            "503 response should not block accept loop ({:?})",
+            t0.elapsed()
+        );
+
+        drop(held);
+        srv.stop_and_join();
+        let _ = fs::remove_file(&tmp);
     }
 }

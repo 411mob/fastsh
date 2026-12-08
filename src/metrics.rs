@@ -299,6 +299,57 @@ pub fn resolve_mcp_client(raw: &str) -> String {
     resolve_mcp_client_with_env(raw, std::env::vars())
 }
 
+fn is_static_env_key(key_upper: &str) -> bool {
+    const STATIC_SUFFIXES: &[&str] = &[
+        "_HOME",
+        "_DIR",
+        "_CONFIG",
+        "_CONFIG_DIR",
+        "_CONFIG_PATH",
+        "_PATH",
+        "_FILE",
+        "_API_KEY",
+        "_KEY",
+        "_TOKEN",
+        "_SECRET",
+        "_URL",
+        "_BASE_URL",
+        "_ENDPOINT",
+        "_MODEL",
+        "_BIN",
+        "_EXE",
+    ];
+    STATIC_SUFFIXES.iter().any(|s| key_upper.ends_with(s))
+}
+
+fn has_runtime_marker(vars: &[(String, String)], prefix: &str) -> bool {
+    vars.iter().any(|(k, v)| {
+        if v.trim().is_empty() {
+            return false;
+        }
+        let up = k.to_ascii_uppercase();
+        if !up.starts_with(prefix) || is_static_env_key(&up) {
+            return false;
+        }
+        let rest = &up[prefix.len()..];
+        rest == "REQUIRE_AUTHENTICATED_UI_BOOTSTRAP"
+            || rest == "WORKSPACE_ROOT"
+            || rest == "ENTRYPOINT"
+            || rest == "SSE_PORT"
+            || rest == "CALLER"
+            || rest == "PID"
+            || rest == "CI"
+            || rest == "PROFILE"
+            || rest == "RUN_ID"
+            || rest == "TRACE_ID"
+            || rest == "THREAD_ID"
+            || rest.starts_with("SESSION")
+            || rest.starts_with("AGENT")
+            || rest.starts_with("SANDBOX")
+            || rest.starts_with("CLI_SESSION")
+    })
+}
+
 fn resolve_mcp_client_with_env(
     raw: &str,
     envs: impl IntoIterator<Item = (String, String)>,
@@ -308,12 +359,8 @@ fn resolve_mcp_client_with_env(
         return norm;
     }
     let vars: Vec<(String, String)> = envs.into_iter().collect();
-    let has_prefix = |prefix: &str| {
-        vars.iter()
-            .any(|(k, _)| k.to_ascii_uppercase().starts_with(prefix))
-    };
-    if has_prefix("AGY_")
-        || has_prefix("ANTIGRAVITY_")
+    if has_runtime_marker(&vars, "AGY_")
+        || has_runtime_marker(&vars, "ANTIGRAVITY_")
         || vars.iter().any(|(k, v)| {
             k.eq_ignore_ascii_case("CHROME_DEVTOOLS_MCP_JS")
                 && v.to_ascii_lowercase().contains("antigravity")
@@ -321,43 +368,46 @@ fn resolve_mcp_client_with_env(
     {
         return "antigravity".to_string();
     }
-    if has_prefix("CLAUDE_CODE_")
+    if has_runtime_marker(&vars, "CLAUDE_CODE_")
         || vars
             .iter()
-            .any(|(k, v)| k.eq_ignore_ascii_case("CLAUDECODE") && v == "1")
+            .any(|(k, v)| k.eq_ignore_ascii_case("CLAUDECODE") && v.trim() == "1")
     {
         return "claude-code".to_string();
     }
-    if has_prefix("CURSOR_") {
+    if has_runtime_marker(&vars, "CURSOR_") {
         return "cursor".to_string();
     }
-    if has_prefix("WINDSURF_") || has_prefix("CODEIUM_") {
+    if has_runtime_marker(&vars, "WINDSURF_") || has_runtime_marker(&vars, "CODEIUM_") {
         return "windsurf".to_string();
     }
-    if has_prefix("CODEX_") {
+    if has_runtime_marker(&vars, "CODEX_") {
         return "codex".to_string();
     }
-    if has_prefix("ZCODE_") {
+    if has_runtime_marker(&vars, "ZCODE_") {
         return "zcode".to_string();
     }
-    if has_prefix("DSH_") {
+    if has_runtime_marker(&vars, "DSH_") {
         return "dsh".to_string();
     }
-    if has_prefix("GROK_") {
+    if has_runtime_marker(&vars, "GROK_") {
         return "grok".to_string();
     }
-    if has_prefix("HERMES_") {
+    if has_runtime_marker(&vars, "HERMES_") {
         return "hermes".to_string();
     }
-    if has_prefix("OPENCODE_") {
+    if has_runtime_marker(&vars, "OPENCODE_") {
         return "opencode".to_string();
     }
-    if has_prefix("MUSE_") {
+    if has_runtime_marker(&vars, "MUSE_") {
         return "muse".to_string();
     }
     if vars.iter().any(|(k, v)| {
         k.eq_ignore_ascii_case("PI_CODING_AGENT") && !v.trim().is_empty() && v.trim() != "0"
-    }) || has_prefix("PI_SESSION_")
+    }) || has_runtime_marker(&vars, "PI_SESSION_")
+        || vars.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("PI_SESSION_ID") && !v.trim().is_empty()
+        })
     {
         return "pi".to_string();
     }
@@ -372,10 +422,14 @@ pub fn normalize_client(raw: &str) -> String {
     if low == "cli" || low == "fastsh-cli" {
         return "cli".to_string();
     }
-    if low.contains("antigravity") || low == "agy" || low.contains("gemini") {
+    if low.contains("antigravity")
+        || low == "agy"
+        || low.starts_with("agy-")
+        || low.starts_with("agy_")
+    {
         return "antigravity".to_string();
     }
-    if low.contains("claude-code") || low.contains("claude code") {
+    if low.contains("claude-code") || low.contains("claude_code") || low.contains("claude code") {
         return "claude-code".to_string();
     }
     if low.contains("claude") {
@@ -447,7 +501,46 @@ fn client_display_name(id: &str) -> String {
     }
 }
 
-pub fn sanitize_project(cwd: Option<&str>) -> String {
+fn normalize_path_for_home_cmp(raw: &str) -> String {
+    let mut s = raw.trim().replace('/', "\\");
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        s = rest.to_string();
+    }
+    // Convert MSYS `/c\Users\...` -> `c:\Users\...`
+    if s.len() >= 3
+        && s.as_bytes()[0] == b'\\'
+        && s.as_bytes()[1].is_ascii_alphabetic()
+        && s.as_bytes()[2] == b'\\'
+    {
+        let drive = (s.as_bytes()[1] as char).to_ascii_lowercase();
+        s = format!("{drive}:{}", &s[2..]);
+    } else if s.len() == 2 && s.as_bytes()[0] == b'\\' && s.as_bytes()[1].is_ascii_alphabetic() {
+        let drive = (s.as_bytes()[1] as char).to_ascii_lowercase();
+        s = format!("{drive}:");
+    }
+    while s.len() > 3 && s.ends_with('\\') {
+        s.pop();
+    }
+    if s.len() > 1 && !s.ends_with(":\\") {
+        s = s.trim_end_matches('\\').to_string();
+    }
+    s.to_ascii_lowercase()
+}
+
+fn is_user_profile_root_shape(norm_lower: &str) -> bool {
+    let parts: Vec<&str> = norm_lower
+        .split('\\')
+        .filter(|seg| !seg.is_empty())
+        .collect();
+    // `c:\users\<name>` (3 parts) or `\users\<name>` / `\home\<name>` (2 parts)
+    (parts.len() == 3
+        && parts[0].len() == 2
+        && parts[0].ends_with(':')
+        && parts[1] == "users")
+        || (parts.len() == 2 && (parts[0] == "users" || parts[0] == "home"))
+}
+
+fn sanitize_project_with_home(cwd: Option<&str>, user_home: Option<&str>) -> String {
     let raw_owned;
     let raw_path = match cwd.map(|s| s.trim()).filter(|s| !s.is_empty()) {
         Some(s) => s,
@@ -459,6 +552,22 @@ pub fn sanitize_project(cwd: Option<&str>) -> String {
             Err(_) => return "workspace".to_string(),
         },
     };
+
+    if raw_path == "~" {
+        return "~".to_string();
+    }
+    let norm_cwd = normalize_path_for_home_cmp(raw_path);
+    if !norm_cwd.is_empty() {
+        if let Some(home) = user_home.map(str::trim).filter(|s| !s.is_empty()) {
+            let norm_home = normalize_path_for_home_cmp(home);
+            if !norm_home.is_empty() && norm_cwd == norm_home {
+                return "~".to_string();
+            }
+        }
+        if is_user_profile_root_shape(&norm_cwd) {
+            return "~".to_string();
+        }
+    }
 
     let trimmed = raw_path.trim_end_matches(['/', '\\']);
     let leaf = trimmed
@@ -488,6 +597,14 @@ pub fn sanitize_project(cwd: Option<&str>) -> String {
     }
 }
 
+pub fn sanitize_project(cwd: Option<&str>) -> String {
+    let home = std::env::var("USERPROFILE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("HOME").ok().filter(|s| !s.trim().is_empty()));
+    sanitize_project_with_home(cwd, home.as_deref())
+}
+
 fn is_env_assignment_tok(tok: &str) -> bool {
     if let Some((name, _)) = tok.split_once('=') {
         !name.is_empty()
@@ -500,8 +617,178 @@ fn is_env_assignment_tok(tok: &str) -> bool {
     }
 }
 
+fn is_known_op_verb(verb: &str) -> bool {
+    matches!(
+        verb,
+        // fastsh built-ins & self
+        "awk"
+            | "basename"
+            | "cat"
+            | "cd"
+            | "compact"
+            | "cp"
+            | "cut"
+            | "diff"
+            | "dirname"
+            | "du"
+            | "echo"
+            | "env"
+            | "exit"
+            | "export"
+            | "false"
+            | "fastsh"
+            | "fd"
+            | "fetch"
+            | "find"
+            | "fold"
+            | "grep"
+            | "head"
+            | "iconv"
+            | "jq"
+            | "ls"
+            | "mkdir"
+            | "mv"
+            | "nl"
+            | "outline"
+            | "printf"
+            | "pwd"
+            | "realpath"
+            | "rg"
+            | "rm"
+            | "sed"
+            | "set"
+            | "shopt"
+            | "sleep"
+            | "slice"
+            | "sort"
+            | "stat"
+            | "tail"
+            | "tee"
+            | "test"
+            | "touch"
+            | "tr"
+            | "true"
+            | "uniq"
+            | "unset"
+            | "wc"
+            | "websearch"
+            | "which"
+            | "xargs"
+            // Web
+            | "curl"
+            | "wget"
+            // Build, package, test & language tools
+            | "bun"
+            | "bundle"
+            | "cargo"
+            | "clang"
+            | "clang-format"
+            | "clippy"
+            | "cmake"
+            | "composer"
+            | "deno"
+            | "dotnet"
+            | "eslint"
+            | "g++"
+            | "gcc"
+            | "go"
+            | "gofmt"
+            | "gradle"
+            | "java"
+            | "javac"
+            | "jest"
+            | "lune"
+            | "make"
+            | "msbuild"
+            | "mvn"
+            | "mypy"
+            | "ninja"
+            | "node"
+            | "npm"
+            | "npx"
+            | "php"
+            | "pip"
+            | "pip3"
+            | "pnpm"
+            | "prettier"
+            | "py"
+            | "pytest"
+            | "python"
+            | "python3"
+            | "rojo"
+            | "ruby"
+            | "ruff"
+            | "rustc"
+            | "rustfmt"
+            | "rustup"
+            | "selene"
+            | "stylua"
+            | "tsc"
+            | "uv"
+            | "vitest"
+            | "yarn"
+            | "zig"
+            // Git / VCS
+            | "gh"
+            | "git"
+            | "glab"
+            | "hg"
+            | "svn"
+            // Shells & common system/cloud CLIs
+            | "7z"
+            | "aws"
+            | "az"
+            | "bash"
+            | "cf"
+            | "choco"
+            | "cmd"
+            | "dir"
+            | "docker"
+            | "gcloud"
+            | "helm"
+            | "hostname"
+            | "kubectl"
+            | "mklink"
+            | "netstat"
+            | "ping"
+            | "podman"
+            | "powershell"
+            | "pwsh"
+            | "robocopy"
+            | "rsync"
+            | "scoop"
+            | "scp"
+            | "sh"
+            | "ssh"
+            | "tar"
+            | "taskkill"
+            | "tasklist"
+            | "terraform"
+            | "type"
+            | "unzip"
+            | "where"
+            | "whoami"
+            | "winget"
+            | "wrangler"
+            | "wsl"
+            | "xcopy"
+            | "yq"
+            | "zip"
+            | "zsh"
+    )
+}
+
 fn clean_verb(raw: &str) -> Option<String> {
     let stripped_quotes = raw.trim_matches(['"', '\'', '`', '(', ')', '{', '}']);
+    if stripped_quotes.is_empty()
+        || stripped_quotes.contains("://")
+        || stripped_quotes.starts_with('$')
+        || stripped_quotes.starts_with('<')
+        || stripped_quotes.starts_with('>')
+        || stripped_quotes.starts_with('-')
+    {
+        return None;
+    }
     let leaf = stripped_quotes
         .rsplit(['/', '\\'])
         .next()
@@ -520,8 +807,10 @@ fn clean_verb(raw: &str) -> Option<String> {
         .collect();
     if clean.is_empty() || clean.starts_with('-') {
         None
-    } else {
+    } else if is_known_op_verb(&clean) {
         Some(clean)
+    } else {
+        Some("cmd".to_string())
     }
 }
 
@@ -663,10 +952,34 @@ pub fn extract_primary_ops(cmd: &str) -> Vec<String> {
 
     for seg in split_unquoted_commands(cmd) {
         for tok in split_unquoted_tokens(&seg) {
-            if tok == "!" || tok == "(" || tok == "{" || tok == "&" || is_env_assignment_tok(&tok) {
+            if tok == "!"
+                || tok == "("
+                || tok == ")"
+                || tok == "{"
+                || tok == "}"
+                || tok == "&"
+                || tok == ";;"
+                || is_env_assignment_tok(&tok)
+            {
                 continue;
             }
-            if matches!(tok.as_str(), "if" | "then" | "else" | "do" | "time" | "command") {
+            if matches!(
+                tok.as_str(),
+                "if" | "then"
+                    | "else"
+                    | "elif"
+                    | "fi"
+                    | "for"
+                    | "while"
+                    | "until"
+                    | "do"
+                    | "done"
+                    | "case"
+                    | "esac"
+                    | "time"
+                    | "command"
+                    | "exec"
+            ) {
                 continue;
             }
             if let Some(verb) = clean_verb(&tok) {
@@ -675,6 +988,11 @@ pub fn extract_primary_ops(cmd: &str) -> Vec<String> {
                     if out.len() >= 4 {
                         return out;
                     }
+                }
+            } else if seen.insert("cmd".to_string()) {
+                out.push("cmd".to_string());
+                if out.len() >= 4 {
+                    return out;
                 }
             }
             break;
@@ -886,7 +1204,7 @@ pub fn build_session_event(
         ops: vec![op.clone()],
         op_sig,
         jobs: 0,
-        builtin: 1,
+        builtin: 0,
         external: 0,
         failed: u32::from(failed),
         timed_out: 0,
@@ -987,7 +1305,14 @@ pub fn aggregate(
 
         let ev_saved = e.effective_raw_b.saturating_sub(e.sent_b);
         totals.bytes_saved += ev_saved;
-        let ev_web_trimmed = e.web_raw_b.saturating_sub(e.sent_b).min(ev_saved);
+        let ev_web_trimmed = if ev_saved == 0 || e.web_raw_b == 0 {
+            0
+        } else if e.effective_raw_b <= e.web_raw_b {
+            ev_saved
+        } else {
+            ((ev_saved as u128 * e.web_raw_b as u128) / e.effective_raw_b as u128) as u64
+        }
+        .min(ev_saved);
         totals.web_trimmed_b += ev_web_trimmed;
         totals.shell_trimmed_b += ev_saved.saturating_sub(ev_web_trimmed);
 
@@ -1187,7 +1512,7 @@ fn build_buckets(events: &[&MetricEvent], window: TimeWindow, now_ms: u64) -> Ve
             let min_ts = events.iter().map(|e| e.ts).min().unwrap_or(now_ms);
             let total_span = now_ms.saturating_sub(min_ts).max(24 * 60 * 60 * 1_000);
             let n = 14usize;
-            let step = (total_span / n as u64).max(1);
+            let step = total_span.div_ceil(n as u64).max(1);
             (n, step, now_ms.saturating_sub(step * n as u64))
         }
     };
@@ -1254,34 +1579,38 @@ fn detect_alerts(
         }
         list.sort_by_key(|e| e.ts);
         let mut left = 0usize;
+        let mut best_streak = 0usize;
+        let mut best_sample = list[0];
         for right in 0..list.len() {
             while list[right].ts.saturating_sub(list[left].ts) > LOOP_WINDOW_MS {
                 left += 1;
             }
             let streak = right - left + 1;
-            if streak >= 3 && seen_loop_sigs.insert(sig.to_string()) {
-                let sample = list[right];
-                let verbs = if sample.ops.is_empty() {
-                    "command".to_string()
-                } else {
-                    sample.ops.join(", ")
-                };
-                alerts.push(DiagnosticAlert {
-                    severity: "error",
-                    kind: "failure_loop",
-                    title: format!("Repeat failure loop ({streak}x in 5m)"),
-                    detail: format!(
-                        "{} failed {}x running `{verbs}` in {} (sig {}).",
-                        client_display_name(&sample.client),
-                        list.len(),
-                        sample.project,
-                        &sig[..sig.len().min(6)]
-                    ),
-                    client: Some(sample.client.clone()),
-                    project: Some(sample.project.clone()),
-                });
-                break;
+            if streak >= best_streak {
+                best_streak = streak;
+                best_sample = list[right];
             }
+        }
+        if best_streak >= 3 && seen_loop_sigs.insert(sig.to_string()) {
+            let verbs = if best_sample.ops.is_empty() {
+                "command".to_string()
+            } else {
+                best_sample.ops.join(", ")
+            };
+            alerts.push(DiagnosticAlert {
+                severity: "error",
+                kind: "failure_loop",
+                title: format!("Repeat failure loop ({best_streak}x in 5m)"),
+                detail: format!(
+                    "{} failed {}x running `{verbs}` in {} (sig {}).",
+                    client_display_name(&best_sample.client),
+                    list.len(),
+                    best_sample.project,
+                    &sig[..sig.len().min(6)]
+                ),
+                client: Some(best_sample.client.clone()),
+                project: Some(best_sample.project.clone()),
+            });
         }
     }
 
@@ -1297,7 +1626,8 @@ fn detect_alerts(
     if agy_risk_count > 0 {
         let sample = filtered
             .iter()
-            .rfind(|e| e.host_spill_risk && e.client == "antigravity")
+            .filter(|e| e.host_spill_risk && e.client == "antigravity")
+            .max_by_key(|e| e.sent_b)
             .unwrap();
         alerts.push(DiagnosticAlert {
             severity: "warn",
@@ -1766,19 +2096,66 @@ mod tests {
         let zcode_env = vec![("ZCODE_WORKSPACE_ROOT".to_string(), "C:\\proj".to_string())];
         assert_eq!(resolve_mcp_client_with_env("", zcode_env), "zcode");
 
-        let dsh_env = vec![("DSH_HOME".to_string(), "C:\\Users\\demo\\.dsh".to_string())];
-        assert_eq!(resolve_mcp_client_with_env("", dsh_env), "dsh");
+        // Static *_HOME / *_DIR / *_CONFIG / *_API_KEY env vars MUST NOT attribute generic hosts
+        for static_var in [
+            ("DSH_HOME", "C:\\Users\\demo\\.dsh"),
+            ("HERMES_HOME", "C:\\Users\\demo\\.hermes"),
+            ("OPENCODE_CONFIG", "C:\\cfg\\opencode.json"),
+            ("MUSE_HOME", "C:\\Users\\demo\\.muse"),
+            ("PI_CODING_AGENT_DIR", "C:\\Users\\demo\\.pi\\agent"),
+            ("GROK_API_KEY", "xai-secret"),
+            ("CODEX_HOME", "C:\\Users\\demo\\.codex"),
+            ("CLAUDE_CODE_API_KEY", "sk-secret"),
+            ("CURSOR_DIR", "C:\\Users\\demo\\.cursor"),
+            ("WINDSURF_CONFIG", "C:\\cfg"),
+        ] {
+            let env = vec![(static_var.0.to_string(), static_var.1.to_string())];
+            assert_eq!(
+                resolve_mcp_client_with_env("", env),
+                "other",
+                "static env var {} should not trigger client attribution",
+                static_var.0
+            );
+        }
+
+        // Runtime-only session/agent markers DO attribute accurately
+        assert_eq!(
+            resolve_mcp_client_with_env("", vec![("DSH_SESSION_ID".into(), "s1".into())]),
+            "dsh"
+        );
+        assert_eq!(
+            resolve_mcp_client_with_env("", vec![("GROK_SESSION_ID".into(), "g1".into())]),
+            "grok"
+        );
+        assert_eq!(
+            resolve_mcp_client_with_env("", vec![("HERMES_SESSION_ID".into(), "h1".into())]),
+            "hermes"
+        );
+        assert_eq!(
+            resolve_mcp_client_with_env("", vec![("OPENCODE_SESSION_ID".into(), "o1".into())]),
+            "opencode"
+        );
+        assert_eq!(
+            resolve_mcp_client_with_env("", vec![("MUSE_SESSION_ID".into(), "m1".into())]),
+            "muse"
+        );
+        assert_eq!(
+            resolve_mcp_client_with_env("", vec![("CLAUDE_CODE_ENTRYPOINT".into(), "cli".into())]),
+            "claude-code"
+        );
+        assert_eq!(
+            resolve_mcp_client_with_env("", vec![("CODEX_THREAD_ID".into(), "t1".into())]),
+            "codex"
+        );
+        assert_eq!(
+            resolve_mcp_client_with_env("", vec![("CURSOR_TRACE_ID".into(), "tr1".into())]),
+            "cursor"
+        );
 
         assert_eq!(normalize_client("grok-cli"), "grok");
         assert_eq!(normalize_client("hermes-agent"), "hermes");
         assert_eq!(client_display_name("grok"), "Grok");
         assert_eq!(client_display_name("hermes"), "Hermes");
-
-        let grok_env = vec![("GROK_MODEL".to_string(), "grok-3".to_string())];
-        assert_eq!(resolve_mcp_client_with_env("", grok_env), "grok");
-
-        let hermes_env = vec![("HERMES_HOME".to_string(), "C:\\Users\\demo\\.hermes".to_string())];
-        assert_eq!(resolve_mcp_client_with_env("", hermes_env), "hermes");
 
         assert_eq!(normalize_client("opencode-cli"), "opencode");
         assert_eq!(normalize_client("muse"), "muse");
@@ -1787,11 +2164,14 @@ mod tests {
         assert_eq!(client_display_name("opencode"), "OpenCode");
         assert_eq!(client_display_name("muse"), "Muse");
 
-        let oc_env = vec![("OPENCODE_CONFIG".to_string(), "C:\\cfg".to_string())];
-        assert_eq!(resolve_mcp_client_with_env("", oc_env), "opencode");
-
-        let muse_env = vec![("MUSE_HOME".to_string(), "C:\\Users\\demo\\.muse".to_string())];
-        assert_eq!(resolve_mcp_client_with_env("", muse_env), "muse");
+        // Gemini CLI must NOT be misclassified as Antigravity; claude_code must map to claude-code
+        assert_eq!(normalize_client("gemini"), "other");
+        assert_eq!(normalize_client("gemini-cli"), "other");
+        assert_eq!(normalize_client("antigravity"), "antigravity");
+        assert_eq!(normalize_client("agy"), "antigravity");
+        assert_eq!(normalize_client("claude_code"), "claude-code");
+        assert_eq!(normalize_client("claude-code"), "claude-code");
+        assert_eq!(normalize_client("claude-desktop"), "claude-desktop");
 
         assert_eq!(normalize_client("pi"), "pi");
         assert_eq!(normalize_client("pi-coding-agent"), "pi");
@@ -1803,11 +2183,6 @@ mod tests {
         assert_eq!(resolve_mcp_client_with_env("", pi_env), "pi");
         let pi_session_env = vec![("PI_SESSION_ID".to_string(), "abc".to_string())];
         assert_eq!(resolve_mcp_client_with_env("generic-host", pi_session_env), "pi");
-        let pi_dir_only = vec![(
-            "PI_CODING_AGENT_DIR".to_string(),
-            "C:\\Users\\demo\\.pi\\agent".to_string(),
-        )];
-        assert_eq!(resolve_mcp_client_with_env("", pi_dir_only), "other");
     }
 
     #[test]
@@ -1830,5 +2205,142 @@ mod tests {
             extract_primary_ops("& 'f:/repos/fastsh/target/release/fastsh.exe' ui"),
             vec!["fastsh"]
         );
+    }
+
+    #[test]
+    fn metrics_scrubs_unknown_verbs_urls_heredocs_and_userprofile_pii() {
+        // Unknown binary, URL, heredoc body secrets, and $VAR all map to `"cmd"` (never leak)
+        let ops = extract_primary_ops(
+            "cat <<'EOF'\nghp_SuperSecretToken12345\nhttps://user:pass@secret.example/cargo?tok=xyz\nEOF",
+        );
+        assert_eq!(ops, vec!["cat", "cmd"]);
+
+        let custom_ops = extract_primary_ops(
+            "C:\\tools\\internal-secret-tool.exe --flag | https://api.secret.local/v1/rg | $SECRET_CMD",
+        );
+        assert_eq!(custom_ops, vec!["cmd"]);
+        let serialized_ops = serde_json::to_string(&custom_ops).unwrap();
+        assert!(!serialized_ops.contains("internal-secret-tool"));
+        assert!(!serialized_ops.contains("secret.local"));
+        assert!(!serialized_ops.contains("SECRET_CMD"));
+
+        // %USERPROFILE% / home dir maps to "~" (zero Windows username PII)
+        assert_eq!(
+            sanitize_project_with_home(Some(r"C:\Users\AliceUser"), Some(r"C:\Users\AliceUser")),
+            "~"
+        );
+        assert_eq!(
+            sanitize_project_with_home(Some("C:/Users/AliceUser/"), Some(r"C:\Users\AliceUser")),
+            "~"
+        );
+        assert_eq!(
+            sanitize_project_with_home(Some("/c/Users/AliceUser"), Some(r"C:\Users\AliceUser")),
+            "~"
+        );
+        assert_eq!(sanitize_project_with_home(Some(r"C:\Users\OtherUser"), None), "~");
+        assert_eq!(
+            sanitize_project_with_home(
+                Some(r"C:\Users\AliceUser\repos\fastsh"),
+                Some(r"C:\Users\AliceUser")
+            ),
+            "fastsh"
+        );
+    }
+
+    #[test]
+    fn session_event_and_p1_aggregation_and_alert_invariants_hold() {
+        let sev = build_session_event("claude_code", "read", Some(r"C:\Users\AliceUser"), 12, 240, false);
+        assert_eq!(sev.builtin, 0, "session event must record builtin == 0");
+        assert_eq!(sev.external, 0);
+        assert_eq!(sev.jobs, 0);
+        assert_eq!(sev.client, "claude-code");
+        assert_eq!(sev.project, "~");
+
+        // TimeWindow::All with span not divisible by 14 must NOT drop oldest event
+        let now = 2_000_000_000_000u64;
+        let out = mk_run_out("ok\n", false, 0, 0, 0);
+        let fmt = FormattedOutput {
+            text: "ok\n".into(),
+            raw_bytes: 1_000,
+            sent_bytes: 200,
+            spilled: false,
+        };
+        let mut oldest = build_run_event("cli", "cli", "echo old", Some("F:\\r\\alpha"), &out, &fmt);
+        oldest.ts = now - 86_400_000; // 86_400_000 % 14 == 8
+        let mut newest = build_run_event("cli", "cli", "echo new", Some("F:\\r\\alpha"), &out, &fmt);
+        newest.ts = now - 100;
+        let all_snap = aggregate(&[oldest, newest], TimeWindow::All, None, None, Vec::new(), now);
+        assert_eq!(all_snap.buckets.len(), 14);
+        assert_eq!(all_snap.buckets.iter().map(|b| b.events).sum::<u64>(), 2);
+        assert_eq!(
+            all_snap.buckets.iter().map(|b| b.bytes_saved).sum::<u64>(),
+            all_snap.totals.bytes_saved
+        );
+
+        // Mixed batch where sent_b > web_raw_b still attributes proportional web_trimmed_b
+        let mixed_jobs = vec![
+            BatchJob { id: None, cmd: "fetch https://example.com".into(), cwd: Some("F:\\r\\alpha".into()), timeout_ms: None, after: vec![], after_any: vec![] },
+            BatchJob { id: None, cmd: "rg foo".into(), cwd: Some("F:\\r\\alpha".into()), timeout_ms: None, after: vec![], after_any: vec![] },
+        ];
+        let mixed_web_out = mk_run_out(&"w".repeat(1_000), false, 0, 10_000, 0);
+        let mixed_rg_out = mk_run_out(&"s".repeat(10_000), false, 0, 0, 0);
+        let mixed_fmt = FormattedOutput {
+            text: "x".repeat(11_000),
+            raw_bytes: 20_000,
+            sent_bytes: 11_000,
+            spilled: false,
+        };
+        let mut mixed_ev = build_batch_event(
+            "antigravity",
+            "batch",
+            &mixed_jobs,
+            &BatchOutput { results: vec![Ok(mixed_web_out), Ok(mixed_rg_out)], total_elapsed_ms: 20 },
+            &mixed_fmt,
+        );
+        mixed_ev.ts = now - 500;
+        let mixed_snap = aggregate(&[mixed_ev], TimeWindow::H24, None, None, Vec::new(), now);
+        assert!(mixed_snap.totals.web_trimmed_b > 0);
+        assert_eq!(
+            mixed_snap.totals.web_trimmed_b + mixed_snap.totals.shell_trimmed_b,
+            mixed_snap.totals.bytes_saved
+        );
+
+        // Failure loop reports max 5m streak (5x, not early-break 3x), and host_spill_risk reports max sent_b
+        let fail_out = mk_run_out("", true, 1, 0, 0);
+        let fail_fmt = FormattedOutput { text: "err".into(), raw_bytes: 3, sent_bytes: 3, spilled: false };
+        let mut loop_evs = Vec::new();
+        for i in 0..5u64 {
+            let mut ev = build_run_event("antigravity", "run", "cargo test", Some("F:\\r\\alpha"), &fail_out, &fail_fmt);
+            ev.ts = now - (5 - i) * 10_000;
+            loop_evs.push(ev);
+        }
+        let big_out = mk_run_out(&"x".repeat(50_000), false, 0, 0, 0);
+        let mut big_ev = build_run_event(
+            "antigravity",
+            "run",
+            "cat big.txt",
+            Some("F:\\r\\alpha"),
+            &big_out,
+            &FormattedOutput { text: "x".repeat(50_000), raw_bytes: 50_000, sent_bytes: 50_000, spilled: false },
+        );
+        big_ev.ts = now - 2_000;
+        let small_out = mk_run_out(&"x".repeat(11_000), false, 0, 0, 0);
+        let mut small_ev = build_run_event(
+            "antigravity",
+            "run",
+            "cat mid.txt",
+            Some("F:\\r\\alpha"),
+            &small_out,
+            &FormattedOutput { text: "x".repeat(11_000), raw_bytes: 11_000, sent_bytes: 11_000, spilled: false },
+        );
+        small_ev.ts = now - 1_000;
+        loop_evs.push(big_ev);
+        loop_evs.push(small_ev);
+
+        let alert_snap = aggregate(&loop_evs, TimeWindow::H24, None, None, Vec::new(), now);
+        let loop_alert = alert_snap.alerts.iter().find(|a| a.kind == "failure_loop").unwrap();
+        assert!(loop_alert.title.contains("(5x in 5m)"), "got {}", loop_alert.title);
+        let spill_alert = alert_snap.alerts.iter().find(|a| a.kind == "host_spill_risk").unwrap();
+        assert!(spill_alert.detail.contains(&fmt_bytes(50_000)), "got {}", spill_alert.detail);
     }
 }

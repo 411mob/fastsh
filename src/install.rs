@@ -1,45 +1,14 @@
-use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use serde_json::{json, Map, Value};
 
-static INSTALL_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-
-fn ensure_parent_dir(path: &Path) -> Result<(), String> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
-    }
-    Ok(())
-}
-
 fn atomic_write_text(path: &Path, content: &str) -> Result<(), String> {
-    ensure_parent_dir(path)?;
-    let seq = INSTALL_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(
-        "{}.tmp.{}.{seq}",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("config"),
-        std::process::id()
-    );
-    let tmp_path = path.with_file_name(tmp_name);
-    let write_res = File::create(&tmp_path).and_then(|mut f| {
-        f.write_all(content.as_bytes())?;
-        f.flush()
-    });
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("write error: {e}"));
-    }
-    if fs::rename(&tmp_path, path).is_err() {
-        let _ = fs::remove_file(path);
-        if let Err(e) = fs::rename(&tmp_path, path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(format!("write error: {e}"));
-        }
-    }
-    Ok(())
+    crate::atomic_fs::write_atomic_safe(path, content.as_bytes(), None, false)
+        .map(|_| ())
+        .map_err(|e| format!("write error: {e}"))
 }
 
 fn strip_bom(s: &str) -> &str {
@@ -422,13 +391,13 @@ export const inject = ['tools'];
 
 export function apply(ctx) {
   ctx.tools.guard((exec) => {
-    const disabled = (process.env.FASTSH_DISABLE_HOOK ?? '').trim();
-    if (disabled && disabled !== '0') return undefined;
+    const disabled = (process.env.FASTSH_DISABLE_HOOK ?? '').trim().toLowerCase();
+    if (disabled && disabled !== '0' && disabled !== 'false' && disabled !== 'no' && disabled !== 'off') return undefined;
     const toolName = exec?.name;
-    if (toolName !== 'bash' && toolName !== 'pwsh') return undefined;
+    if (toolName !== 'bash' && toolName !== 'powershell' && toolName !== 'pwsh') return undefined;
     if (!ctx.tools.get('mcp__fastsh__run', exec?.agent)) return undefined;
     const args = exec?.arguments && typeof exec.arguments === 'object' ? exec.arguments : {};
-    if (args.run_in_background) return undefined;
+    if (args.run_in_background || args.runInBackground) return undefined;
     const cmd = String(args.command ?? args.cmd ?? '').trim();
     if (!cmd) return undefined;
     const low = cmd.toLowerCase();
@@ -442,7 +411,7 @@ export function apply(ctx) {
     ) {
       return undefined;
     }
-    return 'Blocked by fastsh guard: use fastsh MCP (`mcp__fastsh__run`, `mcp__fastsh__run_batch`, or `mcp__fastsh__session`) instead of built-in `bash`/`pwsh`. Include `# allow-shell` only if an interactive TTY or host-only shell env is strictly required.';
+    return 'Blocked by fastsh guard: use fastsh MCP (`mcp__fastsh__run`, `mcp__fastsh__run_batch`, or `mcp__fastsh__session`) instead of built-in `bash`/`powershell`/`pwsh`. Include `# allow-shell` only if an interactive TTY or host-only shell env is strictly required.';
   });
 }
 "#;
@@ -479,8 +448,8 @@ function fastshActive(pi: PiApi): boolean {
 export default function fastshGuard(pi: PiApi) {
   pi.on("tool_call", (event) => {
     if (!event.toolName || !SHELL_TOOLS.includes(event.toolName)) return;
-    const disabled = (process.env.FASTSH_DISABLE_HOOK ?? "").trim();
-    if (disabled && disabled !== "0") return;
+    const disabled = (process.env.FASTSH_DISABLE_HOOK ?? "").trim().toLowerCase();
+    if (disabled && disabled !== "0" && disabled !== "false" && disabled !== "no" && disabled !== "off") return;
     if (!fastshActive(pi)) return;
     const input = event.input ?? {};
     if (input.run_in_background || input.runInBackground) return;
@@ -553,14 +522,25 @@ fn deny_json(host: HookHost) -> String {
 }
 
 fn is_hook_disabled_str(v: &str) -> bool {
-    let t = v.trim();
-    !t.is_empty() && t != "0"
+    let t = v.trim().to_ascii_lowercase();
+    !t.is_empty() && !matches!(t.as_str(), "0" | "false" | "no" | "off")
 }
 
 fn is_hook_disabled() -> bool {
     std::env::var("FASTSH_DISABLE_HOOK")
         .ok()
         .is_some_and(|v| is_hook_disabled_str(&v))
+}
+
+fn is_hook_host_configured(host: HookHost, homes: &HomePaths) -> bool {
+    let target_id = match host {
+        HookHost::Antigravity => "antigravity",
+        HookHost::ClaudeCode => "claude-code",
+        HookHost::Zcode => "zcode",
+    };
+    detect_targets(homes)
+        .into_iter()
+        .any(|t| t.id == target_id && t.detected && is_target_configured(&t))
 }
 
 fn should_allow_native_shell(cmd: &str, is_daemon: bool) -> bool {
@@ -572,8 +552,15 @@ fn should_allow_native_shell(cmd: &str, is_daemon: bool) -> bool {
     NATIVE_SHELL_ALLOW_TOKENS.iter().any(|tok| low.contains(tok))
 }
 
-pub fn evaluate_pre_tool_use_hook(host: HookHost, stdin_json: &str) -> String {
+fn evaluate_pre_tool_use_hook_with_homes(
+    host: HookHost,
+    stdin_json: &str,
+    homes: Option<&HomePaths>,
+) -> String {
     if is_hook_disabled() {
+        return allow_json(host);
+    }
+    if !homes.is_some_and(|h| is_hook_host_configured(host, h)) {
         return allow_json(host);
     }
     let trimmed = stdin_json.trim();
@@ -639,6 +626,11 @@ pub fn evaluate_pre_tool_use_hook(host: HookHost, stdin_json: &str) -> String {
         return allow_json(host);
     }
     deny_json(host)
+}
+
+pub fn evaluate_pre_tool_use_hook(host: HookHost, stdin_json: &str) -> String {
+    let homes = HomePaths::from_env().ok();
+    evaluate_pre_tool_use_hook_with_homes(host, stdin_json, homes.as_ref())
 }
 
 pub fn run_hook(host_raw: &str) -> Result<String, String> {
@@ -709,71 +701,75 @@ enum RuleTarget {
     },
 }
 
-fn detect_rule_targets(homes: &HomePaths, targets: &[AgentTarget]) -> Vec<RuleTarget> {
-    let claude_detected = homes.user_profile.join(".claude.json").is_file()
-        || homes.user_profile.join(".claude").is_dir();
+fn is_mcp_ready(targets: &[AgentTarget], id: &str, dry_run: bool) -> bool {
+    targets
+        .iter()
+        .any(|t| t.id == id && t.detected && (dry_run || is_target_configured(t)))
+}
+
+fn detect_rule_targets(homes: &HomePaths, targets: &[AgentTarget], dry_run: bool) -> Vec<RuleTarget> {
     let gemini_dir = homes.user_profile.join(".gemini");
     let agy_ide_dir = gemini_dir.join("antigravity");
     let zcode_dir = homes.user_profile.join(".zcode");
     let dsh_dir = homes.user_profile.join(".dsh");
-    let dsh_detected =
-        dsh_dir.is_dir() || targets.iter().any(|t| t.detected && t.kind == ConfigKind::DshCordisYaml);
     let grok_dir = homes.user_profile.join(".grok");
-    let grok_detected = grok_dir.join("config.toml").is_file() || grok_dir.is_dir();
     let hermes_dir = &homes.hermes_home;
-    let hermes_detected = hermes_dir.join("config.yaml").is_file() || hermes_dir.is_dir();
     let opencode_dir = homes.xdg_config.join("opencode");
-    let opencode_detected = opencode_dir.join("opencode.jsonc").is_file()
-        || opencode_dir.join("opencode.json").is_file()
-        || opencode_dir.is_dir();
 
-    let pi_detected = targets.iter().any(|t| t.id == "pi" && t.detected);
+    let claude_ready = is_mcp_ready(targets, "claude-code", dry_run);
+    let agy_ready = is_mcp_ready(targets, "antigravity", dry_run);
+    let zcode_ready = is_mcp_ready(targets, "zcode", dry_run);
+    let dsh_ready = is_mcp_ready(targets, "dsh", dry_run);
+    let grok_ready = is_mcp_ready(targets, "grok", dry_run);
+    let hermes_ready = is_mcp_ready(targets, "hermes", dry_run);
+    let opencode_ready = is_mcp_ready(targets, "opencode", dry_run);
+    let pi_ready = is_mcp_ready(targets, "pi", dry_run);
 
     vec![
         RuleTarget::OwnedFile {
             path: homes.user_profile.join(".claude").join("rules").join("fastsh.md"),
             content: AGENT_RULE_CONTENT,
-            detected: claude_detected,
+            detected: claude_ready,
         },
         RuleTarget::OwnedFile {
             path: gemini_dir.join("config").join("rules").join("fastsh.md"),
             content: AGY_ALWAYS_ON_RULE_CONTENT,
-            detected: gemini_dir.is_dir(),
+            detected: agy_ready,
         },
         RuleTarget::OwnedFile {
             path: agy_ide_dir.join("global_workflows").join("fastsh.md"),
             content: AGENT_RULE_CONTENT,
-            detected: agy_ide_dir.is_dir(),
+            detected: agy_ready && agy_ide_dir.is_dir(),
         },
         RuleTarget::MarkedBlock {
             path: zcode_dir.join("AGENTS.md"),
             content: AGENT_RULE_CONTENT,
-            detected: zcode_dir.join("cli").join("config.json").is_file() || zcode_dir.is_dir(),
+            detected: zcode_ready,
         },
         RuleTarget::MarkedBlock {
             path: dsh_dir.join("AGENTS.md"),
             content: MCP_PREFIXED_RULE_CONTENT,
-            detected: dsh_detected,
+            detected: dsh_ready,
         },
         RuleTarget::MarkedBlock {
             path: grok_dir.join("AGENTS.md"),
             content: AGENT_RULE_CONTENT,
-            detected: grok_detected,
+            detected: grok_ready,
         },
         RuleTarget::MarkedBlock {
             path: hermes_dir.join("SOUL.md"),
             content: AGENT_RULE_CONTENT,
-            detected: hermes_detected,
+            detected: hermes_ready,
         },
         RuleTarget::MarkedBlock {
             path: opencode_dir.join("AGENTS.md"),
             content: AGENT_RULE_CONTENT,
-            detected: opencode_detected,
+            detected: opencode_ready,
         },
         RuleTarget::MarkedBlock {
             path: homes.pi_agent_home.join("AGENTS.md"),
             content: MCP_PREFIXED_RULE_CONTENT,
-            detected: pi_detected,
+            detected: pi_ready,
         },
     ]
 }
@@ -796,9 +792,7 @@ enum HookTarget {
     },
 }
 
-fn detect_hook_targets(homes: &HomePaths, targets: &[AgentTarget]) -> Vec<HookTarget> {
-    let claude_detected = homes.user_profile.join(".claude.json").is_file()
-        || homes.user_profile.join(".claude").is_dir();
+fn detect_hook_targets(homes: &HomePaths, targets: &[AgentTarget], dry_run: bool) -> Vec<HookTarget> {
     let gemini_dir = homes.user_profile.join(".gemini");
     let zcode_dir = homes.user_profile.join(".zcode");
     let zcode_cfg = zcode_dir.join("cli").join("config.json");
@@ -807,25 +801,27 @@ fn detect_hook_targets(homes: &HomePaths, targets: &[AgentTarget]) -> Vec<HookTa
         HookTarget::Json {
             path: gemini_dir.join("config").join("hooks.json"),
             kind: JsonHookKind::Antigravity,
-            detected: gemini_dir.is_dir(),
+            detected: is_mcp_ready(targets, "antigravity", dry_run),
         },
         HookTarget::Json {
             path: homes.user_profile.join(".claude").join("settings.json"),
             kind: JsonHookKind::ClaudeCode,
-            detected: claude_detected,
+            detected: is_mcp_ready(targets, "claude-code", dry_run),
         },
         HookTarget::Json {
-            path: zcode_cfg.clone(),
+            path: zcode_cfg,
             kind: JsonHookKind::Zcode,
-            detected: zcode_cfg.is_file() || zcode_dir.is_dir(),
+            detected: is_mcp_ready(targets, "zcode", dry_run),
         },
     ];
     let dsh_profiles = homes.user_profile.join(".dsh").join("profiles");
     for profile in ["web", "tui", "headless"] {
         let cordis_path = dsh_profiles.join(profile).join("cordis.patch.yml");
-        let detected = targets
-            .iter()
-            .any(|t| t.detected && t.config_path == cordis_path);
+        let detected = targets.iter().any(|t| {
+            t.detected
+                && t.config_path == cordis_path
+                && (dry_run || is_target_configured(t))
+        });
         hooks.push(HookTarget::DshGuard {
             cordis_path,
             detected,
@@ -835,7 +831,7 @@ fn detect_hook_targets(homes: &HomePaths, targets: &[AgentTarget]) -> Vec<HookTa
         path: homes.pi_agent_home.join("extensions").join("fastsh-guard.ts"),
         marker: MANAGED_JS_MARKER,
         content: PI_GUARD_TS,
-        detected: targets.iter().any(|t| t.id == "pi" && t.detected),
+        detected: is_mcp_ready(targets, "pi", dry_run),
     });
     hooks
 }
@@ -953,7 +949,9 @@ pub fn run_install_with_opts(
     }
 
     let targets = detect_targets(homes);
-    let mut updated_count = 0usize;
+    let mut detected_count = 0usize;
+    let mut succeeded_count = 0usize;
+    let mut failed_count = 0usize;
     out.push_str("Agents:\n");
 
     for t in &targets {
@@ -961,7 +959,7 @@ pub fn run_install_with_opts(
             out.push_str(&format!("  - {:<15} not detected ({})\n", t.name, t.config_path.display()));
             continue;
         }
-        updated_count += 1;
+        detected_count += 1;
         if dry_run {
             out.push_str(&format!(
                 "  ✔ {:<15} would update {}\n",
@@ -992,6 +990,7 @@ pub fn run_install_with_opts(
         };
         match res {
             Ok(backed_up) => {
+                succeeded_count += 1;
                 let bak_note = if backed_up { " (backup saved)" } else { "" };
                 out.push_str(&format!(
                     "  ✔ {:<15} updated {}{}\n",
@@ -1001,6 +1000,7 @@ pub fn run_install_with_opts(
                 ));
             }
             Err(e) => {
+                failed_count += 1;
                 out.push_str(&format!(
                     "  ✗ {:<15} failed {}: {}\n",
                     t.name,
@@ -1011,50 +1011,54 @@ pub fn run_install_with_opts(
         }
     }
 
-    if updated_count > 0 {
-        out.push_str("\nRestart your AI agent (or reload MCP servers) to activate `fastsh`.\n");
-    } else {
+    if detected_count == 0 {
         out.push_str("\nNo supported AI agent config directories detected.\n");
+    } else if dry_run || succeeded_count > 0 {
+        out.push_str("\nRestart your AI agent (or reload MCP servers) to activate `fastsh`.\n");
     }
     if with_rules {
-        let rules = detect_rule_targets(homes, &targets);
-        out.push_str("\nAgent Rules:\n");
-        for r in &rules {
-            match r {
-                RuleTarget::OwnedFile { path, content, detected: true } => {
-                    if dry_run {
-                        out.push_str(&format!("  ✔ would write {}\n", path.display()));
-                    } else {
-                        match atomic_write_text(path, content) {
-                            Ok(()) => out.push_str(&format!("  ✔ wrote {}\n", path.display())),
-                            Err(e) => out.push_str(&format!("  ✗ failed {}: {e}\n", path.display())),
-                        }
-                    }
-                }
-                RuleTarget::MarkedBlock { path, content, detected: true } => {
-                    if dry_run {
-                        out.push_str(&format!("  ✔ would update {}\n", path.display()));
-                    } else {
-                        match upsert_marked_block(
-                            path,
-                            RULE_BLOCK_START,
-                            RULE_BLOCK_END,
-                            content,
-                            EmptyFilePolicy::DeleteFile,
-                        ) {
-                            Ok(bak) => {
-                                let note = if bak { " (backup saved)" } else { "" };
-                                out.push_str(&format!("  ✔ updated {}{}\n", path.display(), note));
+        let rules = detect_rule_targets(homes, &targets, dry_run);
+        if rules.iter().any(|r| match r {
+            RuleTarget::OwnedFile { detected, .. } | RuleTarget::MarkedBlock { detected, .. } => *detected,
+        }) {
+            out.push_str("\nAgent Rules:\n");
+            for r in &rules {
+                match r {
+                    RuleTarget::OwnedFile { path, content, detected: true } => {
+                        if dry_run {
+                            out.push_str(&format!("  ✔ would write {}\n", path.display()));
+                        } else {
+                            match atomic_write_text(path, content) {
+                                Ok(()) => out.push_str(&format!("  ✔ wrote {}\n", path.display())),
+                                Err(e) => out.push_str(&format!("  ✗ failed {}: {e}\n", path.display())),
                             }
-                            Err(e) => out.push_str(&format!("  ✗ failed {}: {e}\n", path.display())),
                         }
                     }
+                    RuleTarget::MarkedBlock { path, content, detected: true } => {
+                        if dry_run {
+                            out.push_str(&format!("  ✔ would update {}\n", path.display()));
+                        } else {
+                            match upsert_marked_block(
+                                path,
+                                RULE_BLOCK_START,
+                                RULE_BLOCK_END,
+                                content,
+                                EmptyFilePolicy::DeleteFile,
+                            ) {
+                                Ok(bak) => {
+                                    let note = if bak { " (backup saved)" } else { "" };
+                                    out.push_str(&format!("  ✔ updated {}{}\n", path.display(), note));
+                                }
+                                Err(e) => out.push_str(&format!("  ✗ failed {}: {e}\n", path.display())),
+                            }
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
 
-        let hook_targets = detect_hook_targets(homes, &targets);
+        let hook_targets = detect_hook_targets(homes, &targets, dry_run);
         if !no_hooks
             && hook_targets.iter().any(|h| match h {
                 HookTarget::Json { detected, .. }
@@ -1081,20 +1085,33 @@ pub fn run_install_with_opts(
                     HookTarget::DshGuard { cordis_path, detected: true } => {
                         let guard_file = dsh_guard_path(cordis_path);
                         if dry_run {
-                            out.push_str(&format!(
-                                "  ✔ would write {} and update {}\n",
-                                guard_file.display(),
-                                cordis_path.display()
-                            ));
+                            if guard_file.is_file() && !is_managed_file(&guard_file, MANAGED_JS_MARKER) {
+                                out.push_str(&format!(
+                                    "  - would skip {} (user-owned file)\n",
+                                    guard_file.display()
+                                ));
+                            } else {
+                                out.push_str(&format!(
+                                    "  ✔ would write {} and update {}\n",
+                                    guard_file.display(),
+                                    cordis_path.display()
+                                ));
+                            }
                         } else {
                             match upsert_dsh_guard(cordis_path) {
-                                Ok(bak) => {
-                                    let note = if bak { " (backup saved)" } else { "" };
+                                Ok(DshGuardStatus::Written { backed_up }) => {
+                                    let note = if backed_up { " (backup saved)" } else { "" };
                                     out.push_str(&format!(
                                         "  ✔ wrote {} and updated {}{}\n",
                                         guard_file.display(),
                                         cordis_path.display(),
                                         note
+                                    ));
+                                }
+                                Ok(DshGuardStatus::SkippedUserOwned) => {
+                                    out.push_str(&format!(
+                                        "  - skipped {} (user-owned file)\n",
+                                        guard_file.display()
                                     ));
                                 }
                                 Err(e) => out.push_str(&format!(
@@ -1138,6 +1155,11 @@ pub fn run_install_with_opts(
     }
     let ms = start.elapsed().as_millis();
     out.push_str(&format!("[{ms}ms · install]"));
+    if !dry_run && detected_count > 0 && succeeded_count == 0 {
+        return Err(format!(
+            "{out}\ninstall failed: all {failed_count} detected target(s) failed to update"
+        ));
+    }
     Ok(out)
 }
 
@@ -1203,7 +1225,7 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
         }
     }
 
-    let active_rules: Vec<RuleTarget> = detect_rule_targets(homes, &targets)
+    let active_rules: Vec<RuleTarget> = detect_rule_targets(homes, &targets, true)
         .into_iter()
         .filter(|r| match r {
             RuleTarget::OwnedFile { path, .. } => path.is_file(),
@@ -1247,12 +1269,13 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
         }
     }
 
-    let active_hooks: Vec<HookTarget> = detect_hook_targets(homes, &targets)
+    let active_hooks: Vec<HookTarget> = detect_hook_targets(homes, &targets, true)
         .into_iter()
         .filter(|h| match h {
             HookTarget::Json { path, kind, .. } => json_hook_has_fastsh(path, *kind),
             HookTarget::DshGuard { cordis_path, .. } => {
-                has_marked_block(cordis_path, DSH_HOOK_START) || dsh_guard_path(cordis_path).is_file()
+                has_marked_block(cordis_path, DSH_HOOK_START)
+                    || is_managed_file(&dsh_guard_path(cordis_path), MANAGED_JS_MARKER)
             }
             HookTarget::ManagedFile { path, marker, .. } => is_managed_file(path, marker),
         })
@@ -2096,7 +2119,11 @@ fn yaml_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
-fn strip_marked_lines(content: &str, start_marker: &str, end_marker: &str) -> (String, bool) {
+fn strip_marked_lines(
+    content: &str,
+    start_marker: &str,
+    end_marker: &str,
+) -> Result<(String, bool), String> {
     let mut out: Vec<&str> = Vec::new();
     let mut inside = false;
     let mut removed = false;
@@ -2115,6 +2142,11 @@ fn strip_marked_lines(content: &str, start_marker: &str, end_marker: &str) -> (S
         }
         out.push(line);
     }
+    if inside {
+        return Err(format!(
+            "unclosed marker block `{start_marker}` without matching `{end_marker}`"
+        ));
+    }
     while out.last().is_some_and(|l| l.trim().is_empty()) {
         out.pop();
     }
@@ -2122,7 +2154,7 @@ fn strip_marked_lines(content: &str, start_marker: &str, end_marker: &str) -> (S
     if !joined.is_empty() {
         joined.push('\n');
     }
-    (joined, removed)
+    Ok((joined, removed))
 }
 
 fn has_marked_block(path: &Path, start_marker: &str) -> bool {
@@ -2168,8 +2200,8 @@ fn upsert_marked_block(
     } else {
         String::new()
     };
+    let (mut base, _) = strip_marked_lines(&existing, start_marker, end_marker)?;
     let backed_up = ensure_backup(path)?;
-    let (mut base, _) = strip_marked_lines(&existing, start_marker, end_marker);
     if policy == EmptyFilePolicy::YamlEmptyArray {
         base = strip_standalone_empty_yaml_array(&base);
     }
@@ -2199,7 +2231,7 @@ fn remove_marked_block(
         return Ok(false);
     }
     let existing = fs::read_to_string(path).map_err(|e| format!("read error: {e}"))?;
-    let (mut cleaned, removed) = strip_marked_lines(&existing, start_marker, end_marker);
+    let (mut cleaned, removed) = strip_marked_lines(&existing, start_marker, end_marker)?;
     if !removed {
         return Ok(false);
     }
@@ -2256,15 +2288,24 @@ fn remove_dsh_cordis_yaml(path: &Path) -> Result<bool, String> {
     remove_marked_block(path, DSH_MCP_START, DSH_MCP_END, EmptyFilePolicy::YamlEmptyArray)
 }
 
-fn upsert_dsh_guard(cordis_patch_path: &Path) -> Result<bool, String> {
-    atomic_write_text(&dsh_guard_path(cordis_patch_path), DSH_GUARD_JS)?;
-    upsert_marked_block(
+enum DshGuardStatus {
+    Written { backed_up: bool },
+    SkippedUserOwned,
+}
+
+fn upsert_dsh_guard(cordis_patch_path: &Path) -> Result<DshGuardStatus, String> {
+    let guard_file = dsh_guard_path(cordis_patch_path);
+    if !upsert_managed_file(&guard_file, MANAGED_JS_MARKER, DSH_GUARD_JS)? {
+        return Ok(DshGuardStatus::SkippedUserOwned);
+    }
+    let backed_up = upsert_marked_block(
         cordis_patch_path,
         DSH_HOOK_START,
         DSH_HOOK_END,
         "- insert:\n    - id: fastsh-guard\n      name: './fastsh-guard.mjs'",
         EmptyFilePolicy::YamlEmptyArray,
-    )
+    )?;
+    Ok(DshGuardStatus::Written { backed_up })
 }
 
 fn remove_dsh_guard(cordis_patch_path: &Path) -> Result<bool, String> {
@@ -2275,13 +2316,7 @@ fn remove_dsh_guard(cordis_patch_path: &Path) -> Result<bool, String> {
         EmptyFilePolicy::YamlEmptyArray,
     )?;
     let guard_file = dsh_guard_path(cordis_patch_path);
-    let removed_file = if guard_file.is_file() {
-        fs::remove_file(&guard_file)
-            .map_err(|e| format!("failed to remove {}: {e}", guard_file.display()))?;
-        true
-    } else {
-        false
-    };
+    let removed_file = remove_managed_file(&guard_file, MANAGED_JS_MARKER)?;
     Ok(removed_yaml || removed_file)
 }
 
@@ -2793,7 +2828,7 @@ fn parse_toml_section_header(line: &str) -> Option<CodexSection> {
     }
 }
 
-fn toml_key_segments(line: &str) -> Option<Vec<String>> {
+fn split_toml_key_val_rhs(line: &str) -> Option<(Vec<String>, &str)> {
     let trimmed = line.trim_start();
     if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('[') {
         return None;
@@ -2819,12 +2854,135 @@ fn toml_key_segments(line: &str) -> Option<Vec<String>> {
             return None;
         }
     }
-    let lhs = trimmed[..eq_idx?].trim();
+    let eq = eq_idx?;
+    let lhs = trimmed[..eq].trim();
     if lhs.is_empty() {
         return None;
     }
     let segs = parse_toml_header_segments(lhs);
-    (!segs.is_empty()).then_some(segs)
+    (!segs.is_empty()).then_some((segs, trimmed[eq + 1..].trim_start()))
+}
+
+fn toml_key_segments(line: &str) -> Option<Vec<String>> {
+    split_toml_key_val_rhs(line).map(|(segs, _)| segs)
+}
+
+enum TomlInlineTable<'a> {
+    Empty { comment: Option<&'a str> },
+    NonEmpty,
+}
+
+fn inspect_toml_inline_table(rhs: &str) -> Option<TomlInlineTable<'_>> {
+    let r = rhs.trim_start();
+    if !r.starts_with('{') {
+        return None;
+    }
+    let bytes = r.as_bytes();
+    let mut i = 1usize;
+    let mut depth = 1i32;
+    let mut quote: Option<u8> = None;
+    let mut esc = false;
+    let mut close_idx = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if q == b'"' && esc {
+                esc = false;
+            } else if q == b'"' && b == b'\\' {
+                esc = true;
+            } else if b == q {
+                quote = None;
+            }
+        } else {
+            match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close_idx = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    let Some(end) = close_idx else {
+        return Some(TomlInlineTable::NonEmpty);
+    };
+    let inside = r[1..end].trim();
+    if inside.is_empty() {
+        let rest = r[end + 1..].trim();
+        let comment = if rest.is_empty() {
+            None
+        } else if rest.starts_with('#') {
+            Some(rest)
+        } else {
+            return Some(TomlInlineTable::NonEmpty);
+        };
+        Some(TomlInlineTable::Empty { comment })
+    } else {
+        Some(TomlInlineTable::NonEmpty)
+    }
+}
+
+fn toml_inline_table_has_key(rhs: &str, target: &str) -> bool {
+    let r = rhs.trim_start();
+    let Some(inner) = r.strip_prefix('{') else {
+        return false;
+    };
+    // Scan top-level comma-separated entries inside `{ ... }`
+    let bytes = inner.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0i32;
+    let mut quote: Option<u8> = None;
+    let mut esc = false;
+    let mut entry_start = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if q == b'"' && esc {
+                esc = false;
+            } else if q == b'"' && b == b'\\' {
+                esc = true;
+            } else if b == q {
+                quote = None;
+            }
+        } else {
+            match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'{' | b'[' => depth += 1,
+                b']' => depth = (depth - 1).max(0),
+                b'}' => {
+                    if depth == 0 {
+                        if let Some((segs, _)) = split_toml_key_val_rhs(&inner[entry_start..i]) {
+                            if segs.first().map(String::as_str) == Some(target) {
+                                return true;
+                            }
+                        }
+                        return false;
+                    }
+                    depth -= 1;
+                }
+                b',' if depth == 0 => {
+                    if let Some((segs, _)) = split_toml_key_val_rhs(&inner[entry_start..i]) {
+                        if segs.first().map(String::as_str) == Some(target) {
+                            return true;
+                        }
+                    }
+                    entry_start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    if let Some((segs, _)) = split_toml_key_val_rhs(&inner[entry_start..]) {
+        return segs.first().map(String::as_str) == Some(target);
+    }
+    false
 }
 
 fn is_codex_fastsh_key(section: CodexSection, segs: &[String]) -> bool {
@@ -2846,8 +3004,17 @@ fn has_codex_fastsh_section(toml: &str) -> bool {
                 if matches!(sec, CodexSection::FastshMain | CodexSection::FastshSubtable) {
                     return true;
                 }
-            } else if toml_key_segments(line).is_some_and(|segs| is_codex_fastsh_key(section, &segs)) {
-                return true;
+            } else if let Some((segs, rhs)) = split_toml_key_val_rhs(line) {
+                if is_codex_fastsh_key(section, &segs) {
+                    return true;
+                }
+                if section == CodexSection::Root
+                    && segs.len() == 1
+                    && segs[0] == "mcp_servers"
+                    && toml_inline_table_has_key(rhs, "fastsh")
+                {
+                    return true;
+                }
             }
         }
         update_toml_scan_state(line, &mut scan);
@@ -2926,7 +3093,6 @@ fn toml_string(s: &str) -> String {
 }
 
 fn upsert_codex_toml_config(path: &Path, command: &Path, args: &[String]) -> Result<bool, String> {
-    let backed_up = ensure_backup(path)?;
     let existing = if path.is_file() {
         fs::read_to_string(path).map_err(|e| format!("read error: {e}"))?
     } else {
@@ -2971,7 +3137,22 @@ fn upsert_codex_toml_config(path: &Path, command: &Path, args: &[String]) -> Res
                 update_toml_scan_state(line, &mut scan);
                 continue;
             }
-            if let Some(segs) = toml_key_segments(line) {
+            if let Some((segs, rhs)) = split_toml_key_val_rhs(line) {
+                if section == CodexSection::Root && segs.len() == 1 && segs[0] == "mcp_servers" {
+                    match inspect_toml_inline_table(rhs) {
+                        Some(TomlInlineTable::Empty { comment }) => {
+                            if let Some(c) = comment {
+                                out_lines.push(c.to_string());
+                            }
+                            update_toml_scan_state(line, &mut scan);
+                            continue;
+                        }
+                        Some(TomlInlineTable::NonEmpty) => {
+                            return Err("unsupported non-empty inline TOML table `mcp_servers = {...}` (expand to `[mcp_servers.<name>]` table first)".to_string());
+                        }
+                        None => {}
+                    }
+                }
                 if is_codex_fastsh_key(section, &segs) {
                     update_toml_scan_state(line, &mut scan);
                     if scan.multiline != MultilineDelim::None || scan.bracket_depth > 0 {
@@ -3012,6 +3193,7 @@ fn upsert_codex_toml_config(path: &Path, command: &Path, args: &[String]) -> Res
         final_txt.push('\n');
     }
 
+    let backed_up = ensure_backup(path)?;
     atomic_write_text(path, &final_txt)?;
     Ok(backed_up)
 }
@@ -3020,6 +3202,9 @@ fn remove_codex_toml_config(path: &Path) -> Result<bool, String> {
     let existing = fs::read_to_string(path).map_err(|e| format!("read error: {e}"))?;
     let (cleaned, removed) = strip_codex_fastsh_section(&existing);
     if !removed {
+        if has_codex_fastsh_section(&existing) {
+            return Err("unsupported non-empty inline TOML table `mcp_servers = {...}` (remove `fastsh` manually)".to_string());
+        }
         return Ok(false);
     }
     let _ = ensure_backup(path)?;
@@ -3213,61 +3398,129 @@ mod tests {
 
     #[test]
     fn pre_tool_use_hook_blocks_normal_cmds_and_allows_escape_hatches() {
-        let agy_deny = evaluate_pre_tool_use_hook(
+        let (base, homes) = temp_homes("hook_eval");
+        let agy_cfg_dir = homes.user_profile.join(".gemini").join("config");
+        fs::create_dir_all(&agy_cfg_dir).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        upsert_json_servers(
+            &agy_cfg_dir.join("mcp_config.json"),
+            &["mcpServers"],
+            JsonServerShape::Standard,
+            None,
+            &exe,
+            &["mcp".into()],
+        )
+        .unwrap();
+        upsert_json_servers(
+            &homes.user_profile.join(".claude.json"),
+            &["mcpServers"],
+            JsonServerShape::Standard,
+            None,
+            &exe,
+            &["mcp".into()],
+        )
+        .unwrap();
+
+        let agy_deny = evaluate_pre_tool_use_hook_with_homes(
             HookHost::Antigravity,
             r#"{"toolCall":{"name":"run_command","args":{"CommandLine":"git status"}}}"#,
+            Some(&homes),
         );
         let agy_deny_v: Value = serde_json::from_str(&agy_deny).unwrap();
         assert_eq!(agy_deny_v["decision"], "deny");
 
-        let agy_allow_shell = evaluate_pre_tool_use_hook(
+        let agy_allow_shell = evaluate_pre_tool_use_hook_with_homes(
             HookHost::Antigravity,
             r#"{"toolCall":{"name":"run_command","args":{"CommandLine":"git push # allow-shell"}}}"#,
+            Some(&homes),
         );
         assert_eq!(agy_allow_shell, r#"{"decision":"ask"}"#);
 
-        let agy_daemon = evaluate_pre_tool_use_hook(
+        let agy_daemon = evaluate_pre_tool_use_hook_with_homes(
             HookHost::Antigravity,
             r#"{"toolCall":{"name":"run_command","args":{"CommandLine":"npm run dev","IsDaemon":true}}}"#,
+            Some(&homes),
         );
         assert_eq!(agy_daemon, r#"{"decision":"ask"}"#);
 
-        let agy_env = evaluate_pre_tool_use_hook(
+        let agy_env = evaluate_pre_tool_use_hook_with_homes(
             HookHost::Antigravity,
             r#"{"toolCall":{"name":"run_command","args":{"CommandLine":"echo $ANTIGRAVITY_FOO"}}}"#,
+            Some(&homes),
         );
         assert_eq!(agy_env, r#"{"decision":"ask"}"#);
 
-        let agy_self = evaluate_pre_tool_use_hook(
+        let agy_self = evaluate_pre_tool_use_hook_with_homes(
             HookHost::Antigravity,
             r#"{"toolCall":{"name":"run_command","args":{"CommandLine":".\\fastsh.exe install --with-rules"}}}"#,
+            Some(&homes),
         );
         assert_eq!(agy_self, r#"{"decision":"ask"}"#);
 
-        let agy_other = evaluate_pre_tool_use_hook(
+        let agy_other = evaluate_pre_tool_use_hook_with_homes(
             HookHost::Antigravity,
             r#"{"toolCall":{"name":"view_file","args":{"AbsolutePath":"C:\\foo"}}}"#,
+            Some(&homes),
         );
         assert_eq!(agy_other, r#"{"decision":"ask"}"#);
 
         assert_eq!(
-            evaluate_pre_tool_use_hook(HookHost::Antigravity, "not valid json"),
+            evaluate_pre_tool_use_hook_with_homes(
+                HookHost::Antigravity,
+                "not valid json",
+                Some(&homes),
+            ),
             r#"{"decision":"ask"}"#
         );
 
-        let cc_deny = evaluate_pre_tool_use_hook(
+        let cc_deny = evaluate_pre_tool_use_hook_with_homes(
             HookHost::ClaudeCode,
             r#"{"tool_name":"Bash","tool_input":{"command":"ls -la"}}"#,
+            Some(&homes),
         );
         let cc_deny_v: Value = serde_json::from_str(&cc_deny).unwrap();
         assert_eq!(cc_deny_v["hookSpecificOutput"]["permissionDecision"], "deny");
 
-        let cc_allow = evaluate_pre_tool_use_hook(
+        let cc_allow = evaluate_pre_tool_use_hook_with_homes(
             HookHost::ClaudeCode,
             r#"{"tool_name":"Bash","tool_input":{"command":"fastsh install --with-rules"}}"#,
+            Some(&homes),
         );
         assert_eq!(cc_allow, "{}");
-        assert_eq!(evaluate_pre_tool_use_hook(HookHost::ClaudeCode, ""), "{}");
+        assert_eq!(
+            evaluate_pre_tool_use_hook_with_homes(HookHost::ClaudeCode, "", Some(&homes)),
+            "{}"
+        );
+
+        // Fail open when MCP is NOT configured (or homes missing)
+        let (empty_base, empty_homes) = temp_homes("hook_unconfigured");
+        assert_eq!(
+            evaluate_pre_tool_use_hook_with_homes(
+                HookHost::Antigravity,
+                r#"{"toolCall":{"name":"run_command","args":{"CommandLine":"git status"}}}"#,
+                Some(&empty_homes),
+            ),
+            r#"{"decision":"ask"}"#
+        );
+        assert_eq!(
+            evaluate_pre_tool_use_hook_with_homes(
+                HookHost::ClaudeCode,
+                r#"{"tool_name":"Bash","tool_input":{"command":"ls -la"}}"#,
+                Some(&empty_homes),
+            ),
+            "{}"
+        );
+        assert_eq!(
+            evaluate_pre_tool_use_hook_with_homes(
+                HookHost::Zcode,
+                r#"{"toolName":"Bash","toolInput":{"command":"dir"}}"#,
+                None,
+            ),
+            "{}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&empty_base);
     }
 
     #[test]
@@ -3508,23 +3761,26 @@ mod tests {
         assert!(zr_text.contains(RULE_BLOCK_START));
 
         // Verify ZCode hook evaluation supports snake_case and camelCase payloads.
-        let zc_deny = evaluate_pre_tool_use_hook(
+        let zc_deny = evaluate_pre_tool_use_hook_with_homes(
             HookHost::Zcode,
             r#"{"toolName":"Bash","toolInput":{"command":"dir"}}"#,
+            Some(&homes),
         );
         let zc_deny_v: Value = serde_json::from_str(&zc_deny).unwrap();
         assert_eq!(zc_deny_v["hookSpecificOutput"]["permissionDecision"], "deny");
         assert_eq!(
-            evaluate_pre_tool_use_hook(
+            evaluate_pre_tool_use_hook_with_homes(
                 HookHost::Zcode,
                 r#"{"toolName":"Bash","toolInput":{"command":"npm start","runInBackground":true}}"#,
+                Some(&homes),
             ),
             "{}"
         );
         assert_eq!(
-            evaluate_pre_tool_use_hook(
+            evaluate_pre_tool_use_hook_with_homes(
                 HookHost::Zcode,
                 r#"{"tool_name":"Bash","tool_input":{"command":"git status # allow-shell"}}"#,
+                Some(&homes),
             ),
             "{}"
         );
@@ -3550,6 +3806,16 @@ mod tests {
         // Verify uninstall restores clean state.
         let un = run_uninstall_with_paths(&homes, false).unwrap();
         assert!(un.contains("Enforcement Hooks:"));
+
+        // Once uninstalled, ZCode hook must fail open
+        assert_eq!(
+            evaluate_pre_tool_use_hook_with_homes(
+                HookHost::Zcode,
+                r#"{"toolName":"Bash","toolInput":{"command":"dir"}}"#,
+                Some(&homes),
+            ),
+            "{}"
+        );
 
         let zc_after: Value = serde_json::from_str(&fs::read_to_string(&zcode_cfg).unwrap()).unwrap();
         assert!(zc_after["mcp"]["servers"].get("fastsh").is_none());
@@ -3592,10 +3858,18 @@ mod tests {
         }
         assert!(PI_GUARD_TS.contains("getActiveTools"));
         assert!(PI_GUARD_TS.starts_with(MANAGED_JS_MARKER));
+        assert!(DSH_GUARD_JS.contains("'powershell'"));
+        assert!(DSH_GUARD_JS.contains("runInBackground"));
+        assert!(DSH_GUARD_JS.contains("!== 'false'"));
+        assert!(PI_GUARD_TS.contains("!== \"false\""));
         assert!(!is_hook_disabled_str(""));
         assert!(!is_hook_disabled_str("   "));
         assert!(!is_hook_disabled_str("0"));
         assert!(!is_hook_disabled_str(" 0 "));
+        assert!(!is_hook_disabled_str("false"));
+        assert!(!is_hook_disabled_str("FALSE"));
+        assert!(!is_hook_disabled_str("no"));
+        assert!(!is_hook_disabled_str("off"));
         assert!(is_hook_disabled_str("1"));
         assert!(is_hook_disabled_str("true"));
     }
@@ -3912,5 +4186,146 @@ model:
         let _ = fs::remove_dir_all(&dry_base);
         let _ = fs::remove_dir_all(&base);
         let _ = fs::remove_dir_all(&user_base);
+    }
+
+    #[test]
+    fn gates_rules_and_hooks_on_mcp_configured_preventing_claude_deadlock_and_gemini_bootstrap() {
+        let (base, homes) = temp_homes("mcp_gating");
+        let exe = std::env::current_exe().unwrap();
+
+        // 1. Machine has `~/.claude/` dir (no `~/.claude.json`) + `~/.gemini/` dir (Gemini CLI only, no Antigravity MCP config)
+        let claude_dir = homes.user_profile.join(".claude");
+        fs::create_dir_all(&claude_dir).unwrap();
+        let gemini_dir = homes.user_profile.join(".gemini");
+        fs::create_dir_all(&gemini_dir).unwrap();
+        fs::write(gemini_dir.join("settings.json"), r#"{"theme":"Default"}"#).unwrap();
+
+        let out = run_install_with_opts(&homes, &exe, false, None, true, false).unwrap();
+        assert!(!out.contains("Enforcement Hooks:"), "should not emit hooks without MCP: {out}");
+        assert!(
+            !claude_dir.join("settings.json").exists(),
+            "must not write Claude Code Bash hook when .claude.json is absent"
+        );
+        assert!(
+            !claude_dir.join("rules").join("fastsh.md").exists(),
+            "must not write Claude Code rules when .claude.json is absent"
+        );
+        assert!(
+            !gemini_dir.join("config").exists(),
+            "must not bootstrap phantom ~/.gemini/config/ from Gemini CLI ~/.gemini/"
+        );
+
+        // Repeat install still must not create phantom ~/.gemini/config/
+        run_install_with_opts(&homes, &exe, false, None, true, false).unwrap();
+        assert!(!gemini_dir.join("config").exists());
+
+        // 2. Corrupt `.claude.json` as the sole detected target -> install returns Err and does NOT write Bash hook
+        let claude_json = homes.user_profile.join(".claude.json");
+        fs::write(&claude_json, "{corrupt json").unwrap();
+        let err = run_install_with_opts(&homes, &exe, false, None, true, false)
+            .expect_err("all detected targets failing must return Err");
+        assert!(err.contains("all 1 detected target(s) failed"), "{err}");
+        assert!(
+            !claude_dir.join("settings.json").exists(),
+            "must not write Bash hook when Claude Code MCP config failed"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unclosed_marked_block_refuses_to_wipe_to_eof() {
+        let (base, homes) = temp_homes("unclosed_block");
+        let path = homes.user_profile.join("AGENTS.md");
+        let orig = format!(
+            "# Header\n{RULE_BLOCK_START}\n# old\nImportant user rules below unclosed marker!\n"
+        );
+        fs::write(&path, &orig).unwrap();
+
+        let err_up = upsert_marked_block(
+            &path,
+            RULE_BLOCK_START,
+            RULE_BLOCK_END,
+            "# new",
+            EmptyFilePolicy::DeleteFile,
+        )
+        .expect_err("unclosed start marker must error on upsert");
+        assert!(err_up.contains("unclosed marker block"), "{err_up}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), orig);
+
+        let err_rm = remove_marked_block(
+            &path,
+            RULE_BLOCK_START,
+            RULE_BLOCK_END,
+            EmptyFilePolicy::DeleteFile,
+        )
+        .expect_err("unclosed start marker must error on remove");
+        assert!(err_rm.contains("unclosed marker block"), "{err_rm}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), orig);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn toml_inline_mcp_servers_table_handled_and_non_empty_rejected_cleanly() {
+        let (base, homes) = temp_homes("toml_inline");
+        let exe = std::env::current_exe().unwrap();
+
+        // 1. Empty `mcp_servers = {} # keep` -> expands cleanly without duplicate key
+        let empty_toml = homes.user_profile.join("empty.toml");
+        fs::write(&empty_toml, "model = 'gpt-5'\nmcp_servers = {} # keep note\n").unwrap();
+        upsert_codex_toml_config(&empty_toml, &exe, &["mcp".into()]).unwrap();
+        let after = fs::read_to_string(&empty_toml).unwrap();
+        assert!(!after.contains("mcp_servers = {}"), "{after}");
+        assert!(after.contains("# keep note"), "{after}");
+        assert!(after.contains("[mcp_servers.fastsh]"), "{after}");
+
+        // 2. Non-empty inline `mcp_servers = { ... }` -> rejected cleanly without backup or edit
+        let non_empty = homes.user_profile.join("non_empty.toml");
+        let orig = "mcp_servers = { other = { command = 'o.exe' } }\n";
+        fs::write(&non_empty, orig).unwrap();
+        let err = upsert_codex_toml_config(&non_empty, &exe, &["mcp".into()])
+            .expect_err("non-empty inline TOML table must be rejected");
+        assert!(err.contains("non-empty inline TOML table"), "{err}");
+        assert_eq!(fs::read_to_string(&non_empty).unwrap(), orig);
+        assert!(!non_empty.with_extension("toml.fastsh.bak").exists());
+
+        // 3. Non-empty inline `mcp_servers = { fastsh = { command = 'o.exe' } }` -> detected & rejected on remove
+        let has_f = homes.user_profile.join("inline_fastsh.toml");
+        let orig_f = "mcp_servers = { fastsh = { command = 'o.exe' } }\n";
+        fs::write(&has_f, orig_f).unwrap();
+        assert!(has_codex_fastsh_section(orig_f));
+        assert!(remove_codex_toml_config(&has_f).is_err());
+        assert_eq!(fs::read_to_string(&has_f).unwrap(), orig_f);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dsh_user_owned_guard_is_preserved_and_atomic_write_rejects_dir() {
+        let (base, homes) = temp_homes("dsh_user_guard");
+        let exe = std::env::current_exe().unwrap();
+
+        let dsh_web_dir = homes.user_profile.join(".dsh").join("profiles").join("web");
+        fs::create_dir_all(&dsh_web_dir).unwrap();
+        let cordis = dsh_web_dir.join("cordis.patch.yml");
+        fs::write(&cordis, "[]\n").unwrap();
+        let user_guard = dsh_web_dir.join("fastsh-guard.mjs");
+        let custom_js = "export const name = 'my-custom-guard';\n";
+        fs::write(&user_guard, custom_js).unwrap();
+
+        let out = run_install_with_opts(&homes, &exe, false, None, true, false).unwrap();
+        assert!(out.contains("skipped") && out.contains("user-owned file"), "{out}");
+        assert_eq!(fs::read_to_string(&user_guard).unwrap(), custom_js);
+        assert!(!fs::read_to_string(&cordis).unwrap().contains("fastsh-guard"));
+
+        run_uninstall_with_paths(&homes, false).unwrap();
+        assert_eq!(fs::read_to_string(&user_guard).unwrap(), custom_js);
+
+        // P0-8: atomic_write_text delegates to atomic_fs and rejects directory without temp files
+        let err = atomic_write_text(&dsh_web_dir, "bad").expect_err("directory must fail");
+        assert!(err.contains("write error"), "{err}");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
