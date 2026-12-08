@@ -7,20 +7,19 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-windows:
     name: Build Windows x86_64 Standalone
     runs-on: windows-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust stable + clippy
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-msvc
-          components: clippy
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
 
       - name: Run unit & integration tests
         run: cargo test --locked
@@ -31,54 +30,16 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked
 
-      - name: Verify release binary & MCP tools/list schema
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $exe = Resolve-Path 'target\release\fastsh.exe'
-          & $exe --version
-          if ($LASTEXITCODE -ne 0) { throw "fastsh --version failed" }
-
-          $psi = [System.Diagnostics.ProcessStartInfo]::new($exe.Path, 'mcp')
-          $psi.UseShellExecute = $false
-          $psi.RedirectStandardInput = $true
-          $psi.RedirectStandardOutput = $true
-          $psi.RedirectStandardError = $true
-          $proc = [System.Diagnostics.Process]::Start($psi)
-          try {
-            $proc.StandardInput.WriteLine('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"release","version":"1.0"}}}')
-            $proc.StandardInput.Flush()
-            $initResp = $proc.StandardOutput.ReadLine()
-            if (-not $initResp) { throw "No initialize response from fastsh mcp" }
-
-            $proc.StandardInput.WriteLine('{"jsonrpc":"2.0","method":"notifications/initialized"}')
-            $proc.StandardInput.WriteLine('{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}')
-            $proc.StandardInput.Flush()
-            $listResp = $proc.StandardOutput.ReadLine()
-            if (-not $listResp) { throw "No tools/list response from fastsh mcp" }
-
-            $proc.StandardInput.Close()
-            $parsed = $listResp | ConvertFrom-Json
-            $names = @($parsed.result.tools | ForEach-Object { $_.name })
-            if ($names.Count -ne 3 -or ($names -join ',') -ne 'run,run_batch,session') {
-              throw "Unexpected MCP tools: $($names -join ',')"
-            }
-            if ($listResp -match '"anyOf"' -or $listResp -match '"oneOf"') {
-              throw "MCP schema contains forbidden anyOf/oneOf"
-            }
-            Write-Host "Release MCP schema OK: $($names -join ', ')"
-          } finally {
-            if (-not $proc.HasExited) { $proc.Kill() }
-            $proc.Dispose()
-          }
-
       - name: Package release asset, THIRD_PARTY_LICENSES & SHA256SUMS
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target\release\fastsh.exe dist\fastsh-windows-x86_64.exe
+
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
           $hash = (Get-FileHash dist\fastsh-windows-x86_64.exe -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  fastsh-windows-x86_64.exe" | Out-File -Encoding ascii dist\SHA256SUMS.txt
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location).Path 'dist\SHA256SUMS.txt'), "$hash  fastsh-windows-x86_64.exe`n", $utf8NoBom)
           Get-Content dist\SHA256SUMS.txt
 
           $meta = cargo metadata --filter-platform x86_64-pc-windows-msvc --format-version 1 --locked | ConvertFrom-Json
@@ -89,10 +50,53 @@ jobs:
             $repo = if ($p.repository) { " - $($p.repository)" } else { "" }
             $licLines += "$($p.name) $($p.version) | $lic$repo"
           }
-          $licLines | Out-File -Encoding utf8 dist\THIRD_PARTY_LICENSES.txt
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location).Path 'dist\THIRD_PARTY_LICENSES.txt'), (($licLines -join "`n") + "`n"), $utf8NoBom)
+
+      - name: Verify release binary, SHA256SUMS, tag & live MCP
+        shell: pwsh
+        env:
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $argsList = @(
+            '-NoProfile',
+            '-ExecutionPolicy', 'Bypass',
+            '-File', 'scripts/verify-release.ps1',
+            '-ExePath', 'dist\fastsh-windows-x86_64.exe',
+            '-ShaSumsPath', 'dist\SHA256SUMS.txt'
+          )
+          if ($env:GITHUB_REF -like 'refs/tags/v*') {
+            $argsList += @('-CheckTag', $env:GITHUB_REF_NAME)
+          }
+          & pwsh @argsList
+          if ($LASTEXITCODE -ne 0) { throw "verify-release.ps1 failed with exit code $LASTEXITCODE" }
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: fastsh-windows-x86_64
+          path: |
+            dist/fastsh-windows-x86_64.exe
+            dist/SHA256SUMS.txt
+            dist/THIRD_PARTY_LICENSES.txt
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build-windows
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: fastsh-windows-x86_64
+          path: dist
 
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: |
