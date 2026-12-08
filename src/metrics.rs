@@ -343,6 +343,12 @@ fn resolve_mcp_client_with_env(
     if has_prefix("DSH_") {
         return "dsh".to_string();
     }
+    if has_prefix("GROK_") {
+        return "grok".to_string();
+    }
+    if has_prefix("HERMES_") {
+        return "hermes".to_string();
+    }
     "other".to_string()
 }
 
@@ -383,6 +389,12 @@ pub fn normalize_client(raw: &str) -> String {
     {
         return "dsh".to_string();
     }
+    if low.contains("grok") {
+        return "grok".to_string();
+    }
+    if low.contains("hermes") {
+        return "hermes".to_string();
+    }
     "other".to_string()
 }
 
@@ -396,6 +408,8 @@ fn client_display_name(id: &str) -> String {
         "codex" => "Codex CLI".to_string(),
         "zcode" => "ZCode".to_string(),
         "dsh" => "DSH".to_string(),
+        "grok" => "Grok".to_string(),
+        "hermes" => "Hermes".to_string(),
         "cli" => "CLI".to_string(),
         _ => "Other".to_string(),
     }
@@ -1722,6 +1736,17 @@ mod tests {
 
         let dsh_env = vec![("DSH_HOME".to_string(), "C:\\Users\\demo\\.dsh".to_string())];
         assert_eq!(resolve_mcp_client_with_env("", dsh_env), "dsh");
+
+        assert_eq!(normalize_client("grok-cli"), "grok");
+        assert_eq!(normalize_client("hermes-agent"), "hermes");
+        assert_eq!(client_display_name("grok"), "Grok");
+        assert_eq!(client_display_name("hermes"), "Hermes");
+
+        let grok_env = vec![("GROK_MODEL".to_string(), "grok-3".to_string())];
+        assert_eq!(resolve_mcp_client_with_env("", grok_env), "grok");
+
+        let hermes_env = vec![("HERMES_HOME".to_string(), "C:\\Users\\demo\\.hermes".to_string())];
+        assert_eq!(resolve_mcp_client_with_env("", hermes_env), "hermes");
     }
 
     #[test]

@@ -51,6 +51,7 @@ pub struct HomePaths {
     pub user_profile: PathBuf,
     pub appdata: PathBuf,
     pub local_appdata: PathBuf,
+    pub hermes_home: PathBuf,
 }
 
 impl HomePaths {
@@ -65,10 +66,24 @@ impl HomePaths {
         let local_appdata = std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(|| user_profile.join("AppData").join("Local"));
+        let hermes_home = std::env::var_os("HERMES_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                #[cfg(windows)]
+                {
+                    local_appdata.join("hermes")
+                }
+                #[cfg(not(windows))]
+                {
+                    user_profile.join(".hermes")
+                }
+            });
         Ok(Self {
             user_profile,
             appdata,
             local_appdata,
+            hermes_home,
         })
     }
 }
@@ -79,8 +94,11 @@ enum ConfigKind {
         path: &'static [&'static str],
         typed_enabled: bool,
     },
-    CodexToml,
+    TomlServers,
     DshCordisYaml,
+    YamlMapServers {
+        section: &'static str,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -194,7 +212,7 @@ fn detect_targets(homes: &HomePaths) -> Vec<AgentTarget> {
         name: "Codex CLI",
         detected: codex_cfg.is_file() || codex_dir.is_dir(),
         config_path: codex_cfg,
-        kind: ConfigKind::CodexToml,
+        kind: ConfigKind::TomlServers,
     });
 
     // 7. ZCode (%USERPROFILE%\.zcode\cli\config.json)
@@ -233,6 +251,32 @@ fn detect_targets(homes: &HomePaths) -> Vec<AgentTarget> {
             });
         }
     }
+
+    // 9. Grok (xAI: %USERPROFILE%\.grok\config.toml, same [mcp_servers.fastsh] TOML layout)
+    let grok_dir = homes.user_profile.join(".grok");
+    let grok_cfg = grok_dir.join("config.toml");
+    targets.push(AgentTarget {
+        id: "grok",
+        canonical_name: "Grok",
+        name: "Grok",
+        detected: grok_cfg.is_file() || grok_dir.is_dir(),
+        config_path: grok_cfg,
+        kind: ConfigKind::TomlServers,
+    });
+
+    // 10. Hermes (Nous Research: <HERMES_HOME>\config.yaml with `mcp_servers:` mapping)
+    let hermes_dir = homes.hermes_home.clone();
+    let hermes_cfg = hermes_dir.join("config.yaml");
+    targets.push(AgentTarget {
+        id: "hermes",
+        canonical_name: "Hermes",
+        name: "Hermes",
+        detected: hermes_cfg.is_file() || hermes_dir.is_dir(),
+        config_path: hermes_cfg,
+        kind: ConfigKind::YamlMapServers {
+            section: "mcp_servers",
+        },
+    });
 
     targets
 }
@@ -477,8 +521,9 @@ fn is_target_configured(t: &AgentTarget) -> bool {
         ConfigKind::JsonServers { path, typed_enabled } => {
             json_servers_has_fastsh(&raw, path, typed_enabled)
         }
-        ConfigKind::CodexToml => has_codex_fastsh_section(&raw),
+        ConfigKind::TomlServers => has_codex_fastsh_section(&raw),
         ConfigKind::DshCordisYaml => dsh_cordis_has_fastsh(&raw),
+        ConfigKind::YamlMapServers { section } => has_yaml_map_entry(&raw, section, "fastsh"),
     }
 }
 
@@ -527,6 +572,10 @@ fn detect_rule_targets(homes: &HomePaths, targets: &[AgentTarget]) -> Vec<RuleTa
     let dsh_dir = homes.user_profile.join(".dsh");
     let dsh_detected =
         dsh_dir.is_dir() || targets.iter().any(|t| t.detected && t.kind == ConfigKind::DshCordisYaml);
+    let grok_dir = homes.user_profile.join(".grok");
+    let grok_detected = grok_dir.join("config.toml").is_file() || grok_dir.is_dir();
+    let hermes_dir = &homes.hermes_home;
+    let hermes_detected = hermes_dir.join("config.yaml").is_file() || hermes_dir.is_dir();
 
     vec![
         RuleTarget::OwnedFile {
@@ -553,6 +602,16 @@ fn detect_rule_targets(homes: &HomePaths, targets: &[AgentTarget]) -> Vec<RuleTa
             path: dsh_dir.join("AGENTS.md"),
             content: DSH_RULE_CONTENT,
             detected: dsh_detected,
+        },
+        RuleTarget::MarkedBlock {
+            path: grok_dir.join("AGENTS.md"),
+            content: AGENT_RULE_CONTENT,
+            detected: grok_detected,
+        },
+        RuleTarget::MarkedBlock {
+            path: hermes_dir.join("SOUL.md"),
+            content: AGENT_RULE_CONTENT,
+            detected: hermes_detected,
         },
     ]
 }
@@ -742,8 +801,11 @@ pub fn run_install_with_opts(
             ConfigKind::JsonServers { path, typed_enabled } => {
                 upsert_json_servers(&t.config_path, path, typed_enabled, &target_exe, &args)
             }
-            ConfigKind::CodexToml => upsert_codex_toml_config(&t.config_path, &target_exe, &args),
+            ConfigKind::TomlServers => upsert_codex_toml_config(&t.config_path, &target_exe, &args),
             ConfigKind::DshCordisYaml => upsert_dsh_cordis_yaml(&t.config_path, &target_exe, &args),
+            ConfigKind::YamlMapServers { section } => {
+                upsert_yaml_map_entry(&t.config_path, section, "fastsh", &target_exe, &args)
+            }
         };
         match res {
             Ok(backed_up) => {
@@ -903,8 +965,11 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
 
         let res = match t.kind {
             ConfigKind::JsonServers { path, .. } => remove_json_servers(&t.config_path, path),
-            ConfigKind::CodexToml => remove_codex_toml_config(&t.config_path),
+            ConfigKind::TomlServers => remove_codex_toml_config(&t.config_path),
             ConfigKind::DshCordisYaml => remove_dsh_cordis_yaml(&t.config_path),
+            ConfigKind::YamlMapServers { section } => {
+                remove_yaml_map_entry(&t.config_path, section, "fastsh")
+            }
         };
         match res {
             Ok(true) => out.push_str(&format!(
@@ -1881,6 +1946,305 @@ fn remove_dsh_guard(cordis_patch_path: &Path) -> Result<bool, String> {
     Ok(removed_yaml || removed_file)
 }
 
+fn yaml_indent(line: &str) -> usize {
+    line.bytes().take_while(|b| *b == b' ' || *b == b'\t').count()
+}
+
+fn is_yaml_content_line(line: &str) -> bool {
+    let t = line.trim();
+    !t.is_empty() && !t.starts_with('#')
+}
+
+fn split_yaml_unquoted_comment(val: &str) -> (&str, Option<&str>) {
+    let bytes = val.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut esc = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+        } else if in_double {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+        } else {
+            match b {
+                b'\'' => in_single = true,
+                b'"' => in_double = true,
+                b'#' if i == 0 || bytes[i - 1].is_ascii_whitespace() => {
+                    return (val[..i].trim_end(), Some(val[i..].trim_end()));
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    (val.trim_end(), None)
+}
+
+fn split_yaml_key_val(trimmed: &str) -> Option<(&str, &str)> {
+    if trimmed.is_empty()
+        || trimmed.starts_with('#')
+        || trimmed == "---"
+        || trimmed == "..."
+        || trimmed == "-"
+        || trimmed.starts_with("- ")
+    {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let (key, rest) = if bytes[0] == b'\'' {
+        let mut i = 1;
+        while i < bytes.len() {
+            if bytes[i] == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                break;
+            }
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return None;
+        }
+        let after_q = trimmed[i + 1..].trim_start();
+        let after_c = after_q.strip_prefix(':')?;
+        (&trimmed[1..i], after_c)
+    } else if bytes[0] == b'"' {
+        let mut i = 1;
+        let mut esc = false;
+        while i < bytes.len() {
+            if esc {
+                esc = false;
+            } else if bytes[i] == b'\\' {
+                esc = true;
+            } else if bytes[i] == b'"' {
+                break;
+            }
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return None;
+        }
+        let after_q = trimmed[i + 1..].trim_start();
+        let after_c = after_q.strip_prefix(':')?;
+        (&trimmed[1..i], after_c)
+    } else {
+        let colon = trimmed.find(':')?;
+        let k = trimmed[..colon].trim_end();
+        if k.is_empty() {
+            return None;
+        }
+        (k, &trimmed[colon + 1..])
+    };
+
+    if !rest.is_empty() && !rest.as_bytes()[0].is_ascii_whitespace() {
+        return None;
+    }
+    Some((key, rest.trim()))
+}
+
+struct YamlMapSection {
+    header_idx: usize,
+    header_comment: Option<String>,
+    inline_flow_nonempty: bool,
+    child_indent: usize,
+    insert_at: usize,
+    entry_span: Option<std::ops::Range<usize>>,
+    has_other_entries: bool,
+}
+
+fn inspect_yaml_map_section(lines: &[String], section: &str, entry: &str) -> Option<YamlMapSection> {
+    let mut header_idx = None;
+    let mut header_comment = None;
+    let mut inline_flow_nonempty = false;
+
+    for (idx, line) in lines.iter().enumerate() {
+        if !is_yaml_content_line(line) || yaml_indent(line) > 0 {
+            continue;
+        }
+        if let Some((key, val)) = split_yaml_key_val(line.trim()) {
+            if key == section {
+                let (core, comment) = split_yaml_unquoted_comment(val);
+                let core_trim = core.trim();
+                let convertible_empty = core_trim.is_empty()
+                    || core_trim == "{}"
+                    || core_trim == "null"
+                    || core_trim == "~";
+                header_idx = Some(idx);
+                header_comment = comment.map(str::to_string);
+                inline_flow_nonempty = !convertible_empty;
+                break;
+            }
+        }
+    }
+
+    let h_idx = header_idx?;
+    let mut child_indent: Option<usize> = None;
+    let mut last_section_content = h_idx;
+    let mut entry_start: Option<usize> = None;
+    let mut entry_last_content = 0usize;
+    let mut in_target_entry = false;
+    let mut has_other_entries = false;
+
+    for (idx, line) in lines.iter().enumerate().skip(h_idx + 1) {
+        if !is_yaml_content_line(line) {
+            continue;
+        }
+        let ind = yaml_indent(line);
+        if ind == 0 {
+            break;
+        }
+        let ci = *child_indent.get_or_insert(ind);
+        if in_target_entry {
+            if ind > ci {
+                entry_last_content = idx;
+                last_section_content = idx;
+                continue;
+            }
+            in_target_entry = false;
+        }
+        if ind <= ci {
+            if let Some((k, _)) = split_yaml_key_val(line.trim()) {
+                if k == entry && entry_start.is_none() {
+                    entry_start = Some(idx);
+                    entry_last_content = idx;
+                    in_target_entry = true;
+                } else {
+                    has_other_entries = true;
+                }
+            }
+        }
+        last_section_content = idx;
+    }
+
+    Some(YamlMapSection {
+        header_idx: h_idx,
+        header_comment,
+        inline_flow_nonempty,
+        child_indent: child_indent.unwrap_or(2),
+        insert_at: last_section_content + 1,
+        entry_span: entry_start.map(|s| s..entry_last_content + 1),
+        has_other_entries,
+    })
+}
+
+fn has_yaml_map_entry(raw: &str, section: &str, entry: &str) -> bool {
+    let lines: Vec<String> = strip_bom(raw).lines().map(str::to_string).collect();
+    inspect_yaml_map_section(&lines, section, entry).is_some_and(|s| s.entry_span.is_some())
+}
+
+fn format_yaml_block(child_indent: usize, entry: &str, command: &Path, args: &[String]) -> [String; 3] {
+    let pad = " ".repeat(child_indent);
+    let sub_pad = " ".repeat(child_indent + 2);
+    let args_str = args
+        .iter()
+        .map(|a| yaml_single_quote(a))
+        .collect::<Vec<_>>()
+        .join(", ");
+    [
+        format!("{pad}{entry}:"),
+        format!("{sub_pad}command: {}", yaml_single_quote(&command.to_string_lossy())),
+        format!("{sub_pad}args: [{args_str}]"),
+    ]
+}
+
+fn write_yaml_lines(path: &Path, lines: &[String]) -> Result<(), String> {
+    let mut final_txt = lines.join("\n");
+    if !final_txt.is_empty() {
+        final_txt.push('\n');
+    }
+    atomic_write_text(path, &final_txt)
+}
+
+fn upsert_yaml_map_entry(
+    path: &Path,
+    section: &str,
+    entry: &str,
+    command: &Path,
+    args: &[String],
+) -> Result<bool, String> {
+    let existing = if path.is_file() {
+        fs::read_to_string(path).map_err(|e| format!("read error: {e}"))?
+    } else {
+        String::new()
+    };
+    let mut lines: Vec<String> = strip_bom(&existing).lines().map(str::to_string).collect();
+    let inspected = inspect_yaml_map_section(&lines, section, entry);
+
+    if let Some(sec) = inspected {
+        if sec.inline_flow_nonempty {
+            return Err(format!(
+                "unsupported non-empty inline YAML mapping under `{section}:` (expand to block YAML first)"
+            ));
+        }
+        let block = format_yaml_block(sec.child_indent, entry, command, args);
+        let comment_suffix = sec
+            .header_comment
+            .as_deref()
+            .map(|c| format!(" {c}"))
+            .unwrap_or_default();
+        lines[sec.header_idx] = format!("{section}:{comment_suffix}");
+        if let Some(span) = sec.entry_span {
+            lines.splice(span, block);
+        } else {
+            lines.splice(sec.insert_at..sec.insert_at, block);
+        }
+    } else {
+        while lines.last().is_some_and(|l| l.trim().is_empty()) {
+            lines.pop();
+        }
+        if !lines.is_empty() {
+            lines.push(String::new());
+        }
+        lines.push(format!("{section}:"));
+        lines.extend(format_yaml_block(2, entry, command, args));
+    }
+
+    let backed_up = ensure_backup(path)?;
+    write_yaml_lines(path, &lines)?;
+    Ok(backed_up)
+}
+
+fn remove_yaml_map_entry(path: &Path, section: &str, entry: &str) -> Result<bool, String> {
+    if !path.is_file() {
+        return Ok(false);
+    }
+    let raw = fs::read_to_string(path).map_err(|e| format!("read error: {e}"))?;
+    let mut lines: Vec<String> = strip_bom(&raw).lines().map(str::to_string).collect();
+    let Some(sec) = inspect_yaml_map_section(&lines, section, entry) else {
+        return Ok(false);
+    };
+    let Some(span) = sec.entry_span else {
+        return Ok(false);
+    };
+    lines.drain(span);
+    if !sec.has_other_entries {
+        let comment_suffix = sec
+            .header_comment
+            .as_deref()
+            .map(|c| format!(" {c}"))
+            .unwrap_or_default();
+        lines[sec.header_idx] = format!("{section}: {{}}{comment_suffix}");
+    }
+    let _ = ensure_backup(path)?;
+    write_yaml_lines(path, &lines)?;
+    Ok(true)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CodexSection {
     Root,
@@ -2323,7 +2687,8 @@ mod tests {
             HomePaths {
                 user_profile: up,
                 appdata: app,
-                local_appdata: loc,
+                local_appdata: loc.clone(),
+                hermes_home: loc.join("hermes"),
             },
         )
     }
@@ -2863,5 +3228,124 @@ mod tests {
         assert!(!is_hook_disabled_str(" 0 "));
         assert!(is_hook_disabled_str("1"));
         assert!(is_hook_disabled_str("true"));
+    }
+
+    #[test]
+    fn grok_and_hermes_install_uninstall_preserves_siblings_and_edge_cases() {
+        let (base, homes) = temp_homes("grok_hermes_edge");
+        let exe = std::env::current_exe().unwrap();
+
+        // 1. Grok (~/.grok/config.toml + ~/.grok/AGENTS.md)
+        let grok_dir = homes.user_profile.join(".grok");
+        fs::create_dir_all(&grok_dir).unwrap();
+        let grok_cfg = grok_dir.join("config.toml");
+        let orig_grok = "# grok user comment\n[mcp_servers.other]\ncommand = \"o.exe\"\n";
+        fs::write(&grok_cfg, orig_grok).unwrap();
+        let grok_rules = grok_dir.join("AGENTS.md");
+        let orig_grok_rules = "# My Grok Global Rules\nKeep concise.\n";
+        fs::write(&grok_rules, orig_grok_rules).unwrap();
+
+        // 2. Hermes with siblings before & after `fastsh:`, comment above sibling,
+        // nested `env:` + blank line inside `fastsh:`, another `tools:\n  fastsh:` section,
+        // and trailing `model:` section below `mcp_servers:`.
+        fs::create_dir_all(&homes.hermes_home).unwrap();
+        let hermes_cfg = homes.hermes_home.join("config.yaml");
+        let initial_hermes = "\
+# hermes top comment
+mcp_servers: # keep header comment
+  github:
+    command: npx
+  fastsh:
+    command: old_fastsh.exe
+    args:
+      - mcp
+
+    env:
+      KEEP_SCOPE_CHECK: '1'
+  # local fs server
+  filesystem:
+    command: npx
+    args: ['-y', '@modelcontextprotocol/server-filesystem']
+
+tools:
+  fastsh:
+    enabled: true
+
+model:
+  default: x
+";
+        fs::write(&hermes_cfg, initial_hermes).unwrap();
+        let hermes_soul = homes.hermes_home.join("SOUL.md");
+        let orig_soul = "Be direct and technical.\n";
+        fs::write(&hermes_soul, orig_soul).unwrap();
+
+        let out1 = run_install_with_opts(&homes, &exe, false, None, true, false).unwrap();
+        assert!(out1.contains("Grok") && out1.contains("Hermes"), "out1: {out1}");
+        assert!(out1.contains("AGENTS.md") && out1.contains("SOUL.md"), "out1: {out1}");
+
+        let grok_after_install = fs::read_to_string(&grok_cfg).unwrap();
+        assert!(grok_after_install.contains("[mcp_servers.fastsh]"));
+        assert!(grok_after_install.contains("[mcp_servers.other]"));
+        assert!(grok_after_install.contains("# grok user comment"));
+        assert!(fs::read_to_string(&grok_rules).unwrap().contains(RULE_BLOCK_START));
+        assert!(fs::read_to_string(&hermes_soul).unwrap().contains(RULE_BLOCK_START));
+
+        let hermes_after_install = fs::read_to_string(&hermes_cfg).unwrap();
+        assert!(has_yaml_map_entry(&hermes_after_install, "mcp_servers", "fastsh"));
+        assert!(hermes_after_install.contains("mcp_servers: # keep header comment"));
+        assert!(hermes_after_install.contains("github:\n    command: npx"));
+        assert!(hermes_after_install.contains("# local fs server\n  filesystem:"));
+        assert!(hermes_after_install.contains("tools:\n  fastsh:\n    enabled: true"));
+        assert!(hermes_after_install.contains("model:\n  default: x"));
+        assert!(!hermes_after_install.contains("old_fastsh.exe"));
+        assert!(!hermes_after_install.contains("KEEP_SCOPE_CHECK"));
+
+        // Reinstall twice is byte-for-byte idempotent on Hermes YAML
+        run_install_with_opts(&homes, &exe, false, None, true, false).unwrap();
+        assert_eq!(fs::read_to_string(&hermes_cfg).unwrap(), hermes_after_install);
+
+        // Uninstall removes ONLY `fastsh` + marked rule blocks; siblings, comments, tools.fastsh, and model survive
+        run_uninstall_with_paths(&homes, false).unwrap();
+        let grok_after_uninstall = fs::read_to_string(&grok_cfg).unwrap();
+        assert!(!grok_after_uninstall.contains("[mcp_servers.fastsh]"));
+        assert!(grok_after_uninstall.contains("[mcp_servers.other]"));
+        assert_eq!(fs::read_to_string(&grok_rules).unwrap(), orig_grok_rules);
+        assert_eq!(fs::read_to_string(&hermes_soul).unwrap(), orig_soul);
+
+        let hermes_after_uninstall = fs::read_to_string(&hermes_cfg).unwrap();
+        assert!(!has_yaml_map_entry(&hermes_after_uninstall, "mcp_servers", "fastsh"));
+        assert!(hermes_after_uninstall.contains("github:\n    command: npx"));
+        assert!(hermes_after_uninstall.contains("# local fs server\n  filesystem:"));
+        assert!(hermes_after_uninstall.contains("tools:\n  fastsh:\n    enabled: true"));
+        assert!(hermes_after_uninstall.contains("model:\n  default: x"));
+
+        // 3. Empty `mcp_servers: {} # keep` + trailing section -> expand -> remove restores `{}`
+        let empty_map_cfg = homes.hermes_home.join("empty_map.yaml");
+        let empty_src = "mcp_servers: {} # keep\n\nmodel:\n  default: x\n";
+        fs::write(&empty_map_cfg, empty_src).unwrap();
+        upsert_yaml_map_entry(&empty_map_cfg, "mcp_servers", "fastsh", &exe, &["mcp".into()]).unwrap();
+        let empty_installed = fs::read_to_string(&empty_map_cfg).unwrap();
+        assert!(empty_installed.contains("mcp_servers: # keep\n  fastsh:\n"));
+        assert!(empty_installed.contains("model:\n  default: x"));
+        assert!(remove_yaml_map_entry(&empty_map_cfg, "mcp_servers", "fastsh").unwrap());
+        assert_eq!(fs::read_to_string(&empty_map_cfg).unwrap(), empty_src);
+
+        // 4. 4-space child indentation matches existing siblings cleanly
+        let four_space_cfg = homes.hermes_home.join("four_space.yaml");
+        fs::write(&four_space_cfg, "mcp_servers:\n    github:\n        command: npx\n\nmodel:\n    default: x\n").unwrap();
+        upsert_yaml_map_entry(&four_space_cfg, "mcp_servers", "fastsh", &exe, &["mcp".into()]).unwrap();
+        let four_txt = fs::read_to_string(&four_space_cfg).unwrap();
+        assert!(four_txt.contains("    github:\n        command: npx\n    fastsh:\n      command:"), "four_txt:\n{four_txt}");
+        assert!(four_txt.contains("model:\n    default: x"));
+
+        // 5. Non-empty inline flow mapping fails loudly without modifying or backing up file
+        let flow_cfg = homes.hermes_home.join("flow.yaml");
+        let flow_src = "mcp_servers: { github: { command: npx } }\n";
+        fs::write(&flow_cfg, flow_src).unwrap();
+        let flow_res = upsert_yaml_map_entry(&flow_cfg, "mcp_servers", "fastsh", &exe, &["mcp".into()]);
+        assert!(flow_res.is_err());
+        assert_eq!(fs::read_to_string(&flow_cfg).unwrap(), flow_src);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
