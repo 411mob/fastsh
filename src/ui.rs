@@ -311,9 +311,13 @@ fn render_ui_html(token: &str, locales_dir: &Path) -> String {
     let packs = load_custom_locales_from_dir(locales_dir);
     let raw_json = serde_json::to_string(&packs).unwrap_or_else(|_| "[]".to_string());
     let safe_json = escape_json_for_inline_script(&raw_json);
+    let savings_raw = serde_json::to_string(&metrics::DEFAULT_SAVINGS_CONFIG)
+        .unwrap_or_else(|_| "null".to_string());
+    let safe_savings = escape_json_for_inline_script(&savings_raw);
     UI_HTML_TEMPLATE
         .replace("__FASTSH_CSRF_TOKEN__", token)
         .replace("__FASTSH_CUSTOM_LOCALES__", &safe_json)
+        .replace("__FASTSH_SAVINGS_CONFIG__", &safe_savings)
 }
 
 pub fn start_ui_server_background(
@@ -431,19 +435,14 @@ extern "system" {
     fn ShowWindow(h_wnd: *mut core::ffi::c_void, n_cmd_show: i32) -> i32;
 }
 
+#[cfg(test)]
 fn is_double_click_ui_disabled_val(v: &str) -> bool {
-    matches!(
-        v.trim().to_ascii_lowercase().as_str(),
-        "1" | "true" | "yes" | "on"
-    )
+    install::env_flag_str_enabled(v)
 }
 
 #[cfg(windows)]
 pub fn launched_by_explorer_double_click() -> bool {
-    if std::env::var("FASTSH_NO_DOUBLE_CLICK_UI")
-        .ok()
-        .is_some_and(|v| is_double_click_ui_disabled_val(&v))
-    {
+    if install::env_flag_enabled("FASTSH_NO_DOUBLE_CLICK_UI") {
         return false;
     }
     let mut pids = [0u32; 4];
@@ -1075,6 +1074,12 @@ mod tests {
         let val: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(val["total_ledger_events"], 0);
         assert_eq!(val["buckets"].as_array().unwrap().len(), 24);
+        assert_eq!(val["savings_config"]["preset"], "gemini");
+        assert!(val["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["id"] == "antigravity" && a["default_preset"] == "gemini"));
 
         srv.stop_and_join();
         let _ = fs::remove_file(&tmp);
@@ -1316,13 +1321,20 @@ mod tests {
         assert!(!rendered.contains("unknown.injected.key"));
         assert!(!rendered.contains("arbitraryPayload"));
         assert!(!rendered.contains("should_not_appear"));
+        assert!(!rendered.contains("__FASTSH_SAVINGS_CONFIG__"));
+        assert!(rendered.contains("\"bytes_per_token\":3.8"));
 
-        // Verify ui.html P1 fixes
+        // Verify ui.html P1 fixes & Wave 2 compression invariants
         assert!(!UI_HTML_TEMPLATE.contains("drawShareCard"));
         assert!(UI_HTML_TEMPLATE.contains("if ($(\"shareModal\").classList.contains(\"open\")) renderShareCard();"));
         assert!(UI_HTML_TEMPLATE.contains("traceIdBase(ev)"));
         assert!(UI_HTML_TEMPLATE.contains("if (!document.hidden && !st.pollingPaused) refresh(false);"));
         assert!(UI_HTML_TEMPLATE.contains("clientLabel(st.client)"));
+        assert!(UI_HTML_TEMPLATE.contains("formatAlertText(a)"));
+        assert!(UI_HTML_TEMPLATE.contains("alert.failureLoop.title"));
+        assert!(UI_HTML_TEMPLATE.contains("snap?.agents"));
+        assert!(!UI_HTML_TEMPLATE.contains("\"claude-desktop\": \"Claude Desktop\""));
+        assert!(!UI_HTML_TEMPLATE.contains("if (cid === \"antigravity\") return \"gemini\""));
 
         // Verify FASTSH_NO_DOUBLE_CLICK_UI semantics
         assert!(!is_double_click_ui_disabled_val(""));

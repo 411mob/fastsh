@@ -1219,6 +1219,16 @@
       "alert.countMany": "{n} alerts",
       "alert.tabWithCount": "Alerts ({n})",
       "alert.allClear": "All clear — no host blindspots, spill risks, or failing loops detected.",
+      "alert.failureLoop.title": "Repeat failure loop ({streak}x in 5m)",
+      "alert.failureLoop.detail": "{client} failed {total}x running `{verbs}` in {project} (sig {sig}).",
+      "alert.hostSpillAgy.title": "Antigravity >10 KB spill risk ({count}x)",
+      "alert.hostSpillAgy.detail": "Output exceeded 10,000 B (up to {max}). Use `run_batch` (8.8 KB cap) or `--query`/`--lines` to avoid host file spills.",
+      "alert.hostSpillOther.title": "Large >10 KB payloads ({count}x)",
+      "alert.hostSpillOther.detail": "Payloads over 10,000 B can trigger host context spills. Pass tighter `max_output_bytes` or `fetch --query`.",
+      "alert.externalDrag.title": "High external process ratio ({pct}%)",
+      "alert.externalDrag.detail": "{external} external spawns (heaviest: `{topOp}`). Swap simple searches/reads to built-ins (`rg`, `fd`, `awk`, `jq`, `slice`) where possible.",
+      "alert.configuredIdle.title": "{name} configured — awaiting first call",
+      "alert.configuredIdle.detail": "MCP config detected, zero calls recorded yet. Reload MCP or restart that client if you expected live traffic.",
       "cold.kicker": "Telemetry Ledger Empty",
       "cold.title": "fastsh · standing by",
       "cold.sub": "No runs recorded yet. Connect an AI host or run a 1-second self-diagnostic to verify native built-ins and telemetry capture.",
@@ -1365,6 +1375,16 @@
       "alert.countMany": "アラート {n} 件",
       "alert.tabWithCount": "アラート ({n})",
       "alert.allClear": "問題なし — ホスト未検出・出力超過・失敗ループは検出されていません。",
+      "alert.failureLoop.title": "連続失敗ループ (5分間に {streak} 回)",
+      "alert.failureLoop.detail": "{client} が {project} で `{verbs}` を {total} 回失敗しました (sig {sig})。",
+      "alert.hostSpillAgy.title": "Antigravity 10 KB 超スピル警告 ({count} 件)",
+      "alert.hostSpillAgy.detail": "出力が 10,000 B を超過しました (最大 {max})。`run_batch` (8.8 KB 上限) または `--query`/`--lines` で回避してください。",
+      "alert.hostSpillOther.title": "10 KB 超の大型ペイロード ({count} 件)",
+      "alert.hostSpillOther.detail": "10,000 B 超の出力はホスト側のファイル退避を招く可能性があります。`max_output_bytes` や `fetch --query` で絞ってください。",
+      "alert.externalDrag.title": "外部プロセス比率が高い ({pct}%)",
+      "alert.externalDrag.detail": "外部プロセスを {external} 回起動 (最重: `{topOp}`)。単純な検索・読取はビルトイン (`rg`, `fd`, `awk`, `jq`, `slice`) への切替を検討してください。",
+      "alert.configuredIdle.title": "{name} 設定済み — 初回呼び出し待機中",
+      "alert.configuredIdle.detail": "MCP 設定は検出済みですが実行記録がまだありません。通信が見られない場合はクライアントを再起動するか MCP を再読込してください。",
       "cold.kicker": "集計データなし",
       "cold.title": "fastsh · 待機中",
       "cold.sub": "まだ実行履歴がありません。AI ホストを接続するか、1秒セルフ診断を実行してビルトイン動作と集計を確認してください。",
@@ -1505,6 +1525,16 @@
       "alert.countMany": "{n} 条告警",
       "alert.tabWithCount": "告警 ({n})",
       "alert.allClear": "一切正常 — 未检测到主机盲区、输出溢出风险或失败循环。",
+      "alert.failureLoop.title": "重复失败循环 (5 分钟内 {streak} 次)",
+      "alert.failureLoop.detail": "{client} 在 {project} 执行 `{verbs}` 已失败 {total} 次 (sig {sig})。",
+      "alert.hostSpillAgy.title": "Antigravity >10 KB 溢出风险 ({count} 次)",
+      "alert.hostSpillAgy.detail": "输出超过 10,000 B (最大 {max})。请使用 `run_batch` (8.8 KB 上限) 或 `--query`/`--lines` 避免宿主文件溢出。",
+      "alert.hostSpillOther.title": "超过 10 KB 的大体积输出 ({count} 次)",
+      "alert.hostSpillOther.detail": "超过 10,000 B 的负载可能触发宿主上下文溢出。请收紧 `max_output_bytes` 或使用 `fetch --query`。",
+      "alert.externalDrag.title": "外部进程占比较高 ({pct}%)",
+      "alert.externalDrag.detail": "共 {external} 次外部进程调用 (最慢: `{topOp}`)。建议将简单搜索/读取替换为内置命令 (`rg`, `fd`, `awk`, `jq`, `slice`)。",
+      "alert.configuredIdle.title": "{name} 已配置 — 等待首次调用",
+      "alert.configuredIdle.detail": "已检测到 MCP 配置但尚无调用记录。若预期已有流量，请重载 MCP 或重启该客户端。",
       "cold.kicker": "暂无统计记录",
       "cold.title": "fastsh · 待命中",
       "cold.sub": "尚无运行记录。请连接 AI 助手或运行 1 秒自检以验证内置命令和本地统计。",
@@ -1766,7 +1796,9 @@
     }
   }
 
-  const PRESETS = [
+  const SERVER_SAVINGS = __FASTSH_SAVINGS_CONFIG__;
+
+  let PRESETS = [
     { id: "gemini",  label: "Gemini",  rate: 1.25 },
     { id: "claude",  label: "Claude",  rate: 3.00 },
     { id: "chatgpt", label: "ChatGPT", rate: 2.50 }
@@ -1780,6 +1812,20 @@
     bpt: 3.8,
     turnKTok: 10
   };
+
+  function applySavingsConfig(sc) {
+    if (!sc || typeof sc !== "object") return;
+    if (Array.isArray(sc.presets) && sc.presets.length > 0) {
+      PRESETS = sc.presets.map(p => ({ id: p.id, label: p.label, rate: Number(p.rate) }));
+    }
+    if (typeof sc.preset === "string" && sc.preset) DEFAULTS.preset = sc.preset;
+    if (Number.isFinite(Number(sc.rate_per_m))) DEFAULTS.customRate = Number(sc.rate_per_m);
+    if (Number.isFinite(Number(sc.spawn_ms))) DEFAULTS.spawnMs = Number(sc.spawn_ms);
+    if (Number.isFinite(Number(sc.turn_s))) DEFAULTS.turnS = Number(sc.turn_s);
+    if (Number.isFinite(Number(sc.bytes_per_token))) DEFAULTS.bpt = Number(sc.bytes_per_token);
+    if (Number.isFinite(Number(sc.turn_k_tokens))) DEFAULTS.turnKTok = Number(sc.turn_k_tokens);
+  }
+  applySavingsConfig(SERVER_SAVINGS);
 
   function lsGet(key, fallback) {
     try {
@@ -1814,11 +1860,10 @@
   }
 
   function inferHostPreset(snap) {
+    const agents = Array.isArray(snap?.agents) ? snap.agents : [];
     const mapClient = cid => {
-      if (cid === "antigravity") return "gemini";
-      if (cid === "claude-code" || cid === "claude-desktop") return "claude";
-      if (cid === "codex") return "chatgpt";
-      return null;
+      const a = agents.find(x => x.id === cid);
+      return normalizePresetId(a?.default_preset) || null;
     };
     if (st.client) {
       const mapped = mapClient(st.client);
@@ -1829,6 +1874,8 @@
     if (active) return mapClient(active.id);
     const configured = clients.find(c => c.configured && mapClient(c.id));
     if (configured) return mapClient(configured.id);
+    const configuredAgent = agents.find(a => a.configured && normalizePresetId(a.default_preset));
+    if (configuredAgent) return normalizePresetId(configuredAgent.default_preset);
     return DEFAULTS.preset;
   }
 
@@ -2101,7 +2148,7 @@
       const hasWarn = alerts.some(a => a.severity === "warn");
       const dot = $("alertRibbonDot");
       dot.className = "dot " + (hasErr ? "dot-err" : hasWarn ? "dot-warn" : "dot-muted");
-      const top = alerts[0];
+      const top = formatAlertText(alerts[0]);
       const prefix = alerts.length === 1 ? tr("alert.countOne") : tr("alert.countMany", { n: alerts.length });
       $("alertRibbonText").innerHTML = `<strong>${esc(prefix)}</strong> · ${esc(top.title)}`;
       ribbon.classList.add("open");
@@ -2314,23 +2361,65 @@
   ]);
 
   function clientLabel(id) {
-    const map = {
-      "antigravity": "Antigravity",
-      "claude-code": "Claude Code",
-      "claude-desktop": "Claude Desktop",
-      "cursor": "Cursor",
-      "windsurf": "Windsurf",
-      "codex": "Codex CLI",
-      "zcode": "ZCode",
-      "dsh": "DSH",
-      "grok": "Grok",
-      "hermes": "Hermes",
-      "opencode": "OpenCode",
-      "muse": "Muse",
-      "pi": "Pi",
-      "cli": "CLI"
-    };
-    return map[id] || tr("client.other");
+    if (id === "cli") return "CLI";
+    const agents = st.snap?.agents;
+    if (Array.isArray(agents)) {
+      const a = agents.find(x => x.id === id);
+      if (a && a.name) return a.name;
+    }
+    const byClient = st.snap?.by_client;
+    if (Array.isArray(byClient)) {
+      const c = byClient.find(x => x.id === id);
+      if (c && c.name && id !== "other") return c.name;
+    }
+    return tr("client.other");
+  }
+
+  function formatAlertText(a) {
+    const p = (a && a.params && typeof a.params === "object") ? a.params : {};
+    const kind = a?.kind;
+    if (kind === "failure_loop" && p.streak != null) {
+      return {
+        title: tr("alert.failureLoop.title", { streak: p.streak }),
+        detail: tr("alert.failureLoop.detail", {
+          client: clientLabel(p.client || a.client || "other"),
+          total: p.total ?? p.streak,
+          verbs: p.verbs || "command",
+          project: p.project || a.project || "",
+          sig: p.sig || ""
+        })
+      };
+    }
+    if (kind === "host_spill_risk" && p.count != null) {
+      if (p.antigravity === true || a.client === "antigravity") {
+        return {
+          title: tr("alert.hostSpillAgy.title", { count: p.count }),
+          detail: tr("alert.hostSpillAgy.detail", {
+            max: p.max_bytes != null ? fmtBytes(p.max_bytes) : (p.max_fmt || "")
+          })
+        };
+      }
+      return {
+        title: tr("alert.hostSpillOther.title", { count: p.count }),
+        detail: tr("alert.hostSpillOther.detail")
+      };
+    }
+    if (kind === "external_drag" && p.pct != null) {
+      return {
+        title: tr("alert.externalDrag.title", { pct: p.pct }),
+        detail: tr("alert.externalDrag.detail", {
+          external: fmtInt(p.external ?? 0),
+          topOp: p.top_op || "external tools"
+        })
+      };
+    }
+    if (kind === "configured_idle" && (p.name || a.client)) {
+      return {
+        title: tr("alert.configuredIdle.title", { name: p.name || clientLabel(a.client) }),
+        detail: tr("alert.configuredIdle.detail")
+      };
+    }
+    return { title: a?.title || "", detail: a?.detail || "" };
   }
 
   function classifyTraceEvent(ev) {
@@ -2474,13 +2563,14 @@
 
     $("tabAlerts").innerHTML = `<div class="alert-list">${alerts.map(a => {
       const cls = a.severity === "error" ? "dot-err" : a.severity === "warn" ? "dot-warn" : "dot-muted";
-      const meta = [a.client, a.project, a.kind].filter(Boolean).join(" · ");
+      const msg = formatAlertText(a);
+      const meta = [a.client ? clientLabel(a.client) : "", a.project, a.kind].filter(Boolean).join(" · ");
       return `
         <div class="alert-item">
           <span class="dot ${cls}"></span>
           <div>
-            <div class="alert-title">${esc(a.title)}</div>
-            <div class="alert-detail">${esc(a.detail)}</div>
+            <div class="alert-title">${esc(msg.title)}</div>
+            <div class="alert-detail">${esc(msg.detail)}</div>
             ${meta ? `<div class="alert-meta">${esc(meta)}</div>` : ""}
           </div>
         </div>
@@ -2831,6 +2921,15 @@
   function renderAll() {
     const snap = st.snap;
     if (!snap) return;
+
+    if (snap.savings_config) {
+      applySavingsConfig(snap.savings_config);
+      if (lsGet("fastsh_custom_rate", "") === "") st.customRate = DEFAULTS.customRate;
+      if (lsGet("fastsh_spawn_ms", "") === "") st.spawnMs = DEFAULTS.spawnMs;
+      if (lsGet("fastsh_turn_s", "") === "") st.turnS = DEFAULTS.turnS;
+      if (lsGet("fastsh_bpt", "") === "") st.bpt = DEFAULTS.bpt;
+      if (lsGet("fastsh_turn_ktok", "") === "") st.turnKTok = DEFAULTS.turnKTok;
+    }
 
     renderFilterAndAlerts(snap);
 

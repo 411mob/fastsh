@@ -5,6 +5,21 @@ use std::time::Instant;
 
 use serde_json::{json, Map, Value};
 
+use crate::agents::{
+    AgentHookKind, ConfigKindSpec, DetectMode, HomeBase, JsonServerShape, RuleFormat, AGENTS,
+};
+
+pub(crate) fn env_flag_str_enabled(v: &str) -> bool {
+    let t = v.trim().to_ascii_lowercase();
+    !t.is_empty() && !matches!(t.as_str(), "0" | "false" | "no" | "off")
+}
+
+pub(crate) fn env_flag_enabled(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .is_some_and(|v| env_flag_str_enabled(&v))
+}
+
 fn atomic_write_text(path: &Path, content: &str) -> Result<(), String> {
     crate::atomic_fs::write_atomic_safe(path, content.as_bytes(), None, false)
         .map(|_| ())
@@ -86,30 +101,25 @@ impl HomePaths {
             pi_agent_home,
         })
     }
-}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum JsonServerShape {
-    /// `{ "command": "<exe>", "args": [...] }` (Antigravity, Claude, Cursor, Windsurf).
-    Standard,
-    /// `{ "type": "stdio", "command": "<exe>", "args": [...], "enabled": true }` (ZCode, Muse).
-    TypedStdio,
-    /// `{ "type": "local", "command": ["<exe>", ...args] }` (OpenCode `Mcp.LocalConfigEncoded`).
-    LocalArgv,
-}
+    fn resolve_base(&self, base: HomeBase) -> &Path {
+        match base {
+            HomeBase::UserProfile => &self.user_profile,
+            HomeBase::AppData => &self.appdata,
+            HomeBase::LocalAppData => &self.local_appdata,
+            HomeBase::XdgConfig => &self.xdg_config,
+            HomeBase::HermesHome => &self.hermes_home,
+            HomeBase::PiAgentHome => &self.pi_agent_home,
+        }
+    }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ConfigKind {
-    JsonServers {
-        path: &'static [&'static str],
-        shape: JsonServerShape,
-        ensure_schema_version: Option<u64>,
-    },
-    TomlServers,
-    DshCordisYaml,
-    YamlMapServers {
-        section: &'static str,
-    },
+    fn join_rel(&self, base: HomeBase, segs: &[&str]) -> PathBuf {
+        let mut p = self.resolve_base(base).to_path_buf();
+        for seg in segs {
+            p.push(seg);
+        }
+        p
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -117,229 +127,123 @@ struct AgentTarget {
     id: &'static str,
     canonical_name: &'static str,
     name: &'static str,
+    default_preset: Option<&'static str>,
     config_path: PathBuf,
     detected: bool,
-    kind: ConfigKind,
+    kind: ConfigKindSpec,
+}
+
+fn resolve_config_file(dir: &Path, file_name: &str, preferred_alt: Option<&str>) -> PathBuf {
+    if let Some(alt) = preferred_alt {
+        let alt_path = dir.join(alt);
+        if alt_path.is_file() {
+            return alt_path;
+        }
+    }
+    dir.join(file_name)
 }
 
 fn detect_targets(homes: &HomePaths) -> Vec<AgentTarget> {
     let mut targets = Vec::new();
-    const MCP_SERVERS_PATH: &[&str] = &["mcpServers"];
-    const MCP_NESTED_SERVERS_PATH: &[&str] = &["mcp", "servers"];
 
-    // 1. Antigravity (supports both App ~/.gemini/config/mcp_config.json and IDE ~/.gemini/antigravity/mcp_config.json)
-    let agy_cfg_dir = homes.user_profile.join(".gemini").join("config");
-    let agy_cfg_file = agy_cfg_dir.join("mcp_config.json");
-    let agy_ide_dir = homes.user_profile.join(".gemini").join("antigravity");
-    let agy_ide_file = agy_ide_dir.join("mcp_config.json");
-    let agy_kind = ConfigKind::JsonServers {
-        path: MCP_SERVERS_PATH,
-        shape: JsonServerShape::Standard,
-        ensure_schema_version: None,
-    };
+    for spec in AGENTS {
+        let cfg = &spec.config;
+        match cfg.detect_mode {
+            DetectMode::AntigravityDual => {
+                // Supports both App (~/.gemini/config/mcp_config.json) and IDE (~/.gemini/antigravity/mcp_config.json)
+                let agy_cfg_dir = homes.join_rel(cfg.base, cfg.rel_dir);
+                let agy_cfg_file = agy_cfg_dir.join(cfg.file_name);
+                let agy_ide_dir = homes.user_profile.join(".gemini").join("antigravity");
+                let agy_ide_file = agy_ide_dir.join(cfg.file_name);
 
-    if agy_cfg_file.is_file() || (agy_cfg_dir.is_dir() && !agy_ide_dir.is_dir()) {
-        targets.push(AgentTarget {
-            id: "antigravity",
-            canonical_name: "Antigravity",
-            name: "Antigravity",
-            config_path: agy_cfg_file,
-            detected: true,
-            kind: agy_kind,
-        });
-        if agy_ide_file.is_file() {
-            targets.push(AgentTarget {
-                id: "antigravity",
-                canonical_name: "Antigravity",
-                name: "Antigravity IDE",
-                config_path: agy_ide_file,
-                detected: true,
-                kind: agy_kind,
-            });
-        }
-    } else {
-        targets.push(AgentTarget {
-            id: "antigravity",
-            canonical_name: "Antigravity",
-            name: "Antigravity",
-            config_path: agy_ide_file.clone(),
-            detected: agy_ide_file.is_file() || agy_ide_dir.is_dir(),
-            kind: agy_kind,
-        });
-    }
-
-    // 2. Claude Code (%USERPROFILE%\.claude.json — file-only detection)
-    let claude_code = homes.user_profile.join(".claude.json");
-    targets.push(AgentTarget {
-        id: "claude-code",
-        canonical_name: "Claude Code",
-        name: "Claude Code",
-        detected: claude_code.is_file(),
-        config_path: claude_code,
-        kind: agy_kind,
-    });
-
-    // 3. Claude Desktop (%APPDATA%\Claude\claude_desktop_config.json)
-    let claude_desktop_dir = homes.appdata.join("Claude");
-    let claude_desktop = claude_desktop_dir.join("claude_desktop_config.json");
-    targets.push(AgentTarget {
-        id: "claude-desktop",
-        canonical_name: "Claude Desktop",
-        name: "Claude Desktop",
-        detected: claude_desktop.is_file() || claude_desktop_dir.is_dir(),
-        config_path: claude_desktop,
-        kind: agy_kind,
-    });
-
-    // 4. Cursor (%USERPROFILE%\.cursor\mcp.json)
-    let cursor_dir = homes.user_profile.join(".cursor");
-    let cursor_cfg = cursor_dir.join("mcp.json");
-    targets.push(AgentTarget {
-        id: "cursor",
-        canonical_name: "Cursor",
-        name: "Cursor",
-        detected: cursor_cfg.is_file() || cursor_dir.is_dir(),
-        config_path: cursor_cfg,
-        kind: agy_kind,
-    });
-
-    // 5. Windsurf (%USERPROFILE%\.codeium\windsurf\mcp_config.json)
-    let windsurf_dir = homes.user_profile.join(".codeium").join("windsurf");
-    let windsurf_cfg = windsurf_dir.join("mcp_config.json");
-    targets.push(AgentTarget {
-        id: "windsurf",
-        canonical_name: "Windsurf",
-        name: "Windsurf",
-        detected: windsurf_cfg.is_file() || windsurf_dir.is_dir(),
-        config_path: windsurf_cfg,
-        kind: agy_kind,
-    });
-
-    // 6. Codex CLI (%USERPROFILE%\.codex\config.toml)
-    let codex_dir = homes.user_profile.join(".codex");
-    let codex_cfg = codex_dir.join("config.toml");
-    targets.push(AgentTarget {
-        id: "codex",
-        canonical_name: "Codex CLI",
-        name: "Codex CLI",
-        detected: codex_cfg.is_file() || codex_dir.is_dir(),
-        config_path: codex_cfg,
-        kind: ConfigKind::TomlServers,
-    });
-
-    // 7. ZCode (%USERPROFILE%\.zcode\cli\config.json)
-    let zcode_dir = homes.user_profile.join(".zcode");
-    let zcode_cfg = zcode_dir.join("cli").join("config.json");
-    targets.push(AgentTarget {
-        id: "zcode",
-        canonical_name: "ZCode",
-        name: "ZCode",
-        detected: zcode_cfg.is_file() || zcode_dir.is_dir(),
-        config_path: zcode_cfg,
-        kind: ConfigKind::JsonServers {
-            path: MCP_NESTED_SERVERS_PATH,
-            shape: JsonServerShape::TypedStdio,
-            ensure_schema_version: None,
-        },
-    });
-
-    // 8. DSH (%USERPROFILE%\.dsh\profiles\{web,tui,headless}\cordis.patch.yml)
-    let dsh_dir = homes.user_profile.join(".dsh");
-    let dsh_profiles = dsh_dir.join("profiles");
-    let dsh_specs = [("DSH", "web"), ("DSH TUI", "tui"), ("DSH Headless", "headless")];
-    let any_dsh_cfg = dsh_specs
-        .iter()
-        .any(|(_, p)| dsh_profiles.join(p).join("cordis.patch.yml").is_file());
-    for (name, profile) in dsh_specs {
-        let cfg = dsh_profiles.join(profile).join("cordis.patch.yml");
-        let detected = cfg.is_file() || (profile == "web" && dsh_dir.is_dir() && !any_dsh_cfg);
-        if cfg.is_file() || profile == "web" {
-            targets.push(AgentTarget {
-                id: "dsh",
-                canonical_name: "DSH",
-                name,
-                detected,
-                config_path: cfg,
-                kind: ConfigKind::DshCordisYaml,
-            });
+                if agy_cfg_file.is_file() || (agy_cfg_dir.is_dir() && !agy_ide_dir.is_dir()) {
+                    targets.push(AgentTarget {
+                        id: spec.id,
+                        canonical_name: spec.display_name,
+                        name: cfg.label,
+                        default_preset: spec.default_preset,
+                        config_path: agy_cfg_file,
+                        detected: true,
+                        kind: cfg.kind,
+                    });
+                    if agy_ide_file.is_file() {
+                        targets.push(AgentTarget {
+                            id: spec.id,
+                            canonical_name: spec.display_name,
+                            name: "Antigravity IDE",
+                            default_preset: spec.default_preset,
+                            config_path: agy_ide_file,
+                            detected: true,
+                            kind: cfg.kind,
+                        });
+                    }
+                } else {
+                    targets.push(AgentTarget {
+                        id: spec.id,
+                        canonical_name: spec.display_name,
+                        name: cfg.label,
+                        default_preset: spec.default_preset,
+                        config_path: agy_ide_file.clone(),
+                        detected: agy_ide_file.is_file() || agy_ide_dir.is_dir(),
+                        kind: cfg.kind,
+                    });
+                }
+            }
+            DetectMode::DshProfiles => {
+                let dsh_profiles = homes.join_rel(cfg.base, cfg.rel_dir);
+                let dsh_dir = dsh_profiles.parent().unwrap_or(&homes.user_profile);
+                let dsh_specs = [(cfg.label, "web"), ("DSH TUI", "tui"), ("DSH Headless", "headless")];
+                let any_dsh_cfg = dsh_specs
+                    .iter()
+                    .any(|(_, p)| dsh_profiles.join(p).join(cfg.file_name).is_file());
+                for (name, profile) in dsh_specs {
+                    let path = dsh_profiles.join(profile).join(cfg.file_name);
+                    let detected = path.is_file() || (profile == "web" && dsh_dir.is_dir() && !any_dsh_cfg);
+                    if path.is_file() || profile == "web" {
+                        targets.push(AgentTarget {
+                            id: spec.id,
+                            canonical_name: spec.display_name,
+                            name,
+                            default_preset: spec.default_preset,
+                            config_path: path,
+                            detected,
+                            kind: cfg.kind,
+                        });
+                    }
+                }
+            }
+            DetectMode::FileOnly => {
+                let cfg_dir = homes.join_rel(cfg.base, cfg.rel_dir);
+                let cfg_path = resolve_config_file(&cfg_dir, cfg.file_name, cfg.preferred_alt_file_name);
+                targets.push(AgentTarget {
+                    id: spec.id,
+                    canonical_name: spec.display_name,
+                    name: cfg.label,
+                    default_preset: spec.default_preset,
+                    detected: cfg_path.is_file(),
+                    config_path: cfg_path,
+                    kind: cfg.kind,
+                });
+            }
+            DetectMode::FileOrDir => {
+                let cfg_dir = homes.join_rel(cfg.base, cfg.rel_dir);
+                let detect_dir = cfg
+                    .detect_rel_dir
+                    .map(|segs| homes.join_rel(cfg.base, segs))
+                    .unwrap_or_else(|| cfg_dir.clone());
+                let cfg_path = resolve_config_file(&cfg_dir, cfg.file_name, cfg.preferred_alt_file_name);
+                targets.push(AgentTarget {
+                    id: spec.id,
+                    canonical_name: spec.display_name,
+                    name: cfg.label,
+                    default_preset: spec.default_preset,
+                    detected: cfg_path.is_file() || detect_dir.is_dir(),
+                    config_path: cfg_path,
+                    kind: cfg.kind,
+                });
+            }
         }
     }
-
-    // 9. Grok (xAI: %USERPROFILE%\.grok\config.toml, same [mcp_servers.fastsh] TOML layout)
-    let grok_dir = homes.user_profile.join(".grok");
-    let grok_cfg = grok_dir.join("config.toml");
-    targets.push(AgentTarget {
-        id: "grok",
-        canonical_name: "Grok",
-        name: "Grok",
-        detected: grok_cfg.is_file() || grok_dir.is_dir(),
-        config_path: grok_cfg,
-        kind: ConfigKind::TomlServers,
-    });
-
-    // 10. Hermes (Nous Research: <HERMES_HOME>\config.yaml with `mcp_servers:` mapping)
-    let hermes_dir = homes.hermes_home.clone();
-    let hermes_cfg = hermes_dir.join("config.yaml");
-    targets.push(AgentTarget {
-        id: "hermes",
-        canonical_name: "Hermes",
-        name: "Hermes",
-        detected: hermes_cfg.is_file() || hermes_dir.is_dir(),
-        config_path: hermes_cfg,
-        kind: ConfigKind::YamlMapServers {
-            section: "mcp_servers",
-        },
-    });
-
-    // 11. OpenCode ($XDG_CONFIG_HOME/opencode/opencode.json[c] with `mcp.servers` + `local` command array)
-    let opencode_dir = homes.xdg_config.join("opencode");
-    let opencode_jsonc = opencode_dir.join("opencode.jsonc");
-    let opencode_json = opencode_dir.join("opencode.json");
-    let opencode_cfg = if opencode_jsonc.is_file() {
-        opencode_jsonc
-    } else {
-        opencode_json
-    };
-    targets.push(AgentTarget {
-        id: "opencode",
-        canonical_name: "OpenCode",
-        name: "OpenCode",
-        detected: opencode_cfg.is_file() || opencode_dir.is_dir(),
-        config_path: opencode_cfg,
-        kind: ConfigKind::JsonServers {
-            path: MCP_NESTED_SERVERS_PATH,
-            shape: JsonServerShape::LocalArgv,
-            ensure_schema_version: None,
-        },
-    });
-
-    // 12. Muse ($XDG_CONFIG_HOME/muse/settings.json with `schema_version: 1` + `mcpServers` stdio)
-    let muse_dir = homes.xdg_config.join("muse");
-    let muse_cfg = muse_dir.join("settings.json");
-    targets.push(AgentTarget {
-        id: "muse",
-        canonical_name: "Muse",
-        name: "Muse",
-        detected: muse_cfg.is_file() || muse_dir.is_dir(),
-        config_path: muse_cfg,
-        kind: ConfigKind::JsonServers {
-            path: MCP_SERVERS_PATH,
-            shape: JsonServerShape::TypedStdio,
-            ensure_schema_version: Some(1),
-        },
-    });
-
-    // 13. Pi (<agent-dir>\mcp.json, standard `mcpServers`; `<agent-dir>` = PI_CODING_AGENT_DIR or ~/.pi/agent)
-    let pi_dir = &homes.pi_agent_home;
-    let pi_cfg = pi_dir.join("mcp.json");
-    targets.push(AgentTarget {
-        id: "pi",
-        canonical_name: "Pi",
-        name: "Pi",
-        detected: pi_cfg.is_file() || pi_dir.is_dir(),
-        config_path: pi_cfg,
-        kind: agy_kind,
-    });
 
     targets
 }
@@ -389,10 +293,14 @@ const DSH_GUARD_JS: &str = r#"// Managed by fastsh (`fastsh install --with-rules
 export const name = 'fastsh-guard';
 export const inject = ['tools'];
 
+function envFlagEnabled(name) {
+  const v = (process.env[name] ?? '').trim().toLowerCase();
+  return Boolean(v && v !== '0' && v !== 'false' && v !== 'no' && v !== 'off');
+}
+
 export function apply(ctx) {
   ctx.tools.guard((exec) => {
-    const disabled = (process.env.FASTSH_DISABLE_HOOK ?? '').trim().toLowerCase();
-    if (disabled && disabled !== '0' && disabled !== 'false' && disabled !== 'no' && disabled !== 'off') return undefined;
+    if (envFlagEnabled('FASTSH_DISABLE_HOOK')) return undefined;
     const toolName = exec?.name;
     if (toolName !== 'bash' && toolName !== 'powershell' && toolName !== 'pwsh') return undefined;
     if (!ctx.tools.get('mcp__fastsh__run', exec?.agent)) return undefined;
@@ -433,6 +341,11 @@ const ALLOW_TOKENS = [
   "fastsh uninstall",
 ];
 
+function envFlagEnabled(name: string): boolean {
+  const v = (process.env[name] ?? "").trim().toLowerCase();
+  return Boolean(v && v !== "0" && v !== "false" && v !== "no" && v !== "off");
+}
+
 function fastshActive(pi: PiApi): boolean {
   try {
     if (typeof pi.getActiveTools === "function") {
@@ -448,8 +361,7 @@ function fastshActive(pi: PiApi): boolean {
 export default function fastshGuard(pi: PiApi) {
   pi.on("tool_call", (event) => {
     if (!event.toolName || !SHELL_TOOLS.includes(event.toolName)) return;
-    const disabled = (process.env.FASTSH_DISABLE_HOOK ?? "").trim().toLowerCase();
-    if (disabled && disabled !== "0" && disabled !== "false" && disabled !== "no" && disabled !== "off") return;
+    if (envFlagEnabled("FASTSH_DISABLE_HOOK")) return;
     if (!fastshActive(pi)) return;
     const input = event.input ?? {};
     if (input.run_in_background || input.runInBackground) return;
@@ -521,15 +433,13 @@ fn deny_json(host: HookHost) -> String {
     }
 }
 
+#[cfg(test)]
 fn is_hook_disabled_str(v: &str) -> bool {
-    let t = v.trim().to_ascii_lowercase();
-    !t.is_empty() && !matches!(t.as_str(), "0" | "false" | "no" | "off")
+    env_flag_str_enabled(v)
 }
 
 fn is_hook_disabled() -> bool {
-    std::env::var("FASTSH_DISABLE_HOOK")
-        .ok()
-        .is_some_and(|v| is_hook_disabled_str(&v))
+    env_flag_enabled("FASTSH_DISABLE_HOOK")
 }
 
 fn is_hook_host_configured(host: HookHost, homes: &HomePaths) -> bool {
@@ -646,6 +556,7 @@ pub struct AgentStatus {
     pub name: &'static str,
     pub detected: bool,
     pub configured: bool,
+    pub default_preset: Option<&'static str>,
 }
 
 fn is_target_configured(t: &AgentTarget) -> bool {
@@ -656,12 +567,12 @@ fn is_target_configured(t: &AgentTarget) -> bool {
         return false;
     };
     match t.kind {
-        ConfigKind::JsonServers { path, shape, .. } => {
+        ConfigKindSpec::JsonServers { path, shape, .. } => {
             json_servers_has_fastsh(&raw, path, shape)
         }
-        ConfigKind::TomlServers => has_codex_fastsh_section(&raw),
-        ConfigKind::DshCordisYaml => dsh_cordis_has_fastsh(&raw),
-        ConfigKind::YamlMapServers { section } => has_yaml_map_entry(&raw, section, "fastsh"),
+        ConfigKindSpec::TomlServers => has_codex_fastsh_section(&raw),
+        ConfigKindSpec::DshCordisYaml => dsh_cordis_has_fastsh(&raw),
+        ConfigKindSpec::YamlMapServers { section } => has_yaml_map_entry(&raw, section, "fastsh"),
     }
 }
 
@@ -682,6 +593,7 @@ pub fn inspect_agent_status() -> Vec<AgentStatus> {
                 name: t.canonical_name,
                 detected: t.detected,
                 configured,
+                default_preset: t.default_preset,
             });
         }
     }
@@ -689,9 +601,10 @@ pub fn inspect_agent_status() -> Vec<AgentStatus> {
 }
 
 enum RuleTarget {
-    OwnedFile {
+    Standalone {
         path: PathBuf,
         content: &'static str,
+        marker: Option<&'static str>,
         detected: bool,
     },
     MarkedBlock {
@@ -708,70 +621,53 @@ fn is_mcp_ready(targets: &[AgentTarget], id: &str, dry_run: bool) -> bool {
 }
 
 fn detect_rule_targets(homes: &HomePaths, targets: &[AgentTarget], dry_run: bool) -> Vec<RuleTarget> {
-    let gemini_dir = homes.user_profile.join(".gemini");
-    let agy_ide_dir = gemini_dir.join("antigravity");
-    let zcode_dir = homes.user_profile.join(".zcode");
-    let dsh_dir = homes.user_profile.join(".dsh");
-    let grok_dir = homes.user_profile.join(".grok");
-    let hermes_dir = &homes.hermes_home;
-    let opencode_dir = homes.xdg_config.join("opencode");
-
-    let claude_ready = is_mcp_ready(targets, "claude-code", dry_run);
-    let agy_ready = is_mcp_ready(targets, "antigravity", dry_run);
-    let zcode_ready = is_mcp_ready(targets, "zcode", dry_run);
-    let dsh_ready = is_mcp_ready(targets, "dsh", dry_run);
-    let grok_ready = is_mcp_ready(targets, "grok", dry_run);
-    let hermes_ready = is_mcp_ready(targets, "hermes", dry_run);
-    let opencode_ready = is_mcp_ready(targets, "opencode", dry_run);
-    let pi_ready = is_mcp_ready(targets, "pi", dry_run);
-
-    vec![
-        RuleTarget::OwnedFile {
-            path: homes.user_profile.join(".claude").join("rules").join("fastsh.md"),
-            content: AGENT_RULE_CONTENT,
-            detected: claude_ready,
-        },
-        RuleTarget::OwnedFile {
-            path: gemini_dir.join("config").join("rules").join("fastsh.md"),
-            content: AGY_ALWAYS_ON_RULE_CONTENT,
-            detected: agy_ready,
-        },
-        RuleTarget::OwnedFile {
-            path: agy_ide_dir.join("global_workflows").join("fastsh.md"),
-            content: AGENT_RULE_CONTENT,
-            detected: agy_ready && agy_ide_dir.is_dir(),
-        },
-        RuleTarget::MarkedBlock {
-            path: zcode_dir.join("AGENTS.md"),
-            content: AGENT_RULE_CONTENT,
-            detected: zcode_ready,
-        },
-        RuleTarget::MarkedBlock {
-            path: dsh_dir.join("AGENTS.md"),
-            content: MCP_PREFIXED_RULE_CONTENT,
-            detected: dsh_ready,
-        },
-        RuleTarget::MarkedBlock {
-            path: grok_dir.join("AGENTS.md"),
-            content: AGENT_RULE_CONTENT,
-            detected: grok_ready,
-        },
-        RuleTarget::MarkedBlock {
-            path: hermes_dir.join("SOUL.md"),
-            content: AGENT_RULE_CONTENT,
-            detected: hermes_ready,
-        },
-        RuleTarget::MarkedBlock {
-            path: opencode_dir.join("AGENTS.md"),
-            content: AGENT_RULE_CONTENT,
-            detected: opencode_ready,
-        },
-        RuleTarget::MarkedBlock {
-            path: homes.pi_agent_home.join("AGENTS.md"),
-            content: MCP_PREFIXED_RULE_CONTENT,
-            detected: pi_ready,
-        },
-    ]
+    let mut rules = Vec::new();
+    for spec in AGENTS {
+        if spec.rules.is_empty() {
+            continue;
+        }
+        let ready = is_mcp_ready(targets, spec.id, dry_run);
+        for r in spec.rules {
+            let path = homes.join_rel(r.base, r.rel_path);
+            let dir_ok = r
+                .requires_dir
+                .is_none_or(|(base, segs)| homes.join_rel(base, segs).is_dir());
+            let detected = ready && dir_ok;
+            match r.format {
+                RuleFormat::OwnedFile {
+                    always_on_frontmatter,
+                    mcp_prefixed,
+                } => {
+                    let content = if always_on_frontmatter {
+                        AGY_ALWAYS_ON_RULE_CONTENT
+                    } else if mcp_prefixed {
+                        MCP_PREFIXED_RULE_CONTENT
+                    } else {
+                        AGENT_RULE_CONTENT
+                    };
+                    rules.push(RuleTarget::Standalone {
+                        path,
+                        content,
+                        marker: None,
+                        detected,
+                    });
+                }
+                RuleFormat::MarkedBlock { mcp_prefixed } => {
+                    let content = if mcp_prefixed {
+                        MCP_PREFIXED_RULE_CONTENT
+                    } else {
+                        AGENT_RULE_CONTENT
+                    };
+                    rules.push(RuleTarget::MarkedBlock {
+                        path,
+                        content,
+                        detected,
+                    });
+                }
+            }
+        }
+    }
+    rules
 }
 
 enum HookTarget {
@@ -780,59 +676,66 @@ enum HookTarget {
         kind: JsonHookKind,
         detected: bool,
     },
-    DshGuard {
-        cordis_path: PathBuf,
-        detected: bool,
-    },
-    ManagedFile {
+    Standalone {
         path: PathBuf,
-        marker: &'static str,
+        marker: Option<&'static str>,
         content: &'static str,
+        cordis_patch: Option<PathBuf>,
         detected: bool,
     },
 }
 
 fn detect_hook_targets(homes: &HomePaths, targets: &[AgentTarget], dry_run: bool) -> Vec<HookTarget> {
-    let gemini_dir = homes.user_profile.join(".gemini");
-    let zcode_dir = homes.user_profile.join(".zcode");
-    let zcode_cfg = zcode_dir.join("cli").join("config.json");
-
-    let mut hooks = vec![
-        HookTarget::Json {
-            path: gemini_dir.join("config").join("hooks.json"),
-            kind: JsonHookKind::Antigravity,
-            detected: is_mcp_ready(targets, "antigravity", dry_run),
-        },
-        HookTarget::Json {
-            path: homes.user_profile.join(".claude").join("settings.json"),
-            kind: JsonHookKind::ClaudeCode,
-            detected: is_mcp_ready(targets, "claude-code", dry_run),
-        },
-        HookTarget::Json {
-            path: zcode_cfg,
-            kind: JsonHookKind::Zcode,
-            detected: is_mcp_ready(targets, "zcode", dry_run),
-        },
-    ];
-    let dsh_profiles = homes.user_profile.join(".dsh").join("profiles");
-    for profile in ["web", "tui", "headless"] {
-        let cordis_path = dsh_profiles.join(profile).join("cordis.patch.yml");
-        let detected = targets.iter().any(|t| {
-            t.detected
-                && t.config_path == cordis_path
-                && (dry_run || is_target_configured(t))
-        });
-        hooks.push(HookTarget::DshGuard {
-            cordis_path,
-            detected,
-        });
+    let mut hooks = Vec::new();
+    for spec in AGENTS {
+        let Some(hook) = spec.hook else {
+            continue;
+        };
+        match hook.kind {
+            AgentHookKind::JsonAntigravity
+            | AgentHookKind::JsonClaudeCode
+            | AgentHookKind::JsonZcode => {
+                let kind = match hook.kind {
+                    AgentHookKind::JsonAntigravity => JsonHookKind::Antigravity,
+                    AgentHookKind::JsonClaudeCode => JsonHookKind::ClaudeCode,
+                    AgentHookKind::JsonZcode => JsonHookKind::Zcode,
+                    _ => unreachable!(),
+                };
+                hooks.push(HookTarget::Json {
+                    path: homes.join_rel(hook.base, hook.rel_path),
+                    kind,
+                    detected: is_mcp_ready(targets, spec.id, dry_run),
+                });
+            }
+            AgentHookKind::DshGuard => {
+                let dsh_profiles = homes.join_rel(hook.base, hook.rel_path);
+                for profile in ["web", "tui", "headless"] {
+                    let cordis_path = dsh_profiles.join(profile).join(spec.config.file_name);
+                    let detected = targets.iter().any(|t| {
+                        t.detected
+                            && t.config_path == cordis_path
+                            && (dry_run || is_target_configured(t))
+                    });
+                    hooks.push(HookTarget::Standalone {
+                        path: dsh_guard_path(&cordis_path),
+                        marker: Some(MANAGED_JS_MARKER),
+                        content: DSH_GUARD_JS,
+                        cordis_patch: Some(cordis_path),
+                        detected,
+                    });
+                }
+            }
+            AgentHookKind::PiGuardTs => {
+                hooks.push(HookTarget::Standalone {
+                    path: homes.join_rel(hook.base, hook.rel_path),
+                    marker: Some(MANAGED_JS_MARKER),
+                    content: PI_GUARD_TS,
+                    cordis_patch: None,
+                    detected: is_mcp_ready(targets, spec.id, dry_run),
+                });
+            }
+        }
     }
-    hooks.push(HookTarget::ManagedFile {
-        path: homes.pi_agent_home.join("extensions").join("fastsh-guard.ts"),
-        marker: MANAGED_JS_MARKER,
-        content: PI_GUARD_TS,
-        detected: is_mcp_ready(targets, "pi", dry_run),
-    });
     hooks
 }
 
@@ -970,7 +873,7 @@ pub fn run_install_with_opts(
         }
 
         let res = match t.kind {
-            ConfigKind::JsonServers {
+            ConfigKindSpec::JsonServers {
                 path,
                 shape,
                 ensure_schema_version,
@@ -982,9 +885,9 @@ pub fn run_install_with_opts(
                 &target_exe,
                 &args,
             ),
-            ConfigKind::TomlServers => upsert_codex_toml_config(&t.config_path, &target_exe, &args),
-            ConfigKind::DshCordisYaml => upsert_dsh_cordis_yaml(&t.config_path, &target_exe, &args),
-            ConfigKind::YamlMapServers { section } => {
+            ConfigKindSpec::TomlServers => upsert_codex_toml_config(&t.config_path, &target_exe, &args),
+            ConfigKindSpec::DshCordisYaml => upsert_dsh_cordis_yaml(&t.config_path, &target_exe, &args),
+            ConfigKindSpec::YamlMapServers { section } => {
                 upsert_yaml_map_entry(&t.config_path, section, "fastsh", &target_exe, &args)
             }
         };
@@ -1019,17 +922,44 @@ pub fn run_install_with_opts(
     if with_rules {
         let rules = detect_rule_targets(homes, &targets, dry_run);
         if rules.iter().any(|r| match r {
-            RuleTarget::OwnedFile { detected, .. } | RuleTarget::MarkedBlock { detected, .. } => *detected,
+            RuleTarget::Standalone { detected, .. } | RuleTarget::MarkedBlock { detected, .. } => {
+                *detected
+            }
         }) {
             out.push_str("\nAgent Rules:\n");
             for r in &rules {
                 match r {
-                    RuleTarget::OwnedFile { path, content, detected: true } => {
+                    RuleTarget::Standalone {
+                        path,
+                        content,
+                        marker,
+                        detected: true,
+                    } => {
                         if dry_run {
-                            out.push_str(&format!("  ✔ would write {}\n", path.display()));
+                            if path.is_file() && !is_standalone_file_managed(path, *marker) {
+                                out.push_str(&format!(
+                                    "  - would skip {} (user-owned file)\n",
+                                    path.display()
+                                ));
+                            } else {
+                                out.push_str(&format!("  ✔ would write {}\n", path.display()));
+                            }
                         } else {
-                            match atomic_write_text(path, content) {
-                                Ok(()) => out.push_str(&format!("  ✔ wrote {}\n", path.display())),
+                            match upsert_standalone_file(
+                                path,
+                                content,
+                                StandaloneFileSpec {
+                                    marker: *marker,
+                                    save_backup: false,
+                                },
+                            ) {
+                                Ok(StandaloneWriteOutcome::Written { .. }) => {
+                                    out.push_str(&format!("  ✔ wrote {}\n", path.display()))
+                                }
+                                Ok(StandaloneWriteOutcome::SkippedUserOwned) => out.push_str(&format!(
+                                    "  - skipped {} (user-owned file)\n",
+                                    path.display()
+                                )),
                                 Err(e) => out.push_str(&format!("  ✗ failed {}: {e}\n", path.display())),
                             }
                         }
@@ -1061,9 +991,9 @@ pub fn run_install_with_opts(
         let hook_targets = detect_hook_targets(homes, &targets, dry_run);
         if !no_hooks
             && hook_targets.iter().any(|h| match h {
-                HookTarget::Json { detected, .. }
-                | HookTarget::DshGuard { detected, .. }
-                | HookTarget::ManagedFile { detected, .. } => *detected,
+                HookTarget::Json { detected, .. } | HookTarget::Standalone { detected, .. } => {
+                    *detected
+                }
             })
         {
             out.push_str("\nEnforcement Hooks:\n");
@@ -1082,68 +1012,52 @@ pub fn run_install_with_opts(
                             }
                         }
                     }
-                    HookTarget::DshGuard { cordis_path, detected: true } => {
-                        let guard_file = dsh_guard_path(cordis_path);
+                    HookTarget::Standalone {
+                        path,
+                        marker,
+                        content,
+                        cordis_patch,
+                        detected: true,
+                    } => {
                         if dry_run {
-                            if guard_file.is_file() && !is_managed_file(&guard_file, MANAGED_JS_MARKER) {
-                                out.push_str(&format!(
-                                    "  - would skip {} (user-owned file)\n",
-                                    guard_file.display()
-                                ));
-                            } else {
-                                out.push_str(&format!(
-                                    "  ✔ would write {} and update {}\n",
-                                    guard_file.display(),
-                                    cordis_path.display()
-                                ));
-                            }
-                        } else {
-                            match upsert_dsh_guard(cordis_path) {
-                                Ok(DshGuardStatus::Written { backed_up }) => {
-                                    let note = if backed_up { " (backup saved)" } else { "" };
-                                    out.push_str(&format!(
-                                        "  ✔ wrote {} and updated {}{}\n",
-                                        guard_file.display(),
-                                        cordis_path.display(),
-                                        note
-                                    ));
-                                }
-                                Ok(DshGuardStatus::SkippedUserOwned) => {
-                                    out.push_str(&format!(
-                                        "  - skipped {} (user-owned file)\n",
-                                        guard_file.display()
-                                    ));
-                                }
-                                Err(e) => out.push_str(&format!(
-                                    "  ✗ failed {}: {e}\n",
-                                    cordis_path.display()
-                                )),
-                            }
-                        }
-                    }
-                    HookTarget::ManagedFile { path, marker, content, detected: true } => {
-                        if dry_run {
-                            if path.is_file() && !is_managed_file(path, marker) {
+                            if path.is_file() && !is_standalone_file_managed(path, *marker) {
                                 out.push_str(&format!(
                                     "  - would skip {} (user-owned file)\n",
                                     path.display()
+                                ));
+                            } else if let Some(cordis) = cordis_patch {
+                                out.push_str(&format!(
+                                    "  ✔ would write {} and update {}\n",
+                                    path.display(),
+                                    cordis.display()
                                 ));
                             } else {
                                 out.push_str(&format!("  ✔ would write {}\n", path.display()));
                             }
                         } else {
-                            match upsert_managed_file(path, marker, content) {
-                                Ok(true) => {
-                                    out.push_str(&format!("  ✔ wrote {}\n", path.display()));
+                            match upsert_standalone_hook(path, *marker, content, cordis_patch.as_deref()) {
+                                Ok(StandaloneWriteOutcome::Written { backed_up }) => {
+                                    let note = if backed_up { " (backup saved)" } else { "" };
+                                    if let Some(cordis) = cordis_patch {
+                                        out.push_str(&format!(
+                                            "  ✔ wrote {} and updated {}{}\n",
+                                            path.display(),
+                                            cordis.display(),
+                                            note
+                                        ));
+                                    } else {
+                                        out.push_str(&format!("  ✔ wrote {}{}\n", path.display(), note));
+                                    }
                                 }
-                                Ok(false) => {
+                                Ok(StandaloneWriteOutcome::SkippedUserOwned) => {
                                     out.push_str(&format!(
                                         "  - skipped {} (user-owned file)\n",
                                         path.display()
                                     ));
                                 }
                                 Err(e) => {
-                                    out.push_str(&format!("  ✗ failed {}: {e}\n", path.display()));
+                                    let target = cordis_patch.as_deref().unwrap_or(path);
+                                    out.push_str(&format!("  ✗ failed {}: {e}\n", target.display()));
                                 }
                             }
                         }
@@ -1198,10 +1112,10 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
         }
 
         let res = match t.kind {
-            ConfigKind::JsonServers { path, .. } => remove_json_servers(&t.config_path, path),
-            ConfigKind::TomlServers => remove_codex_toml_config(&t.config_path),
-            ConfigKind::DshCordisYaml => remove_dsh_cordis_yaml(&t.config_path),
-            ConfigKind::YamlMapServers { section } => {
+            ConfigKindSpec::JsonServers { path, .. } => remove_json_servers(&t.config_path, path),
+            ConfigKindSpec::TomlServers => remove_codex_toml_config(&t.config_path),
+            ConfigKindSpec::DshCordisYaml => remove_dsh_cordis_yaml(&t.config_path),
+            ConfigKindSpec::YamlMapServers { section } => {
                 remove_yaml_map_entry(&t.config_path, section, "fastsh")
             }
         };
@@ -1228,7 +1142,9 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
     let active_rules: Vec<RuleTarget> = detect_rule_targets(homes, &targets, true)
         .into_iter()
         .filter(|r| match r {
-            RuleTarget::OwnedFile { path, .. } => path.is_file(),
+            RuleTarget::Standalone { path, marker, .. } => {
+                is_standalone_file_managed(path, *marker)
+            }
             RuleTarget::MarkedBlock { path, .. } => has_marked_block(path, RULE_BLOCK_START),
         })
         .collect();
@@ -1236,12 +1152,13 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
         out.push_str("\nAgent Rules:\n");
         for rule in active_rules {
             match rule {
-                RuleTarget::OwnedFile { path, .. } => {
+                RuleTarget::Standalone { path, marker, .. } => {
                     if dry_run {
                         out.push_str(&format!("  ✔ would remove {}\n", path.display()));
                     } else {
-                        match fs::remove_file(&path) {
-                            Ok(()) => out.push_str(&format!("  ✔ removed {}\n", path.display())),
+                        match remove_standalone_file(&path, marker) {
+                            Ok(true) => out.push_str(&format!("  ✔ removed {}\n", path.display())),
+                            Ok(false) => {}
                             Err(e) => out.push_str(&format!("  ✗ failed {}: {e}\n", path.display())),
                         }
                     }
@@ -1273,11 +1190,17 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
         .into_iter()
         .filter(|h| match h {
             HookTarget::Json { path, kind, .. } => json_hook_has_fastsh(path, *kind),
-            HookTarget::DshGuard { cordis_path, .. } => {
-                has_marked_block(cordis_path, DSH_HOOK_START)
-                    || is_managed_file(&dsh_guard_path(cordis_path), MANAGED_JS_MARKER)
+            HookTarget::Standalone {
+                path,
+                marker,
+                cordis_patch,
+                ..
+            } => {
+                is_standalone_file_managed(path, *marker)
+                    || cordis_patch
+                        .as_ref()
+                        .is_some_and(|c| has_marked_block(c, DSH_HOOK_START))
             }
-            HookTarget::ManagedFile { path, marker, .. } => is_managed_file(path, marker),
         })
         .collect();
     if !active_hooks.is_empty() {
@@ -1298,37 +1221,40 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
                         }
                     }
                 }
-                HookTarget::DshGuard { cordis_path, .. } => {
-                    let guard_file = dsh_guard_path(&cordis_path);
+                HookTarget::Standalone {
+                    path,
+                    marker,
+                    cordis_patch,
+                    ..
+                } => {
                     if dry_run {
-                        out.push_str(&format!(
-                            "  ✔ would remove fastsh guard from {} and {}\n",
-                            cordis_path.display(),
-                            guard_file.display()
-                        ));
-                    } else {
-                        match remove_dsh_guard(&cordis_path) {
-                            Ok(true) => out.push_str(&format!(
-                                "  ✔ removed fastsh guard from {} and {}\n",
-                                cordis_path.display(),
-                                guard_file.display()
-                            )),
-                            Ok(false) => {}
-                            Err(e) => out.push_str(&format!(
-                                "  ✗ failed {}: {e}\n",
-                                cordis_path.display()
-                            )),
+                        if let Some(cordis) = cordis_patch {
+                            out.push_str(&format!(
+                                "  ✔ would remove fastsh guard from {} and {}\n",
+                                cordis.display(),
+                                path.display()
+                            ));
+                        } else {
+                            out.push_str(&format!("  ✔ would remove {}\n", path.display()));
                         }
-                    }
-                }
-                HookTarget::ManagedFile { path, marker, .. } => {
-                    if dry_run {
-                        out.push_str(&format!("  ✔ would remove {}\n", path.display()));
                     } else {
-                        match remove_managed_file(&path, marker) {
-                            Ok(true) => out.push_str(&format!("  ✔ removed {}\n", path.display())),
+                        match remove_standalone_hook(&path, marker, cordis_patch.as_deref()) {
+                            Ok(true) => {
+                                if let Some(cordis) = cordis_patch {
+                                    out.push_str(&format!(
+                                        "  ✔ removed fastsh guard from {} and {}\n",
+                                        cordis.display(),
+                                        path.display()
+                                    ));
+                                } else {
+                                    out.push_str(&format!("  ✔ removed {}\n", path.display()));
+                                }
+                            }
                             Ok(false) => {}
-                            Err(e) => out.push_str(&format!("  ✗ failed {}: {e}\n", path.display())),
+                            Err(e) => {
+                                let target = cordis_patch.as_deref().unwrap_or(&path);
+                                out.push_str(&format!("  ✗ failed {}: {e}\n", target.display()));
+                            }
                         }
                     }
                 }
@@ -2288,59 +2214,104 @@ fn remove_dsh_cordis_yaml(path: &Path) -> Result<bool, String> {
     remove_marked_block(path, DSH_MCP_START, DSH_MCP_END, EmptyFilePolicy::YamlEmptyArray)
 }
 
-enum DshGuardStatus {
+#[derive(Debug, Clone, Copy)]
+struct StandaloneFileSpec {
+    marker: Option<&'static str>,
+    save_backup: bool,
+}
+
+enum StandaloneWriteOutcome {
     Written { backed_up: bool },
     SkippedUserOwned,
 }
 
-fn upsert_dsh_guard(cordis_patch_path: &Path) -> Result<DshGuardStatus, String> {
-    let guard_file = dsh_guard_path(cordis_patch_path);
-    if !upsert_managed_file(&guard_file, MANAGED_JS_MARKER, DSH_GUARD_JS)? {
-        return Ok(DshGuardStatus::SkippedUserOwned);
+fn is_standalone_file_managed(path: &Path, marker: Option<&str>) -> bool {
+    match marker {
+        Some(m) => fs::read_to_string(path)
+            .map(|raw| strip_bom(&raw).starts_with(m))
+            .unwrap_or(false),
+        None => path.is_file(),
     }
-    let backed_up = upsert_marked_block(
-        cordis_patch_path,
-        DSH_HOOK_START,
-        DSH_HOOK_END,
-        "- insert:\n    - id: fastsh-guard\n      name: './fastsh-guard.mjs'",
-        EmptyFilePolicy::YamlEmptyArray,
-    )?;
-    Ok(DshGuardStatus::Written { backed_up })
 }
 
-fn remove_dsh_guard(cordis_patch_path: &Path) -> Result<bool, String> {
-    let removed_yaml = remove_marked_block(
-        cordis_patch_path,
-        DSH_HOOK_START,
-        DSH_HOOK_END,
-        EmptyFilePolicy::YamlEmptyArray,
-    )?;
-    let guard_file = dsh_guard_path(cordis_patch_path);
-    let removed_file = remove_managed_file(&guard_file, MANAGED_JS_MARKER)?;
-    Ok(removed_yaml || removed_file)
-}
-
+#[cfg(test)]
 fn is_managed_file(path: &Path, marker: &str) -> bool {
-    fs::read_to_string(path)
-        .map(|raw| strip_bom(&raw).starts_with(marker))
-        .unwrap_or(false)
+    is_standalone_file_managed(path, Some(marker))
 }
 
-fn upsert_managed_file(path: &Path, marker: &str, content: &str) -> Result<bool, String> {
-    if path.is_file() && !is_managed_file(path, marker) {
-        return Ok(false);
+fn upsert_standalone_file(
+    path: &Path,
+    content: &str,
+    spec: StandaloneFileSpec,
+) -> Result<StandaloneWriteOutcome, String> {
+    if path.is_file() && !is_standalone_file_managed(path, spec.marker) {
+        return Ok(StandaloneWriteOutcome::SkippedUserOwned);
     }
+    let backed_up = if spec.save_backup {
+        ensure_backup(path)?
+    } else {
+        false
+    };
     atomic_write_text(path, content)
         .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
-    Ok(true)
+    Ok(StandaloneWriteOutcome::Written { backed_up })
 }
 
-fn remove_managed_file(path: &Path, marker: &str) -> Result<bool, String> {
-    if !is_managed_file(path, marker) {
+fn remove_standalone_file(path: &Path, marker: Option<&str>) -> Result<bool, String> {
+    if !path.is_file() || !is_standalone_file_managed(path, marker) {
         return Ok(false);
     }
     fs::remove_file(path).map_err(|e| format!("failed to remove {}: {e}", path.display()))?;
     Ok(true)
+}
+
+fn upsert_standalone_hook(
+    path: &Path,
+    marker: Option<&'static str>,
+    content: &str,
+    cordis_patch: Option<&Path>,
+) -> Result<StandaloneWriteOutcome, String> {
+    let outcome = upsert_standalone_file(
+        path,
+        content,
+        StandaloneFileSpec {
+            marker,
+            save_backup: false,
+        },
+    )?;
+    if matches!(outcome, StandaloneWriteOutcome::SkippedUserOwned) {
+        return Ok(StandaloneWriteOutcome::SkippedUserOwned);
+    }
+    if let Some(cordis_path) = cordis_patch {
+        let backed_up = upsert_marked_block(
+            cordis_path,
+            DSH_HOOK_START,
+            DSH_HOOK_END,
+            "- insert:\n    - id: fastsh-guard\n      name: './fastsh-guard.mjs'",
+            EmptyFilePolicy::YamlEmptyArray,
+        )?;
+        return Ok(StandaloneWriteOutcome::Written { backed_up });
+    }
+    Ok(StandaloneWriteOutcome::Written { backed_up: false })
+}
+
+fn remove_standalone_hook(
+    path: &Path,
+    marker: Option<&'static str>,
+    cordis_patch: Option<&Path>,
+) -> Result<bool, String> {
+    let removed_yaml = if let Some(cordis_path) = cordis_patch {
+        remove_marked_block(
+            cordis_path,
+            DSH_HOOK_START,
+            DSH_HOOK_END,
+            EmptyFilePolicy::YamlEmptyArray,
+        )?
+    } else {
+        false
+    };
+    let removed_file = remove_standalone_file(path, marker)?;
+    Ok(removed_yaml || removed_file)
 }
 
 fn yaml_indent(line: &str) -> usize {
@@ -4325,6 +4296,72 @@ model:
         // P0-8: atomic_write_text delegates to atomic_fs and rejects directory without temp files
         let err = atomic_write_text(&dsh_web_dir, "bad").expect_err("directory must fail");
         assert!(err.contains("write error"), "{err}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn docs_cover_every_agent_display_name() {
+        let readme = include_str!("../README.md");
+        let setup = include_str!("../docs/AGENT_SETUP.md");
+        for agent in AGENTS {
+            assert!(
+                readme.contains(agent.display_name),
+                "README.md missing agent display_name `{}` (id: `{}`)",
+                agent.display_name,
+                agent.id
+            );
+            assert!(
+                setup.contains(agent.display_name),
+                "docs/AGENT_SETUP.md missing agent display_name `{}` (id: `{}`)",
+                agent.display_name,
+                agent.id
+            );
+        }
+    }
+
+    #[test]
+    fn registry_driven_detect_targets_and_presets_match_13_agents() {
+        let (base, homes) = temp_homes("registry_detect");
+        // Verify ZCode detect_rel_dir (.zcode dir detects even before .zcode/cli exists)
+        fs::create_dir_all(homes.user_profile.join(".zcode")).unwrap();
+        // Verify OpenCode preferred_alt_file_name precedence when both opencode.json and opencode.jsonc exist
+        let oc_dir = homes.xdg_config.join("opencode");
+        fs::create_dir_all(&oc_dir).unwrap();
+        fs::write(oc_dir.join("opencode.json"), "{}").unwrap();
+        fs::write(oc_dir.join("opencode.jsonc"), "{}").unwrap();
+
+        let targets = detect_targets(&homes);
+        for spec in AGENTS {
+            assert!(
+                targets.iter().any(|t| t.id == spec.id),
+                "detect_targets missing AgentSpec `{}`",
+                spec.id
+            );
+        }
+        let zcode = targets.iter().find(|t| t.id == "zcode").unwrap();
+        assert!(zcode.detected, "zcode must detect from .zcode dir via detect_rel_dir");
+        assert!(zcode.config_path.ends_with("config.json"));
+        let oc = targets.iter().find(|t| t.id == "opencode").unwrap();
+        assert!(
+            oc.config_path.ends_with("opencode.jsonc"),
+            "opencode.jsonc must take precedence over opencode.json, got {}",
+            oc.config_path.display()
+        );
+        assert_eq!(
+            targets.iter().find(|t| t.id == "antigravity").unwrap().default_preset,
+            Some("gemini")
+        );
+        assert_eq!(
+            targets.iter().find(|t| t.id == "claude-code").unwrap().default_preset,
+            Some("claude")
+        );
+        assert_eq!(
+            targets.iter().find(|t| t.id == "codex").unwrap().default_preset,
+            Some("chatgpt")
+        );
+        assert!(DSH_GUARD_JS.contains("function envFlagEnabled("));
+        assert!(PI_GUARD_TS.contains("function envFlagEnabled("));
 
         let _ = fs::remove_dir_all(&base);
     }
