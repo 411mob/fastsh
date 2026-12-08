@@ -77,6 +77,7 @@ pub struct ExecStats {
     pub reaped_helpers: AtomicUsize,
     pub timed_out: AtomicBool,
     pub abort_flag: AtomicBool,
+    pub(crate) arith_failed: AtomicBool,
     pub web_tag: Mutex<Option<String>>,
     pub hint: Mutex<Option<String>>,
     pub source_ref: Mutex<Option<SourceRef>>,
@@ -2178,6 +2179,479 @@ mod tests {
         assert_eq!(sed_ei.exit_code, 0, "stderr: {}", sed_ei.stderr);
         assert_eq!(sed_ei.stdout.trim(), "bar123");
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn escape_aware_preprocess_handles_trailing_backslash_unc_regex_and_quoted_msys() {
+        assert_eq!(
+            preprocess_command(r#"ls "C:\dir\\""#),
+            r#"ls "C:/dir/""#
+        );
+        assert_eq!(
+            preprocess_command(r#"ls "C:\dir\\sub\\""#),
+            r#"ls "C:/dir/sub/""#
+        );
+        assert_eq!(
+            preprocess_command(r#"ls \\server\share\dir\file.txt"#),
+            r#"ls //server/share/dir/file.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"ls "\\server\share\My Docs\file.txt""#),
+            r#"ls "//server/share/My Docs/file.txt""#
+        );
+        assert_eq!(
+            preprocess_command(r#"ls "\\server\share\\""#),
+            r#"ls "//server/share/""#
+        );
+        assert_eq!(preprocess_command(r#"echo "\\""#), r#"echo "\\""#);
+        assert_eq!(preprocess_command(r#"cat \\?\C:\foo"#), r#"cat \\?\C:\foo"#);
+        assert_eq!(preprocess_command("sed /a/d file.txt"), "sed /a/d file.txt");
+        assert_eq!(
+            preprocess_command("sed -ne /a/p /f/data.txt"),
+            "sed -ne /a/p F:/data.txt"
+        );
+        assert_eq!(
+            preprocess_command(r#"sed -e "/a/d" "/f/My Dir/data.txt""#),
+            r#"sed -e "/a/d" "F:/My Dir/data.txt""#
+        );
+        assert_eq!(
+            preprocess_command("awk /a/{print} /f/data.txt"),
+            "awk /a/{print} F:/data.txt"
+        );
+        assert_eq!(
+            preprocess_command(r#"awk "/a/ {print}" "/f/data.txt""#),
+            r#"awk "/a/ {print}" "F:/data.txt""#
+        );
+        assert_eq!(
+            preprocess_command(r#"rg "/a/d" "/f/data.txt""#),
+            r#"rg "/a/d" "F:/data.txt""#
+        );
+        assert_eq!(
+            preprocess_command(r#"ls "/f/work/my dir/file.txt""#),
+            r#"ls "F:/work/my dir/file.txt""#
+        );
+        assert_eq!(
+            preprocess_command(r#"DIR="/c/Users/test/a b""#),
+            r#"DIR="C:/Users/test/a b""#
+        );
+        assert_eq!(
+            preprocess_command(r#"echo \"/f/not_a_quote\"; ls /f/ok"#),
+            r#"echo \"/f/not_a_quote\"; ls F:/ok"#
+        );
+
+        let base = std::env::temp_dir().join(format!("fastsh_pre_exec_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("d.txt"), "alpha\nbeta\ngamma\n").unwrap();
+        let cwd = base.to_string_lossy().into_owned();
+
+        let sed_unquoted = run_command("sed /a/d d.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(sed_unquoted.exit_code, 0, "stderr: {}", sed_unquoted.stderr);
+        assert_eq!(sed_unquoted.stdout.replace("\r\n", "\n"), "");
+
+        let dq_bs = run_command(r#"echo "C:\dir\\""#, Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(dq_bs.exit_code, 0, "stderr: {}", dq_bs.stderr);
+        assert_eq!(dq_bs.stdout.trim(), "C:/dir/");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn arithmetic_expansion_evaluates_and_fails_closed() {
+        for (cmd, want) in [
+            ("echo $((1+2))", "3"),
+            (r#"echo "$((10 - 3 * 2 + (8 / 4) % 3))""#, "6"),
+            ("echo $((-5 + +2))", "-3"),
+            ("echo $((!0 + ~0))", "0"),
+            ("echo $((1 << 4 | 3))", "19"),
+            ("echo $((5 > 3 && 2 <= 2 ? 42 : 99))", "42"),
+            ("echo $((0x10 + 010))", "24"),
+            ("echo $((2 ** 5))", "32"),
+            ("echo $((1 + $((2 * 3))))", "7"),
+            ("x=5; echo $((x * 3 + 1))", "16"),
+            ("x=5; echo $(($x + 2))", "7"),
+            ("echo $((unset_var + 4))", "4"),
+            ("echo $(($(echo 6) * 7))", "42"),
+            ("echo '$((1+2))'", "$((1+2))"),
+            (r#"echo "\$((1+2))""#, "$((1+2))"),
+        ] {
+            let out = run_command(cmd, None, None).await.unwrap();
+            assert_eq!(out.exit_code, 0, "{cmd}: {}", out.stderr);
+            assert_eq!(out.stdout.trim_end(), want, "{cmd}: {}", out.stderr);
+        }
+
+        for bad_parse in [
+            "echo $((1+))",
+            "echo $((1+2",
+            "echo $(( ))",
+            "echo $((1/0))",
+            "echo $((foo bar))",
+            "echo $((1; 2))",
+        ] {
+            let err = run_command(bad_parse, None, None).await.unwrap_err();
+            assert!(
+                err.to_string().contains("shell parse error"),
+                "{bad_parse}: {err}"
+            );
+        }
+
+        for bad_runtime in ["x=0; echo $((1 / x))", "x=abc; echo $((x + 1))"] {
+            let out = run_command(bad_runtime, None, None).await.unwrap();
+            assert_ne!(out.exit_code, 0, "{bad_runtime} must fail non-zero");
+            assert!(
+                out.stderr.contains("arithmetic error"),
+                "{bad_runtime}: {}",
+                out.stderr
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fastsh_no_builtin_opt_out_and_fetch_websearch_help_work() {
+        let base = std::env::temp_dir().join(format!("fastsh_no_builtin_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let bin_dir = base.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::write(bin_dir.join("awk.cmd"), "@echo off\r\necho external_awk_ok\r\n").unwrap();
+        fs::write(bin_dir.join("jq.cmd"), "@echo off\r\necho external_jq_ok\r\n").unwrap();
+        fs::write(base.join("sample.txt"), "hello\n").unwrap();
+
+        let cwd = base.to_string_lossy().into_owned();
+        let path_prefix = format!("{};{}", bin_dir.display(), std::env::var("PATH").unwrap_or_default());
+
+        let r_awk = run_command(
+            &format!("PATH=\"{path_prefix}\" FASTSH_NO_BUILTIN=awk,jq awk '{{print}}' sample.txt"),
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_awk.exit_code, 0, "stderr: {}", r_awk.stderr);
+        assert_eq!(r_awk.stdout.trim(), "external_awk_ok");
+        assert!(r_awk.used_external);
+        assert!(!r_awk.used_builtin);
+
+        let r_jq = run_command(
+            &format!("PATH=\"{path_prefix}\" FASTSH_NO_BUILTIN=awk,jq jq . sample.txt"),
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_jq.exit_code, 0, "stderr: {}", r_jq.stderr);
+        assert_eq!(r_jq.stdout.trim(), "external_jq_ok");
+        assert!(r_jq.used_external);
+        assert!(!r_jq.used_builtin);
+
+        // Non-opted-out builtin (`rg`) still runs in-process
+        let r_rg = run_command(
+            &format!("PATH=\"{path_prefix}\" FASTSH_NO_BUILTIN=awk,jq rg hello sample.txt"),
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_rg.exit_code, 0, "stderr: {}", r_rg.stderr);
+        assert_eq!(r_rg.stdout.trim(), "1:hello");
+        assert!(!r_rg.used_external);
+        assert!(r_rg.used_builtin);
+
+        // Wildcard opt-out preserves essential shell control flow (`cd`, `echo`, `unset`)
+        let r_star = run_command(
+            &format!("export PATH=\"{path_prefix}\"; export FASTSH_NO_BUILTIN=*; sh_check=ok; cd bin && echo $sh_check && cd .. && awk x"),
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_star.exit_code, 0, "stderr: {}", r_star.stderr);
+        assert!(r_star.stdout.contains("external_awk_ok"), "{}", r_star.stdout);
+
+        // `unset FASTSH_NO_BUILTIN` restores built-in execution
+        let r_unset = run_command(
+            &format!("export PATH=\"{path_prefix}\"; export FASTSH_NO_BUILTIN=awk; unset FASTSH_NO_BUILTIN; awk '{{print \"bi_\" $0}}' sample.txt"),
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_unset.exit_code, 0, "stderr: {}", r_unset.stderr);
+        assert_eq!(r_unset.stdout.trim(), "bi_hello");
+        assert!(!r_unset.used_external);
+
+        // `env -i` drops FASTSH_NO_BUILTIN; `env FASTSH_NO_BUILTIN=awk` enables it
+        let r_env_opt = run_command(
+            &format!("PATH=\"{path_prefix}\" env FASTSH_NO_BUILTIN=awk awk x"),
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_env_opt.exit_code, 0, "stderr: {}", r_env_opt.stderr);
+        assert_eq!(r_env_opt.stdout.trim(), "external_awk_ok");
+
+        let r_env_i = run_command(
+            &format!("FASTSH_NO_BUILTIN=awk env -i PATH=\"{path_prefix}\" awk '{{print \"bi_\" $0}}' sample.txt"),
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_env_i.exit_code, 0, "stderr: {}", r_env_i.stderr);
+        assert_eq!(r_env_i.stdout.trim(), "bi_hello");
+        assert!(!r_env_i.used_external);
+
+        // `fetch --help` / `websearch --help`
+        for cmd in [
+            "fetch --help",
+            "fetch -h",
+            "env fetch --help",
+            "websearch --help",
+            "websearch -h",
+            "env websearch -h",
+        ] {
+            let h = run_command(cmd, Some(&cwd), None).await.unwrap();
+            assert_eq!(h.exit_code, 0, "{cmd}: {}", h.stderr);
+            assert!(h.stdout.contains("Usage:"), "{cmd}: {}", h.stdout);
+            assert!(h.stderr.is_empty(), "{cmd}: {}", h.stderr);
+            assert_eq!(h.web_hits, 0, "{cmd} must not hit network");
+        }
+
+        workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn coreutils_p1_sed_diff_sort_uniq_tail_wc_cd_work() {
+        let base = std::env::temp_dir().join(format!("fastsh_coreutils_w3_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("sub_a")).unwrap();
+        fs::create_dir_all(base.join("sub_b")).unwrap();
+        let cwd = base.to_string_lossy().into_owned();
+
+        // 1. sed -i: CRLF preservation, cache invalidation, BSD `sed -i ''`, combined flags, empty regex reuse
+        fs::write(base.join("crlf.txt"), b"foo 1\r\nbar 2\r\n").unwrap();
+        let r_warm = run_command("rg foo crlf.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_warm.exit_code, 0);
+
+        let r_sed_crlf = run_command("sed -i '' '/foo/s//baz/' crlf.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_sed_crlf.exit_code, 0, "stderr: {}", r_sed_crlf.stderr);
+        assert_eq!(fs::read(base.join("crlf.txt")).unwrap(), b"baz 1\r\nbar 2\r\n");
+
+        let r_after = run_command("rg baz crlf.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_after.exit_code, 0, "cache must be invalidated after sed -i");
+
+        let r_sed_ne = run_command("sed -ne '2p' crlf.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_sed_ne.stdout.trim(), "bar 2");
+
+        let r_sed_rn = run_command("sed -rn 's/^bar ([0-9]+)/n=\\1/p' crlf.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_sed_rn.stdout.trim(), "n=2");
+
+        let r_sed_esc = run_command_with_root(
+            "sed -i 's/a/b/' ../escaped.txt",
+            Some(&cwd),
+            None,
+            Some(&base),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_sed_esc.exit_code, 1);
+        assert!(r_sed_esc.stderr.contains("[blocked by --root"));
+
+        // 2. diff: CRLF vs LF, -uN, -uw, -qi, stdin `-`, `\ No newline at end of file`, O(N) large hunk perf
+        fs::write(base.join("lf.txt"), b"alpha\nbeta\n").unwrap();
+        fs::write(base.join("crlf2.txt"), b"alpha\r\nbeta\r\n").unwrap();
+        let r_diff_crlf = run_command("diff -u lf.txt crlf2.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_diff_crlf.exit_code, 1);
+        let r_diff_uw = run_command("diff -uw lf.txt crlf2.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_diff_uw.exit_code, 0, "stdout: {}", r_diff_uw.stdout);
+
+        let r_diff_un = run_command("diff -uN lf.txt absent.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_diff_un.exit_code, 1, "stderr: {}", r_diff_un.stderr);
+        assert!(r_diff_un.stdout.contains("-alpha"));
+
+        fs::write(base.join("upper.txt"), "ALPHA\nBETA\n").unwrap();
+        let r_diff_qi = run_command("diff -qi lf.txt upper.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_diff_qi.exit_code, 0);
+
+        let r_diff_stdin = run_command("printf 'alpha\\nbeta\\n' | diff -u - lf.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_diff_stdin.exit_code, 0, "stderr: {}", r_diff_stdin.stderr);
+
+        fs::write(base.join("no_nl1.txt"), b"line1\nline2").unwrap();
+        fs::write(base.join("no_nl2.txt"), b"line1\nline2\n").unwrap();
+        let r_diff_nonl = run_command("diff -u no_nl1.txt no_nl2.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_diff_nonl.exit_code, 1);
+        assert!(
+            r_diff_nonl.stdout.contains("\\ No newline at end of file"),
+            "{}",
+            r_diff_nonl.stdout
+        );
+
+        let mut big_a = String::new();
+        let mut big_b = String::new();
+        for i in 0..6000 {
+            if i % 5 == 0 {
+                big_a.push_str(&format!("old_{i}\n"));
+                big_b.push_str(&format!("new_{i}\n"));
+            } else {
+                big_a.push_str(&format!("same_{i}\n"));
+                big_b.push_str(&format!("same_{i}\n"));
+            }
+        }
+        fs::write(base.join("big_a.txt"), &big_a).unwrap();
+        fs::write(base.join("big_b.txt"), &big_b).unwrap();
+        let t_diff = Instant::now();
+        let r_big_diff = run_command("diff -U0 big_a.txt big_b.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_big_diff.exit_code, 1);
+        assert!(
+            t_diff.elapsed() < Duration::from_secs(2),
+            "O(N) diff took too long: {:?}",
+            t_diff.elapsed()
+        );
+
+        // 3. sort: per-key -k flags without global flag bleed
+        let r_sort_keys = run_command(
+            "printf 'b 10\\na 10\\nc 2\\n' | sort -k 2,2nr -k 1,1",
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_sort_keys.exit_code, 0, "stderr: {}", r_sort_keys.stderr);
+        assert_eq!(
+            r_sort_keys.stdout.lines().collect::<Vec<_>>(),
+            vec!["a 10", "b 10", "c 2"]
+        );
+
+        // 4. uniq: positional OUTPUT file (fenced + atomic)
+        fs::write(base.join("u_in.txt"), "x\nx\ny\nz\nz\n").unwrap();
+        let r_uniq_out = run_command_with_root(
+            "uniq -c u_in.txt u_out.txt",
+            Some(&cwd),
+            None,
+            Some(&base),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_uniq_out.exit_code, 0, "stderr: {}", r_uniq_out.stderr);
+        assert!(r_uniq_out.stdout.is_empty());
+        let u_out_txt = fs::read_to_string(base.join("u_out.txt")).unwrap();
+        assert!(u_out_txt.contains("2 x") && u_out_txt.contains("1 y") && u_out_txt.contains("2 z"));
+
+        let r_uniq_esc = run_command_with_root(
+            "uniq u_in.txt ../escaped_uniq.txt",
+            Some(&cwd),
+            None,
+            Some(&base),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_uniq_esc.exit_code, 1);
+        assert!(r_uniq_esc.stderr.contains("[blocked by --root"));
+
+        // 5. tail: EOF reverse seek on multi-MB file
+        let mut huge = vec![b'a'; 256 * 1024];
+        huge.push(b'\n');
+        let mut huge_file = Vec::with_capacity(huge.len() * 8);
+        for _ in 0..8 {
+            huge_file.extend_from_slice(&huge);
+        }
+        huge_file.extend_from_slice(b"tail_line_1\ntail_line_2\ntail_line_3\n");
+        fs::write(base.join("huge.log"), &huge_file).unwrap();
+        let r_tail_n = run_command("tail -n 2 huge.log", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_tail_n.exit_code, 0, "stderr: {}", r_tail_n.stderr);
+        assert_eq!(r_tail_n.stdout, "tail_line_2\ntail_line_3\n");
+        let r_tail_c = run_command("tail -c 12 huge.log", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_tail_c.stdout, "tail_line_3\n");
+
+        // 6. wc: streaming --lines / --words / --bytes / --chars across >64 KiB boundary
+        let mut utf8_chunk = "あ".repeat(21_845); // 65,535 bytes (exact 64 KiB - 1)
+        utf8_chunk.push_str("漢字\n"); // splits '漢' across 65536 boundary
+        fs::write(base.join("utf8_64k.txt"), utf8_chunk.as_bytes()).unwrap();
+        let r_wc_m = run_command("wc -m utf8_64k.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_wc_m.exit_code, 0);
+        assert!(r_wc_m.stdout.trim().starts_with("21848 "), "{}", r_wc_m.stdout);
+        let r_wc_flags = run_command(
+            "wc --lines --words --bytes lf.txt",
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_wc_flags.exit_code, 0);
+        assert!(r_wc_flags.stdout.contains("2") && r_wc_flags.stdout.contains("11"));
+
+        // 7. cd - & OLDPWD (both without and with --root)
+        let r_cd_no_root = run_command("cd sub_a && cd ../sub_b && cd - && pwd", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_cd_no_root.exit_code, 0, "stderr: {}", r_cd_no_root.stderr);
+        let lines: Vec<&str> = r_cd_no_root.stdout.lines().collect();
+        assert_eq!(lines.len(), 2, "{}", r_cd_no_root.stdout);
+        assert!(lines[0].ends_with("sub_a"), "{lines:?}");
+        assert!(lines[1].ends_with("sub_a"), "{lines:?}");
+
+        let r_cd_root = run_command_with_root(
+            "cd sub_a && cd ../sub_b && cd - && echo $OLDPWD",
+            Some(&cwd),
+            None,
+            Some(&base),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_cd_root.exit_code, 0, "stderr: {}", r_cd_root.stderr);
+        let root_lines: Vec<&str> = r_cd_root.stdout.lines().collect();
+        assert_eq!(root_lines.len(), 2, "{root_lines:?}");
+        assert!(root_lines[0].ends_with("sub_a"));
+        assert!(root_lines[1].ends_with("sub_b"));
+
+        let r_cd_unset = run_command("unset OLDPWD; cd -", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_cd_unset.exit_code, 1);
+        assert!(r_cd_unset.stderr.contains("OLDPWD not set"));
+
+        let r_cd_root_esc = run_command_with_root(
+            "export OLDPWD=..; cd -",
+            Some(&cwd),
+            None,
+            Some(&base),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_cd_root_esc.exit_code, 1);
+        assert!(r_cd_root_esc.stderr.contains("[blocked by --root"));
+
+        workspace_cache::global().unwatch_root(&base);
         let _ = fs::remove_dir_all(&base);
     }
 }
