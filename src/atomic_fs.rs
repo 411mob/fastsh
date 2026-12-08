@@ -43,7 +43,7 @@ impl SafeAtomicFile {
                 "target path is empty",
             ));
         }
-        if is_raw_dir_target(dst) {
+        if is_raw_dir_path(dst) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("target '{}' is a directory", dst.display()),
@@ -189,17 +189,22 @@ pub(crate) fn write_atomic_safe(
     file.commit()
 }
 
-fn is_raw_dir_target(dst: &Path) -> bool {
-    if dst == Path::new(".") || dst == Path::new("..") {
-        return true;
-    }
-    let raw = dst.to_string_lossy();
-    raw.ends_with('/')
-        || raw.ends_with('\\')
-        || raw.ends_with("/.")
-        || raw.ends_with("\\.")
-        || raw.ends_with("/..")
-        || raw.ends_with("\\..")
+pub(crate) fn is_raw_dir_target(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed == "."
+        || trimmed == ".."
+        || trimmed.ends_with('/')
+        || trimmed.ends_with('\\')
+        || trimmed.ends_with("/.")
+        || trimmed.ends_with("\\.")
+        || trimmed.ends_with("/..")
+        || trimmed.ends_with("\\..")
+}
+
+fn is_raw_dir_path(dst: &Path) -> bool {
+    dst == Path::new(".")
+        || dst == Path::new("..")
+        || is_raw_dir_target(&dst.to_string_lossy())
 }
 
 fn paths_equal_ci(a: &Path, b: &Path) -> bool {

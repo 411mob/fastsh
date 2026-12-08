@@ -1782,6 +1782,17 @@ fn parse_fetch_line_range(v: &str) -> Result<(usize, usize), String> {
     }
 }
 
+fn resolve_fetch_out_path(cwd: &Path, raw: &str, ctx: &ExecCtx) -> Result<PathBuf, String> {
+    if raw.trim().is_empty() {
+        return Err("fetch: -o requires a non-empty file path".to_string());
+    }
+    let resolved = ctx.resolve_path(cwd, raw, PathAccess::Write)?;
+    if crate::atomic_fs::is_raw_dir_target(raw) {
+        return Err(format!("fetch: output target '{raw}' is a directory"));
+    }
+    Ok(resolved)
+}
+
 fn parse_fetch_args(
     args: &[String],
     cwd: &Path,
@@ -1840,7 +1851,7 @@ fn parse_fetch_args(
             "-o" | "--output" => {
                 i += 1;
                 let v = args.get(i).ok_or("fetch: -o requires a file path")?;
-                out_file = Some(ctx.resolve_path(cwd, v, PathAccess::Write)?);
+                out_file = Some(resolve_fetch_out_path(cwd, v, ctx)?);
             }
             s if s.starts_with("--max-chars=") => {
                 let v = &s[12..];
@@ -1858,8 +1869,11 @@ fn parse_fetch_args(
                 let v = &s[10..];
                 timeout_ms = Some(v.parse().map_err(|_| format!("fetch: invalid --timeout '{v}'"))?);
             }
+            s if s.starts_with("--output=") => {
+                out_file = Some(resolve_fetch_out_path(cwd, &s[9..], ctx)?);
+            }
             s if s.starts_with("-o") && s.len() > 2 => {
-                out_file = Some(ctx.resolve_path(cwd, &s[2..], PathAccess::Write)?);
+                out_file = Some(resolve_fetch_out_path(cwd, &s[2..], ctx)?);
             }
             s if s.starts_with('-') => {
                 return Err(format!("fetch: unsupported flag '{s}'"));
@@ -10547,6 +10561,57 @@ mod tests {
         assert!(!after.stdout.contains("needle_a"), "stale cache returned deleted dir_a: {}", after.stdout);
         assert!(after.stdout.contains("needle_b"), "stdout: {}", after.stdout);
 
+        workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn fetch_o_rejects_raw_dir_suffixes_under_root() {
+        let base = std::env::temp_dir().join(format!("fastsh_fetch_dir_suffix_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let cwd_str = base.to_string_lossy().into_owned();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
+                    .await;
+            }
+        });
+
+        for flag in [
+            "-o newdir/.",
+            "-o newdir/",
+            "-onewdir/.",
+            "--output newdir/.",
+            "--output=newdir/",
+            r"-o newdir\.",
+        ] {
+            let cmd = format!("fetch {flag} http://{addr}/");
+            let res = run_command_with_root(&cmd, Some(&cwd_str), Some(5_000), Some(&base))
+                .await
+                .unwrap();
+            assert_ne!(
+                res.exit_code, 0,
+                "fetch `{flag}` must reject directory-suffix target instead of creating a file (stdout: {})",
+                res.stdout
+            );
+            assert!(
+                !base.join("newdir").exists(),
+                "fetch `{flag}` created file `newdir`"
+            );
+        }
+
+        srv.abort();
         workspace_cache::global().unwatch_root(&base);
         let _ = fs::remove_dir_all(&base);
     }
