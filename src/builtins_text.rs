@@ -16,9 +16,12 @@ use ignore::WalkBuilder;
 use crate::output;
 use crate::runner_win;
 use crate::shell::{
-    arg_strings, dispatch_subcommand, read_text_inputs, ExecCtx, ExecStats, PathAccess,
+    arg_strings, dispatch_subcommand, read_text_inputs, stdin_is_connected, ExecCtx, ExecStats,
+    PathAccess,
 };
 use crate::workspace_cache;
+
+const MAX_FMT_WIDTH: usize = 4096;
 
 fn pipe_bytes(stdout: &mut ShellPipeWriter, stderr: &mut ShellPipeWriter, out: &[u8], err: &[u8]) {
     if !out.is_empty() {
@@ -600,7 +603,7 @@ fn chunk_xargs_args(base_args: &[String], items: &[String], max_args: Option<usi
     out
 }
 
-fn run_xargs_sync(
+pub(crate) fn run_xargs_sync(
     args: &[String],
     cwd: &Path,
     env: &HashMap<std::ffi::OsString, std::ffi::OsString>,
@@ -710,7 +713,7 @@ fn run_xargs_sync(
         if no_run_empty || replace_str.is_some() {
             return 0;
         }
-        let (code, o, e, used_ext) = dispatch_subcommand(&cmd_name, &base_args, cwd, env, ctx);
+        let (code, o, e, used_ext) = dispatch_subcommand(&cmd_name, &base_args, cwd, env, ctx, None);
         if used_ext {
             ctx.stats.used_external.store(true, Ordering::Relaxed);
         }
@@ -738,7 +741,7 @@ fn run_xargs_sync(
             if ctx.stats.abort_flag.load(Ordering::Relaxed) {
                 return if overall_code != 0 { overall_code } else { 124 };
             }
-            let (code, o, e, used_ext) = dispatch_subcommand(&cmd_name, &inv, cwd, env, ctx);
+            let (code, o, e, used_ext) = dispatch_subcommand(&cmd_name, &inv, cwd, env, ctx, None);
             if used_ext {
                 ctx.stats.used_external.store(true, Ordering::Relaxed);
             }
@@ -759,7 +762,7 @@ fn run_xargs_sync(
                     }
                     let next = queue.lock().pop_front();
                     let Some((idx, inv)) = next else { break };
-                    let (code, o, e, used_ext) = dispatch_subcommand(&cmd_name, &inv, cwd, env, ctx);
+                    let (code, o, e, used_ext) = dispatch_subcommand(&cmd_name, &inv, cwd, env, ctx, None);
                     results.lock().push((idx, code, o, e, used_ext));
                 });
             }
@@ -774,6 +777,9 @@ fn run_xargs_sync(
             if code != 0 {
                 overall_code = code;
             }
+        }
+        if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+            return if overall_code != 0 { overall_code } else { 124 };
         }
     }
     overall_code
@@ -836,7 +842,7 @@ pub(crate) fn run_nl_sync(
                 "-w" => {
                     i += 1;
                     if let Some(v) = args.get(i) {
-                        width = v.parse().unwrap_or(6).max(1);
+                        width = v.parse::<usize>().unwrap_or(6).clamp(1, MAX_FMT_WIDTH);
                     }
                 }
                 "-s" => {
@@ -850,6 +856,9 @@ pub(crate) fn run_nl_sync(
                     if let Some(v) = args.get(i) {
                         start_num = v.parse().unwrap_or(1);
                     }
+                }
+                s if s.starts_with("-w") && s.len() > 2 => {
+                    width = s[2..].parse::<usize>().unwrap_or(6).clamp(1, MAX_FMT_WIDTH);
                 }
                 s if s.starts_with("-b") && s.len() > 2 => number_empty = s == "-ba",
                 s if s.starts_with('-') && s.len() > 1 => {
@@ -867,6 +876,7 @@ pub(crate) fn run_nl_sync(
         Ok(l) => l,
         Err(c) => return c,
     };
+    let width = width.clamp(1, MAX_FMT_WIDTH);
     let mut out = String::new();
     let mut num = start_num;
     for line in lines {
@@ -1191,13 +1201,23 @@ pub(crate) fn run_path_util_sync(
             (0, format!("{b}\n"), String::new())
         }
         PathUtilKind::Dirname => {
-            let d = Path::new(&norm)
-                .parent()
-                .map(|p| {
-                    let s = p.to_string_lossy().into_owned();
-                    if s.is_empty() { ".".to_string() } else { s }
-                })
-                .unwrap_or_else(|| ".".to_string());
+            let trimmed = norm.trim_end_matches('/');
+            let d = if norm.starts_with('/') && trimmed.is_empty() {
+                "/".to_string()
+            } else if norm.as_bytes().first().is_some_and(|b| b.is_ascii_alphabetic())
+                && norm.as_bytes().get(1) == Some(&b':')
+                && (norm.len() == 2 || norm[2..].bytes().all(|b| b == b'/'))
+            {
+                format!("{}/", &norm[..2])
+            } else {
+                Path::new(&norm)
+                    .parent()
+                    .map(|p| {
+                        let s = p.to_string_lossy().into_owned();
+                        if s.is_empty() { ".".to_string() } else { s }
+                    })
+                    .unwrap_or_else(|| ".".to_string())
+            };
             (0, format!("{d}\n"), String::new())
         }
         PathUtilKind::Realpath => match ctx.resolve_path(cwd, raw, PathAccess::Read) {
@@ -1324,6 +1344,7 @@ pub fn format_printf(fmt: &str, args: &[String]) -> String {
 }
 
 fn format_printf_arg_padded(rendered: String, left_align: bool, zero_pad: bool, width: usize) -> String {
+    let width = width.min(MAX_FMT_WIDTH);
     let char_len = rendered.chars().count();
     if width <= char_len {
         return rendered;
@@ -1411,7 +1432,11 @@ fn format_printf_inner(fmt: &str, args: &[String], unescape_fmt: bool) -> String
                         break;
                     }
                 }
-                let width: usize = width_str.parse().unwrap_or(0);
+                let width: usize = if width_str.is_empty() {
+                    0
+                } else {
+                    width_str.parse::<usize>().unwrap_or(MAX_FMT_WIDTH).min(MAX_FMT_WIDTH)
+                };
                 let mut prec: Option<usize> = None;
                 if chars.peek() == Some(&'.') {
                     chars.next();
@@ -1424,7 +1449,12 @@ fn format_printf_inner(fmt: &str, args: &[String], unescape_fmt: bool) -> String
                             break;
                         }
                     }
-                    prec = Some(prec_str.parse().unwrap_or(0));
+                    let parsed_prec = if prec_str.is_empty() {
+                        0
+                    } else {
+                        prec_str.parse::<usize>().unwrap_or(MAX_FMT_WIDTH).min(MAX_FMT_WIDTH)
+                    };
+                    prec = Some(parsed_prec);
                 }
                 // Optional length modifiers like l/ll/h
                 while let Some(&c) = chars.peek() {
@@ -1559,10 +1589,15 @@ impl ShellCommand for EnvCommand {
             let args = arg_strings(&context.args);
             let cwd = context.state.cwd().clone();
             let env_orig = context.state.env_vars().clone();
+            let stdin_opt = if stdin_is_connected(&context.stdin) {
+                Some(context.stdin)
+            } else {
+                None
+            };
             let mut stdout = context.stdout;
             let mut stderr = context.stderr;
             let code = tokio::task::spawn_blocking(move || {
-                run_env_sync(&args, &cwd, &env_orig, &ctx, &mut stdout, &mut stderr)
+                run_env_sync(&args, &cwd, &env_orig, &ctx, stdin_opt, &mut stdout, &mut stderr)
             })
             .await
             .unwrap_or(1);
@@ -1577,6 +1612,7 @@ pub(crate) fn run_env_sync(
     cwd: &Path,
     env_orig: &HashMap<std::ffi::OsString, std::ffi::OsString>,
     ctx: &ExecCtx,
+    stdin: Option<ShellPipeReader>,
     stdout: &mut ShellPipeWriter,
     stderr: &mut ShellPipeWriter,
 ) -> i32 {
@@ -1649,7 +1685,8 @@ pub(crate) fn run_env_sync(
     if cmd_idx < args.len() {
         let cmd_name = &args[cmd_idx];
         let cmd_args = &args[cmd_idx + 1..];
-        let (code, o, e, used_ext) = dispatch_subcommand(cmd_name, cmd_args, cwd, &env_map, ctx);
+        let (code, o, e, used_ext) =
+            dispatch_subcommand(cmd_name, cmd_args, cwd, &env_map, ctx, stdin);
         if used_ext {
             ctx.stats.used_external.store(true, Ordering::Relaxed);
         }
@@ -1990,9 +2027,16 @@ struct AwkVm {
     continue_flag: bool,
     exit_code: Option<i32>,
     regex_cache: HashMap<String, Option<grep_regex::RegexMatcher>>,
+    stats: Option<Arc<ExecStats>>,
 }
 
 impl AwkVm {
+    fn aborted(&self) -> bool {
+        self.stats
+            .as_ref()
+            .is_some_and(|s| s.abort_flag.load(Ordering::Relaxed))
+    }
+
     fn push_field(&mut self, n: &mut usize, s: &str) {
         if *n < self.fields.len() { self.fields[*n].clear(); self.fields[*n].push_str(s); }
         else { self.fields.push(s.to_string()); }
@@ -2543,7 +2587,12 @@ impl AwkVm {
 
     fn exec_block(&mut self, stmts: &[AwkStmt]) {
         for stmt in stmts {
-            if self.next_flag || self.exit_code.is_some() || self.break_flag || self.continue_flag {
+            if self.next_flag
+                || self.exit_code.is_some()
+                || self.break_flag
+                || self.continue_flag
+                || self.aborted()
+            {
                 break;
             }
             match stmt {
@@ -2613,6 +2662,9 @@ impl AwkVm {
                         .unwrap_or_default();
                     keys.sort();
                     for k in keys {
+                        if self.aborted() {
+                            break;
+                        }
                         self.set_var(var.clone(), k);
                         self.exec_block(body);
                         if self.break_flag {
@@ -2622,7 +2674,7 @@ impl AwkVm {
                         if self.continue_flag {
                             self.continue_flag = false;
                         }
-                        if self.next_flag || self.exit_code.is_some() {
+                        if self.next_flag || self.exit_code.is_some() || self.aborted() {
                             break;
                         }
                     }
@@ -2633,7 +2685,7 @@ impl AwkVm {
                     }
                     let mut guard = 0usize;
                     while guard < 1_000_000 {
-                        if self.next_flag || self.exit_code.is_some() {
+                        if self.next_flag || self.exit_code.is_some() || self.aborted() {
                             break;
                         }
                         if !cond.is_empty() && !is_truthy(&self.eval_tokens(cond)) {
@@ -2647,7 +2699,7 @@ impl AwkVm {
                         if self.continue_flag {
                             self.continue_flag = false;
                         }
-                        if self.next_flag || self.exit_code.is_some() {
+                        if self.next_flag || self.exit_code.is_some() || self.aborted() {
                             break;
                         }
                         if let Some(step_stmt) = step {
@@ -2659,7 +2711,7 @@ impl AwkVm {
                 AwkStmt::While { cond, body } => {
                     let mut guard = 0usize;
                     while guard < 1_000_000 {
-                        if self.next_flag || self.exit_code.is_some() {
+                        if self.next_flag || self.exit_code.is_some() || self.aborted() {
                             break;
                         }
                         if !is_truthy(&self.eval_tokens(cond)) {
@@ -3424,6 +3476,7 @@ pub(crate) fn run_awk_sync(
     let mut vm = AwkVm {
         fs: " ".to_string(),
         ofs: " ".to_string(),
+        stats: Some(ctx.stats.clone()),
         ..Default::default()
     };
     let mut program: Option<String> = None;
@@ -3509,7 +3562,7 @@ pub(crate) fn run_awk_sync(
     };
 
     for r in &rules {
-        if vm.exit_code.is_some() {
+        if vm.exit_code.is_some() || vm.aborted() {
             break;
         }
         if matches!(r.pat, AwkPat::Begin) {
@@ -3518,10 +3571,10 @@ pub(crate) fn run_awk_sync(
     }
 
     let has_non_begin = rules.iter().any(|r| !matches!(r.pat, AwkPat::Begin));
-    if vm.exit_code.is_none() && has_non_begin {
+    if vm.exit_code.is_none() && !vm.aborted() && has_non_begin {
         let targets = if files.is_empty() { vec!["-".to_string()] } else { files };
         for f in targets {
-            if vm.exit_code.is_some() {
+            if vm.exit_code.is_some() || vm.aborted() {
                 break;
             }
             let data_arc: Arc<Vec<u8>> = if f == "-" {
@@ -3550,7 +3603,7 @@ pub(crate) fn run_awk_sync(
             let text = String::from_utf8_lossy(&data_arc);
             vm.fnr = 0;
             for raw_line in text.lines() {
-                if vm.exit_code.is_some() {
+                if vm.exit_code.is_some() || vm.aborted() {
                     break;
                 }
                 let line = raw_line.trim_end_matches('\r');
@@ -3560,7 +3613,7 @@ pub(crate) fn run_awk_sync(
                 vm.split_fields(line);
 
                 for r in &rules {
-                    if vm.next_flag || vm.exit_code.is_some() {
+                    if vm.next_flag || vm.exit_code.is_some() || vm.aborted() {
                         break;
                     }
                     let matched = match &r.pat {
@@ -3578,17 +3631,23 @@ pub(crate) fn run_awk_sync(
     }
 
     let pending_exit = vm.exit_code.take();
-    for r in &rules {
-        if vm.exit_code.is_some() {
-            break;
-        }
-        if matches!(r.pat, AwkPat::End) {
-            vm.exec_block(&r.body);
+    if !vm.aborted() {
+        for r in &rules {
+            if vm.exit_code.is_some() || vm.aborted() {
+                break;
+            }
+            if matches!(r.pat, AwkPat::End) {
+                vm.exec_block(&r.body);
+            }
         }
     }
 
     pipe_bytes(stdout, stderr, vm.out.as_bytes(), b"");
-    vm.exit_code.or(pending_exit).unwrap_or(0)
+    if vm.aborted() {
+        124
+    } else {
+        vm.exit_code.or(pending_exit).unwrap_or(0)
+    }
 }
 
 #[cfg(test)]
@@ -3644,5 +3703,59 @@ mod tests {
             .unwrap();
         assert_eq!(pinned_res.exit_code, 0, "stderr: {}", pinned_res.stderr);
         assert_eq!(pinned_res.stdout, "5\n");
+    }
+
+    #[tokio::test]
+    async fn printf_awk_and_nl_width_and_precision_are_capped() {
+        let p_w = format_printf("%999999999s", &["x".into()]);
+        assert_eq!(p_w.len(), MAX_FMT_WIDTH);
+        assert!(p_w.ends_with('x'));
+
+        let p_p = format_printf("%.999999999f", &["1.5".into()]);
+        assert!(p_p.len() <= MAX_FMT_WIDTH + 16);
+        assert!(p_p.starts_with("1.500"));
+
+        let awk_p = crate::shell::run_command(
+            "awk 'BEGIN { printf \"%999999999s\", \"ok\" }'",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(awk_p.exit_code, 0, "stderr: {}", awk_p.stderr);
+        assert_eq!(awk_p.stdout.len(), MAX_FMT_WIDTH);
+        assert!(awk_p.stdout.ends_with("ok"));
+
+        let nl_w = crate::shell::run_command("printf 'hello\\n' | nl -w 999999999", None, None)
+            .await
+            .unwrap();
+        assert_eq!(nl_w.exit_code, 0, "stderr: {}", nl_w.stderr);
+        assert!(nl_w.stdout.len() <= MAX_FMT_WIDTH + 32);
+        assert!(nl_w.stdout.contains("1\thello"));
+    }
+
+    #[test]
+    fn dirname_handles_root_and_drive_root_cleanly() {
+        let ctx = ExecCtx {
+            stats: Arc::new(ExecStats::default()),
+            root: None,
+            abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
+        };
+        let cwd = Path::new(".");
+        for (input, expected) in [
+            ("/", "/\n"),
+            ("///", "/\n"),
+            ("C:/", "C:/\n"),
+            (r"C:\", "C:/\n"),
+            ("C:", "C:/\n"),
+            ("foo", ".\n"),
+            ("a/b", "a\n"),
+        ] {
+            let (code, out, err) =
+                run_path_util_sync(PathUtilKind::Dirname, &[input.into()], cwd, &ctx);
+            assert_eq!(code, 0, "input={input} err={err}");
+            assert_eq!(out, expected, "input={input}");
+        }
     }
 }
