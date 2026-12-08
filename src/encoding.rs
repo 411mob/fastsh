@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, BufWriter, Read, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 
 use deno_task_shell::{
     ExecuteResult, ShellCommand, ShellCommandContext, ShellPipeReader, ShellPipeWriter,
@@ -13,8 +13,8 @@ use futures::future::LocalBoxFuture;
 use futures::FutureExt;
 use grep_searcher::Encoding as GrepEncoding;
 
+use crate::atomic_fs::SafeAtomicFile;
 use crate::shell::{arg_strings, ExecCtx, PathAccess};
-use crate::workspace_cache;
 
 /// Adapters bridging `deno_task_shell` pipe handles (which expose inherent `read`/`write_all`)
 /// to `std::io::Read` / `std::io::Write` for true streaming without buffering.
@@ -43,7 +43,29 @@ impl Write for PipeWriterAdapter<'_> {
 pub(crate) const FALLBACK_PROBE_BYTES: usize = 64 * 1024;
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
-static ICONV_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct IconvTargetFlags {
+    ignore: bool,
+    translit: bool,
+}
+
+fn split_encoding_suffixes(label: &str) -> (&str, IconvTargetFlags) {
+    let mut base = label.trim();
+    let mut flags = IconvTargetFlags::default();
+    loop {
+        let lower = base.to_ascii_lowercase();
+        if lower.ends_with("//ignore") {
+            flags.ignore = true;
+            base = base[..base.len() - "//ignore".len()].trim_end();
+        } else if lower.ends_with("//translit") {
+            flags.translit = true;
+            base = base[..base.len() - "//translit".len()].trim_end();
+        } else {
+            break;
+        }
+    }
+    (base, flags)
+}
 
 /// Explicit encoding mode requested by `-E/--encoding` or defaulted to automatic handling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,10 +86,19 @@ impl EncodingMode {
 
 /// Resolves an `-E/--encoding` label (WHATWG labels plus common Windows code-page aliases).
 ///
-/// Rejects `"replacement"` / `"iso-2022-kr"` replacement encodings to match `grep-searcher`.
+/// Supports optional `iconv`-style `//IGNORE` / `//TRANSLIT` suffixes and rejects
+/// `"replacement"` / `"iso-2022-kr"` replacement encodings to match `grep-searcher`.
 pub(crate) fn resolve_encoding_mode(label: &str) -> Result<EncodingMode, String> {
-    let norm = label.trim().to_ascii_lowercase();
-    if norm.is_empty() || norm == "auto" {
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        return Ok(EncodingMode::Auto);
+    }
+    let (base, _) = split_encoding_suffixes(trimmed);
+    let norm = base.trim().to_ascii_lowercase();
+    if norm.is_empty() {
+        return Err(format!("unsupported encoding '{label}'"));
+    }
+    if norm == "auto" {
         return Ok(EncodingMode::Auto);
     }
     if norm == "none" {
@@ -114,19 +145,27 @@ pub(crate) fn to_grep_encoding(enc: &'static Encoding) -> Option<GrepEncoding> {
 
 /// Reads optional opt-in fallback encoding from a shell env map or process env fallback.
 ///
-/// Checking `env` first lets inline shell assignments (`FASTSH_FALLBACK_ENCODING=cp932 rg ...`)
-/// work inside `deno_task_shell`, while `""`/`"none"`/`"auto"` disables an inherited fallback.
+/// When `env` is `Some(map)`, only the shell env map is consulted so `unset` / `env -i`
+/// cannot resurrect a host `FASTSH_FALLBACK_ENCODING`. When `env` is `None`, the process
+/// environment is consulted directly.
 pub(crate) fn fallback_encoding_from_env_map(
     env: Option<&HashMap<OsString, OsString>>,
 ) -> Option<&'static Encoding> {
-    let raw = if let Some(map) = env {
-        if let Some(val) = find_env_var_ci(map, "FASTSH_FALLBACK_ENCODING") {
-            val
-        } else {
-            std::env::var("FASTSH_FALLBACK_ENCODING").ok()?
-        }
+    if let Some(map) = env {
+        fallback_encoding_from_env_with_host(Some(map), None)
     } else {
-        std::env::var("FASTSH_FALLBACK_ENCODING").ok()?
+        let host = std::env::var("FASTSH_FALLBACK_ENCODING").ok();
+        fallback_encoding_from_env_with_host(None, host.as_deref())
+    }
+}
+
+fn fallback_encoding_from_env_with_host(
+    env: Option<&HashMap<OsString, OsString>>,
+    host_fallback: Option<&str>,
+) -> Option<&'static Encoding> {
+    let raw = match env {
+        Some(map) => find_env_var_ci(map, "FASTSH_FALLBACK_ENCODING")?,
+        None => host_fallback?.to_string(),
     };
     match resolve_encoding_mode(&raw) {
         Ok(EncodingMode::Explicit(enc)) if enc != UTF_8 => Some(enc),
@@ -180,17 +219,23 @@ pub(crate) fn probe_needs_fallback(
     if probe.is_empty() || fallback == UTF_8 || has_bom(probe).is_some() {
         return false;
     }
-    if is_valid_utf8_prefix(probe, complete) {
-        return false;
-    }
     let utf16 = is_utf16_encoding(fallback);
-    if !text_mode && !utf16 && memchr::memchr(0, probe).is_some() {
+    if !utf16 {
+        if is_valid_utf8_prefix(probe, complete) {
+            return false;
+        }
+        if !text_mode && memchr::memchr(0, probe).is_some() {
+            return false;
+        }
+    } else if memchr::memchr(0, probe).is_none() && is_valid_utf8_prefix(probe, complete) {
+        // Pure UTF-8 without NUL bytes should stay UTF-8, while BOM-less ASCII UTF-16LE/BE
+        // contains NUL bytes and must proceed to UTF-16 validation.
         return false;
     }
 
     let mut decoder = fallback.new_decoder_without_bom_handling();
     let mut src = probe;
-    let mut scratch = String::with_capacity(probe.len().min(8192));
+    let mut scratch = String::with_capacity(probe.len().clamp(16, 8192));
     loop {
         scratch.clear();
         let (res, read) = decoder.decode_to_string_without_replacement(src, &mut scratch, complete);
@@ -200,7 +245,11 @@ pub(crate) fn probe_needs_fallback(
         src = &src[read..];
         match res {
             DecoderResult::InputEmpty => return true,
-            DecoderResult::OutputFull => continue,
+            DecoderResult::OutputFull => {
+                if read == 0 {
+                    return false;
+                }
+            }
             DecoderResult::Malformed(_, _) => return false,
         }
     }
@@ -332,14 +381,10 @@ where
         let end = start + pos;
         let seg = &chunk[start..end];
         if line_buf.is_empty() {
-            if !seg.is_empty() {
-                on_line(seg);
-            }
+            on_line(seg);
         } else {
             line_buf.extend_from_slice(seg);
-            if !line_buf.is_empty() {
-                on_line(line_buf);
-            }
+            on_line(line_buf);
             line_buf.clear();
         }
         start = end + 1;
@@ -369,10 +414,14 @@ pub(crate) fn for_each_decoded_slice_line<F>(
     }
     let body = &slice[plan.bom_skip..];
     let Some(enc) = plan.active_enc else {
-        for line in body.split(|&b| b == b'\n') {
-            if !line.is_empty() {
-                on_line(line);
-            }
+        let mut start = 0;
+        while let Some(pos) = memchr::memchr(b'\n', &body[start..]) {
+            let end = start + pos;
+            on_line(&body[start..end]);
+            start = end + 1;
+        }
+        if start < body.len() {
+            on_line(&body[start..]);
         }
         return;
     };
@@ -525,16 +574,78 @@ where
         src = &src[read..];
         match res {
             CoderResult::InputEmpty => return true,
-            CoderResult::OutputFull => continue,
+            CoderResult::OutputFull => {
+                if read == 0 {
+                    if decoded.capacity() >= 64 * 1024 {
+                        return false;
+                    }
+                    decoded.reserve(64);
+                }
+            }
         }
     }
 }
 
+fn transliterate_unmappable(ch: char) -> Option<&'static str> {
+    match ch {
+        '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{2032}' => Some("'"),
+        '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{2033}' => Some("\""),
+        '\u{2010}' | '\u{2011}' | '\u{2013}' | '\u{2212}' => Some("-"),
+        '\u{2014}' | '\u{2015}' => Some("--"),
+        '\u{2026}' => Some("..."),
+        '\u{00A0}' | '\u{2002}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => Some(" "),
+        '\u{2022}' => Some("*"),
+        '\u{20AC}' => Some("EUR"),
+        '\u{2122}' => Some("(TM)"),
+        '\u{00A9}' => Some("(C)"),
+        '\u{00AE}' => Some("(R)"),
+        '\u{00D7}' => Some("x"),
+        '\u{00F7}' => Some("/"),
+        '\u{2248}' => Some("~="),
+        '\u{2260}' => Some("!="),
+        '\u{2264}' => Some("<="),
+        '\u{2265}' => Some(">="),
+        '\u{2190}' => Some("<-"),
+        '\u{2192}' => Some("->"),
+        _ => None,
+    }
+}
+
+fn write_encoded_ascii_fallback<W: Write>(
+    ascii: &str,
+    enc: &mut Encoder,
+    out_buf: &mut Vec<u8>,
+    writer: &mut W,
+) -> Result<(), String> {
+    let mut src = ascii;
+    loop {
+        let (res, read, written) =
+            enc.encode_from_utf8_without_replacement(src, out_buf.as_mut_slice(), false);
+        if written > 0 {
+            writer
+                .write_all(&out_buf[..written])
+                .map_err(|e| format!("iconv: write error: {e}"))?;
+        }
+        src = &src[read..];
+        match res {
+            EncoderResult::InputEmpty => return Ok(()),
+            EncoderResult::OutputFull => {
+                if read == 0 && written == 0 {
+                    out_buf.resize(out_buf.len() * 2, 0);
+                }
+            }
+            EncoderResult::Unmappable(_) => return Ok(()),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn encode_utf8_chunk<W: Write>(
     text: &str,
     to: &'static Encoding,
     encoder: Option<&mut Encoder>,
     discard_unmappable: bool,
+    transliterate: bool,
     last: bool,
     out_buf: &mut Vec<u8>,
     writer: &mut W,
@@ -580,8 +691,29 @@ fn encode_utf8_chunk<W: Write>(
         src = &src[read..];
         match res {
             EncoderResult::InputEmpty => return Ok(()),
-            EncoderResult::OutputFull => continue,
+            EncoderResult::OutputFull => {
+                if read == 0 && written == 0 {
+                    out_buf.resize(out_buf.len() * 2, 0);
+                }
+            }
             EncoderResult::Unmappable(ch) => {
+                if transliterate {
+                    let mut fw_buf = [0u8; 1];
+                    let replacement = if ('\u{FF01}'..='\u{FF5E}').contains(&ch) {
+                        fw_buf[0] = (ch as u32 - 0xFF01 + 0x21) as u8;
+                        std::str::from_utf8(&fw_buf).ok()
+                    } else {
+                        transliterate_unmappable(ch)
+                    };
+                    if let Some(repl) = replacement {
+                        write_encoded_ascii_fallback(repl, enc, out_buf, writer)?;
+                        continue;
+                    }
+                    if !discard_unmappable {
+                        write_encoded_ascii_fallback("?", enc, out_buf, writer)?;
+                        continue;
+                    }
+                }
                 if !discard_unmappable {
                     return Err(format!(
                         "iconv: cannot convert character '{ch}' (U+{:04X}) to {} (use -c to skip)",
@@ -598,11 +730,22 @@ fn encode_utf8_chunk<W: Write>(
 ///
 /// Strips UTF-16LE/UTF-16BE BOMs cleanly while keeping UTF-8 BOM handling consistent across all flags.
 pub(crate) fn transcode_reader<R: Read, W: Write>(
+    reader: R,
+    writer: W,
+    from: &'static Encoding,
+    to: &'static Encoding,
+    discard_unmappable: bool,
+) -> Result<(), String> {
+    transcode_reader_opts(reader, writer, from, to, discard_unmappable, false)
+}
+
+fn transcode_reader_opts<R: Read, W: Write>(
     mut reader: R,
     mut writer: W,
     from: &'static Encoding,
     to: &'static Encoding,
     discard_unmappable: bool,
+    transliterate: bool,
 ) -> Result<(), String> {
     let mut decoder = from.new_decoder_without_bom_handling();
     let mut encoder = (to != UTF_8 && to != UTF_16LE && to != UTF_16BE).then(|| to.new_encoder());
@@ -627,6 +770,7 @@ pub(crate) fn transcode_reader<R: Read, W: Write>(
                     to,
                     encoder.as_mut(),
                     discard_unmappable,
+                    transliterate,
                     false,
                     &mut out_buf,
                     &mut writer,
@@ -635,7 +779,14 @@ pub(crate) fn transcode_reader<R: Read, W: Write>(
             src = &src[read..];
             match res {
                 DecoderResult::InputEmpty => break,
-                DecoderResult::OutputFull => continue,
+                DecoderResult::OutputFull => {
+                    if read == 0 {
+                        if decoded.capacity() >= 64 * 1024 {
+                            return Err(format!("iconv: decode buffer stalled for {}", from.name()));
+                        }
+                        decoded.reserve(64);
+                    }
+                }
                 DecoderResult::Malformed(_, _) => {
                     if !discard_unmappable {
                         return Err(format!(
@@ -652,6 +803,7 @@ pub(crate) fn transcode_reader<R: Read, W: Write>(
                 to,
                 encoder.as_mut(),
                 discard_unmappable,
+                transliterate,
                 true,
                 &mut out_buf,
                 &mut writer,
@@ -718,30 +870,13 @@ pub(crate) fn convert_bytes(
     Ok(out)
 }
 
-fn create_atomic_temp(path: &Path) -> io::Result<(std::path::PathBuf, BufWriter<File>)> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)?;
-    }
-    let seq = ICONV_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(
-        "{}.iconv.tmp.{}.{seq}",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("out"),
-        std::process::id()
-    );
-    let tmp_path = path.with_file_name(tmp_name);
-    let file = File::create(&tmp_path)?;
-    Ok((tmp_path, BufWriter::with_capacity(STREAM_CHUNK_BYTES, file)))
-}
-
-fn finalize_atomic_replace(tmp_path: &Path, dst_path: &Path) -> io::Result<()> {
-    if fs::rename(tmp_path, dst_path).is_err() {
-        let _ = fs::remove_file(dst_path);
-        if let Err(e) = fs::rename(tmp_path, dst_path) {
-            let _ = fs::remove_file(tmp_path);
-            return Err(e);
-        }
-    }
-    Ok(())
+fn is_raw_dir_suffix(raw: &str) -> bool {
+    raw.ends_with('/')
+        || raw.ends_with('\\')
+        || raw.ends_with("/.")
+        || raw.ends_with("\\.")
+        || raw.ends_with("/..")
+        || raw.ends_with("\\..")
 }
 
 #[derive(Clone)]
@@ -846,6 +981,11 @@ pub(crate) fn run_iconv_sync(
         return 0;
     }
 
+    let (_, from_flags) = split_encoding_suffixes(&from_label);
+    let (_, to_flags) = split_encoding_suffixes(&to_label);
+    let effective_discard = discard_unmappable || to_flags.ignore || from_flags.ignore;
+    let transliterate = to_flags.translit;
+
     let from_enc = match resolve_concrete_encoding(&from_label) {
         Ok(enc) => enc,
         Err(e) => {
@@ -862,8 +1002,18 @@ pub(crate) fn run_iconv_sync(
     };
 
     let out_resolved = if let Some(ref out_arg) = output_path {
+        if out_arg.is_empty() {
+            let _ = stderr.write_line("iconv: -o requires a non-empty file path");
+            return 1;
+        }
         match ctx.resolve_path(cwd, out_arg, PathAccess::Write) {
-            Ok(p) => Some(p),
+            Ok(p) => {
+                if is_raw_dir_suffix(out_arg) {
+                    let _ = stderr.write_line(&format!("iconv: {out_arg}: target is a directory"));
+                    return 1;
+                }
+                Some(p)
+            }
             Err(e) => {
                 let _ = stderr.write_line(&format!("iconv: {e}"));
                 return 1;
@@ -874,18 +1024,23 @@ pub(crate) fn run_iconv_sync(
     };
 
     let run_inputs = |writer: &mut dyn Write| -> Result<(), String> {
+        let mut transcode = |rdr: Box<dyn Read>| -> Result<(), String> {
+            if transliterate {
+                transcode_reader_opts(rdr, &mut *writer, from_enc, to_enc, effective_discard, true)
+            } else {
+                transcode_reader(rdr, &mut *writer, from_enc, to_enc, effective_discard)
+            }
+        };
         if files.is_empty() {
-            let mut rdr = PipeReaderAdapter(stdin.clone());
-            return transcode_reader(&mut rdr, &mut *writer, from_enc, to_enc, discard_unmappable);
+            return transcode(Box::new(PipeReaderAdapter(stdin.clone())));
         }
         for f in &files {
             if f == "-" {
-                let mut rdr = PipeReaderAdapter(stdin.clone());
-                transcode_reader(&mut rdr, &mut *writer, from_enc, to_enc, discard_unmappable)?;
+                transcode(Box::new(PipeReaderAdapter(stdin.clone())))?;
             } else {
                 let resolved = ctx.resolve_path(cwd, f, PathAccess::Read)?;
                 let file = File::open(&resolved).map_err(|e| format!("iconv: {f}: {e}"))?;
-                transcode_reader(file, &mut *writer, from_enc, to_enc, discard_unmappable)?;
+                transcode(Box::new(file))?;
             }
         }
         Ok(())
@@ -893,29 +1048,33 @@ pub(crate) fn run_iconv_sync(
 
     if let Some(out_path) = out_resolved {
         let out_arg = output_path.as_deref().unwrap_or("");
-        let (tmp_path, mut tmp_writer) = match create_atomic_temp(&out_path) {
-            Ok(pair) => pair,
-            Err(e) => {
-                let _ = stderr.write_line(&format!("iconv: {out_arg}: {e}"));
-                return 1;
-            }
+        let mut atomic_file =
+            match SafeAtomicFile::create(&out_path, ctx.root.as_deref(), true) {
+                Ok(f) => f,
+                Err(e) => {
+                    let _ = stderr.write_line(&format!("iconv: {out_arg}: {e}"));
+                    return 1;
+                }
+            };
+        let res = {
+            let writer = match atomic_file.writer_mut() {
+                Ok(w) => w,
+                Err(e) => {
+                    let _ = stderr.write_line(&format!("iconv: {out_arg}: {e}"));
+                    return 1;
+                }
+            };
+            run_inputs(writer)
         };
-        let res = run_inputs(&mut tmp_writer).and_then(|()| {
-            tmp_writer
-                .flush()
-                .map_err(|e| format!("iconv: {out_arg}: {e}"))
-        });
-        drop(tmp_writer);
         if let Err(e) = res {
-            let _ = fs::remove_file(&tmp_path);
+            // `atomic_file` drops without `commit()`, removing the temp file and leaving `out_path` intact.
             let _ = stderr.write_line(&e);
             return 1;
         }
-        if let Err(e) = finalize_atomic_replace(&tmp_path, &out_path) {
+        if let Err(e) = atomic_file.commit() {
             let _ = stderr.write_line(&format!("iconv: {out_arg}: {e}"));
             return 1;
         }
-        workspace_cache::global().invalidate_file_mutation(&out_path, true);
         0
     } else {
         let mut buffered = BufWriter::with_capacity(STREAM_CHUNK_BYTES, PipeWriterAdapter(stdout));
@@ -1092,5 +1251,331 @@ mod tests {
         let mut out = Vec::new();
         transcode_reader(OneByteReader(&u16_bom), &mut out, UTF_16LE, UTF_8, false).unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), "テスト");
+    }
+
+    #[test]
+    fn probe_needs_fallback_handles_tiny_1_to_3_byte_non_utf8_without_hanging() {
+        // [P0-11] 2-byte CP932 "漢" ([0x8A, 0xBF]) expands to 3-byte UTF-8; previously spun forever.
+        let sjis_kanji = convert_bytes("漢".as_bytes(), UTF_8, encoding_rs::SHIFT_JIS, false).unwrap();
+        assert_eq!(sjis_kanji.len(), 2);
+        assert!(probe_needs_fallback(&sjis_kanji, true, encoding_rs::SHIFT_JIS, false));
+        assert!(probe_needs_fallback(&sjis_kanji, false, encoding_rs::SHIFT_JIS, false));
+
+        // 1-byte truncated Shift_JIS lead byte and 3-byte Shift_JIS ("漢a")
+        assert!(!probe_needs_fallback(&[0x8A], true, encoding_rs::SHIFT_JIS, false));
+        assert!(probe_needs_fallback(&[0x8A], false, encoding_rs::SHIFT_JIS, false));
+        let sjis_3 = [sjis_kanji[0], sjis_kanji[1], b'a'];
+        assert!(probe_needs_fallback(&sjis_3, true, encoding_rs::SHIFT_JIS, false));
+
+        // GBK / EUC-KR / EUC-JP 2-byte single-char probes
+        let gbk_char = convert_bytes("汉".as_bytes(), UTF_8, encoding_rs::GBK, false).unwrap();
+        assert_eq!(gbk_char.len(), 2);
+        assert!(probe_needs_fallback(&gbk_char, true, encoding_rs::GBK, false));
+    }
+
+    #[test]
+    fn probe_needs_fallback_handles_bomless_ascii_utf16le_and_utf16be() {
+        // [P1] BOM-less ASCII UTF-16LE/BE contains NUL bytes (which are valid UTF-8!)
+        // and must be recognized as UTF-16 while plain UTF-8 remains UTF-8.
+        let ascii_u16le = convert_bytes(b"hello\nworld\n", UTF_8, UTF_16LE, false).unwrap();
+        assert!(probe_needs_fallback(&ascii_u16le, true, UTF_16LE, false));
+
+        let ascii_u16be = convert_bytes(b"hello\nworld\n", UTF_8, UTF_16BE, false).unwrap();
+        assert!(probe_needs_fallback(&ascii_u16be, true, UTF_16BE, false));
+
+        // Pure UTF-8 ASCII/CJK without NUL bytes must NOT be misidentified as BOM-less UTF-16
+        assert!(!probe_needs_fallback(b"utf8_needle\n", true, UTF_16LE, false));
+        assert!(!probe_needs_fallback("日本語テスト\n".as_bytes(), true, UTF_16LE, false));
+
+        // Binary containing embedded UTF-16 NUL (0x0000) is still rejected when !text_mode
+        let bin_u16 = [b'a', 0x00, 0x00, 0x00, b'b', 0x00];
+        assert!(!probe_needs_fallback(&bin_u16, true, UTF_16LE, false));
+        assert!(probe_needs_fallback(&bin_u16, true, UTF_16LE, true));
+
+        // End-to-end line decoding on BOM-less ASCII UTF-16LE and UTF-16BE
+        let mut lines_le = Vec::new();
+        for_each_decoded_slice_line(&ascii_u16le, EncodingMode::Auto, Some(UTF_16LE), false, |l| {
+            lines_le.push(String::from_utf8_lossy(l).into_owned())
+        });
+        assert_eq!(lines_le, vec!["hello", "world"]);
+
+        let mut lines_be = Vec::new();
+        for_each_decoded_line(
+            io::Cursor::new(&ascii_u16be),
+            EncodingMode::Auto,
+            Some(UTF_16BE),
+            false,
+            |l| lines_be.push(String::from_utf8_lossy(l).into_owned()),
+        )
+        .unwrap();
+        assert_eq!(lines_be, vec!["hello", "world"]);
+    }
+
+    #[test]
+    fn fallback_encoding_respects_explicit_env_map_absence() {
+        // [P1] When Some(env_map) is passed without FASTSH_FALLBACK_ENCODING (e.g. after
+        // `unset` or `env -i`), host process FASTSH_FALLBACK_ENCODING must NOT be resurrected.
+        let empty: HashMap<OsString, OsString> = HashMap::new();
+        assert_eq!(fallback_encoding_from_env_with_host(Some(&empty), Some("cp932")), None);
+        assert_eq!(
+            fallback_encoding_from_env_with_host(None, Some("cp932")),
+            Some(encoding_rs::SHIFT_JIS)
+        );
+
+        let mut with_unset_val: HashMap<OsString, OsString> = HashMap::new();
+        with_unset_val.insert(OsString::from("FASTSH_FALLBACK_ENCODING"), OsString::from(""));
+        assert_eq!(
+            fallback_encoding_from_env_with_host(Some(&with_unset_val), Some("cp932")),
+            None
+        );
+
+        let mut with_gbk: HashMap<OsString, OsString> = HashMap::new();
+        with_gbk.insert(OsString::from("fastsh_fallback_encoding"), OsString::from("gbk"));
+        assert_eq!(
+            fallback_encoding_from_env_with_host(Some(&with_gbk), Some("cp932")),
+            Some(encoding_rs::GBK)
+        );
+    }
+
+    #[test]
+    fn decoded_lines_preserve_empty_lines_symmetrically_for_lf_and_crlf() {
+        // [P1] Empty lines must be emitted identically for LF and CRLF across both slice and reader paths.
+        let lf = b"alpha\n\nbeta\n";
+        let crlf = b"alpha\r\n\r\nbeta\r\n";
+
+        let collect_slice = |bytes: &[u8], mode: EncodingMode, fb: Option<&'static Encoding>| {
+            let mut out = Vec::new();
+            for_each_decoded_slice_line(bytes, mode, fb, false, |l| {
+                let trimmed = l.strip_suffix(b"\r").unwrap_or(l);
+                out.push(String::from_utf8_lossy(trimmed).into_owned());
+            });
+            out
+        };
+        let collect_reader = |bytes: &[u8], mode: EncodingMode, fb: Option<&'static Encoding>| {
+            let mut out = Vec::new();
+            for_each_decoded_line(io::Cursor::new(bytes), mode, fb, false, |l| {
+                let trimmed = l.strip_suffix(b"\r").unwrap_or(l);
+                out.push(String::from_utf8_lossy(trimmed).into_owned());
+            })
+            .unwrap();
+            out
+        };
+
+        assert_eq!(collect_slice(lf, EncodingMode::Auto, None), vec!["alpha", "", "beta"]);
+        assert_eq!(collect_slice(crlf, EncodingMode::Auto, None), vec!["alpha", "", "beta"]);
+        assert_eq!(collect_reader(lf, EncodingMode::Auto, None), vec!["alpha", "", "beta"]);
+        assert_eq!(collect_reader(crlf, EncodingMode::Auto, None), vec!["alpha", "", "beta"]);
+
+        // Single empty line & completely empty input
+        assert_eq!(collect_slice(b"\n", EncodingMode::Auto, None), vec![""]);
+        assert_eq!(collect_slice(b"\r\n", EncodingMode::Auto, None), vec![""]);
+        assert_eq!(collect_reader(b"\n", EncodingMode::Auto, None), vec![""]);
+        assert_eq!(collect_reader(b"\r\n", EncodingMode::Auto, None), vec![""]);
+        assert!(collect_slice(b"", EncodingMode::Auto, None).is_empty());
+        assert!(collect_reader(b"", EncodingMode::Auto, None).is_empty());
+
+        // Transcoded UTF-16LE LF vs CRLF symmetry
+        let u16_lf = convert_bytes(lf, UTF_8, UTF_16LE, false).unwrap();
+        let u16_crlf = convert_bytes(crlf, UTF_8, UTF_16LE, false).unwrap();
+        assert_eq!(
+            collect_slice(&u16_lf, EncodingMode::Explicit(UTF_16LE), None),
+            vec!["alpha", "", "beta"]
+        );
+        assert_eq!(
+            collect_slice(&u16_crlf, EncodingMode::Explicit(UTF_16LE), None),
+            vec!["alpha", "", "beta"]
+        );
+        assert_eq!(
+            collect_reader(&u16_lf, EncodingMode::Explicit(UTF_16LE), None),
+            vec!["alpha", "", "beta"]
+        );
+        assert_eq!(
+            collect_reader(&u16_crlf, EncodingMode::Explicit(UTF_16LE), None),
+            vec!["alpha", "", "beta"]
+        );
+    }
+
+    #[test]
+    fn resolve_encoding_supports_ignore_and_translit_suffixes() {
+        assert_eq!(
+            resolve_encoding_mode("cp932//IGNORE").unwrap(),
+            EncodingMode::Explicit(encoding_rs::SHIFT_JIS)
+        );
+        assert_eq!(
+            resolve_encoding_mode("UTF-8//translit").unwrap(),
+            EncodingMode::Explicit(UTF_8)
+        );
+        assert_eq!(
+            resolve_concrete_encoding("gbk//TRANSLIT//IGNORE").unwrap(),
+            encoding_rs::GBK
+        );
+        assert!(resolve_encoding_mode("//IGNORE").is_err());
+        assert!(resolve_encoding_mode("cp932//UNKNOWN").is_err());
+        assert!(resolve_concrete_encoding("auto//IGNORE").is_err());
+    }
+
+    #[tokio::test]
+    async fn iconv_safe_atomic_and_suffixes_and_rg_regressions() {
+        let base = std::env::temp_dir().join(format!(
+            "fastsh_track_a_enc_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("sub")).unwrap();
+        let cwd_str = base.to_string_lossy().into_owned();
+
+        // 1. [P0-11] 2-byte CP932 "漢" file does not hang rg under fallback encoding
+        let kanji_sjis = convert_bytes("漢".as_bytes(), UTF_8, encoding_rs::SHIFT_JIS, false).unwrap();
+        std::fs::write(base.join("kanji.txt"), &kanji_sjis).unwrap();
+        let r_kanji = crate::shell::run_command_with_root(
+            "FASTSH_FALLBACK_ENCODING=cp932 rg '漢' kanji.txt",
+            Some(&cwd_str),
+            Some(5000),
+            Some(&base),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_kanji.exit_code, 0, "stderr: {}", r_kanji.stderr);
+        assert!(r_kanji.stdout.contains('漢'), "stdout: {}", r_kanji.stdout);
+
+        // 2. [P0-5/P0-8] `iconv -o .` and directory targets fail before transcoding & never escape --root
+        let r_dot_root = crate::shell::run_command_with_root(
+            "iconv -f cp932 -t utf-8 kanji.txt -o .",
+            Some(&cwd_str),
+            Some(5000),
+            Some(&base),
+        )
+        .await
+        .unwrap();
+        assert_ne!(r_dot_root.exit_code, 0);
+        assert!(
+            !base.parent().unwrap().join(format!("{}.tmp", base.file_name().unwrap().to_string_lossy())).exists(),
+            "must not escape --root"
+        );
+
+        let r_dir = crate::shell::run_command_with_root(
+            "iconv -f cp932 -t utf-8 kanji.txt -o sub",
+            Some(&cwd_str),
+            Some(5000),
+            Some(&base),
+        )
+        .await
+        .unwrap();
+        assert_ne!(r_dir.exit_code, 0);
+
+        let r_newdir_slash = crate::shell::run_command_with_root(
+            "iconv -f cp932 -t utf-8 kanji.txt -o nonexistent_dir/",
+            Some(&cwd_str),
+            Some(5000),
+            Some(&base),
+        )
+        .await
+        .unwrap();
+        assert_ne!(r_newdir_slash.exit_code, 0);
+        assert!(!base.join("nonexistent_dir").exists());
+
+        // Failed transcoding preserves pre-existing -o destination and leaves zero .tmp. files
+        let keep_path = base.join("keep.txt");
+        std::fs::write(&keep_path, b"PRESERVE_ME\n").unwrap();
+        std::fs::write(base.join("emoji.txt"), "日本語🎉OK\n").unwrap();
+        let r_fail_preserve = crate::shell::run_command_with_root(
+            "iconv -f utf-8 -t cp932 emoji.txt -o keep.txt",
+            Some(&cwd_str),
+            Some(5000),
+            Some(&base),
+        )
+        .await
+        .unwrap();
+        assert_ne!(r_fail_preserve.exit_code, 0);
+        assert_eq!(std::fs::read(&keep_path).unwrap(), b"PRESERVE_ME\n");
+        let has_tmp = std::fs::read_dir(&base)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains(".tmp."));
+        assert!(!has_tmp, "no leftover .tmp. files allowed after failed iconv");
+
+        // 3. [P1] `//IGNORE` and `//TRANSLIT` target suffixes
+        let r_ignore = crate::shell::run_command_with_root(
+            "iconv -f utf-8 -t cp932//IGNORE emoji.txt -o ignored.sjis",
+            Some(&cwd_str),
+            Some(5000),
+            Some(&base),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_ignore.exit_code, 0, "stderr: {}", r_ignore.stderr);
+        let back_ign = convert_bytes(
+            &std::fs::read(base.join("ignored.sjis")).unwrap(),
+            encoding_rs::SHIFT_JIS,
+            UTF_8,
+            false,
+        )
+        .unwrap();
+        assert_eq!(String::from_utf8(back_ign).unwrap(), "日本語OK\n");
+
+        std::fs::write(base.join("translit_in.txt"), "hi\u{2192}\u{2260}\u{FF21}🎉!\n").unwrap();
+        let r_translit = crate::shell::run_command_with_root(
+            "iconv -f utf-8 --to-code=windows-1252//TRANSLIT translit_in.txt -o translit.out",
+            Some(&cwd_str),
+            Some(5000),
+            Some(&base),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_translit.exit_code, 0, "stderr: {}", r_translit.stderr);
+        assert_eq!(
+            std::fs::read(base.join("translit.out")).unwrap(),
+            b"hi->!=A?!\n"
+        );
+
+        // 4. [P1] BOM-less ASCII UTF-16LE search
+        let u16_nobom = convert_bytes(b"alpha\nbomless_u16_hit\n", UTF_8, UTF_16LE, false).unwrap();
+        std::fs::write(base.join("nobom_u16le.txt"), &u16_nobom).unwrap();
+        let r_nobom = crate::shell::run_command_with_root(
+            "FASTSH_FALLBACK_ENCODING=utf-16le rg 'bomless_u16_hit' nobom_u16le.txt",
+            Some(&cwd_str),
+            Some(5000),
+            Some(&base),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_nobom.exit_code, 0, "stderr: {}", r_nobom.stderr);
+        assert!(r_nobom.stdout.contains("bomless_u16_hit"), "stdout: {}", r_nobom.stdout);
+
+        // 5. [P1] `unset FASTSH_FALLBACK_ENCODING` is respected by `rg`
+        let r_unset = crate::shell::run_command_with_root(
+            "FASTSH_FALLBACK_ENCODING=cp932; unset FASTSH_FALLBACK_ENCODING; rg '漢' kanji.txt",
+            Some(&cwd_str),
+            Some(5000),
+            Some(&base),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_unset.exit_code, 1, "unset must disable fallback encoding");
+
+        // 6. [P1] `rg --counts -e '^$'` on LF vs CRLF stdin
+        std::fs::write(base.join("lf.txt"), b"a\n\nb\n").unwrap();
+        std::fs::write(base.join("crlf.txt"), b"a\r\n\r\nb\r\n").unwrap();
+        let r_cnt_lf = crate::shell::run_command_with_root(
+            "cat lf.txt | rg --counts -e '^$'",
+            Some(&cwd_str),
+            Some(5000),
+            Some(&base),
+        )
+        .await
+        .unwrap();
+        let r_cnt_crlf = crate::shell::run_command_with_root(
+            "cat crlf.txt | rg --counts -e '^$'",
+            Some(&cwd_str),
+            Some(5000),
+            Some(&base),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_cnt_lf.stdout, "^$\t1\n");
+        assert_eq!(r_cnt_crlf.stdout, "^$\t1\n");
+
+        crate::workspace_cache::global().unwatch_root(&base);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
