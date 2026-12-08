@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -13,6 +14,7 @@ use grep_matcher::Matcher;
 use grep_regex::RegexMatcherBuilder;
 use ignore::WalkBuilder;
 
+use crate::args::{FlagSpec, ParseOptions, PosixArgParser};
 use crate::output;
 use crate::runner_win;
 use crate::shell::{
@@ -101,6 +103,15 @@ impl RangeSpec {
     }
 }
 
+const CUT_SPECS: &[FlagSpec] = &[
+    FlagSpec::flag("only_delimited", Some('s'), Some("only-delimited")),
+    FlagSpec::flag("complement", None, Some("complement")),
+    FlagSpec::str("delimiter", Some('d'), Some("delimiter")),
+    FlagSpec::str("fields", Some('f'), Some("fields")),
+    FlagSpec::str("chars", Some('c'), Some("characters")),
+    FlagSpec::str("bytes", Some('b'), Some("bytes")),
+];
+
 pub(crate) fn run_cut_sync(
     args: &[String],
     cwd: &Path,
@@ -109,130 +120,109 @@ pub(crate) fn run_cut_sync(
     stdout: &mut ShellPipeWriter,
     stderr: &mut ShellPipeWriter,
 ) -> i32 {
-    let mut delim = '\t';
-    let mut fields: Option<RangeSpec> = None;
-    let mut chars_spec: Option<RangeSpec> = None;
-    let mut only_delimited = false;
-    let mut complement = false;
-    let mut files = Vec::new();
-    let mut after_dashdash = false;
-    let mut i = 0;
-
-    while i < args.len() {
-        let arg = &args[i];
-        if !after_dashdash && arg == "--" {
-            after_dashdash = true;
-            i += 1;
-            continue;
+    let parsed = match PosixArgParser::parse("cut", CUT_SPECS, args, ParseOptions::default()) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = stderr.write_line(&e);
+            return 1;
         }
-        if !after_dashdash {
-            match arg.as_str() {
-                "-s" | "--only-delimited" => only_delimited = true,
-                "--complement" => complement = true,
-                "-d" | "--delimiter" => {
-                    i += 1;
-                    let Some(v) = args.get(i) else {
-                        let _ = stderr.write_line("cut: -d requires a delimiter");
-                        return 1;
-                    };
-                    delim = v.chars().next().unwrap_or('\0');
-                }
-                "-f" | "--fields" => {
-                    i += 1;
-                    let Some(v) = args.get(i) else {
-                        let _ = stderr.write_line("cut: -f requires a field list");
-                        return 1;
-                    };
-                    match RangeSpec::parse(v) {
-                        Ok(r) => fields = Some(r),
-                        Err(e) => {
-                            let _ = stderr.write_line(&e);
-                            return 1;
-                        }
-                    }
-                }
-                "-c" | "--characters" | "-b" => {
-                    i += 1;
-                    let Some(v) = args.get(i) else {
-                        let _ = stderr.write_line("cut: -c requires a range list");
-                        return 1;
-                    };
-                    match RangeSpec::parse(v) {
-                        Ok(r) => chars_spec = Some(r),
-                        Err(e) => {
-                            let _ = stderr.write_line(&e);
-                            return 1;
-                        }
-                    }
-                }
-                s if s.starts_with("-d") && s.len() > 2 => {
-                    delim = s[2..].chars().next().unwrap_or('\0');
-                }
-                s if s.starts_with("-f") && s.len() > 2 => match RangeSpec::parse(&s[2..]) {
-                    Ok(r) => fields = Some(r),
-                    Err(e) => {
-                        let _ = stderr.write_line(&e);
-                        return 1;
-                    }
-                },
-                s if s.starts_with("-c") && s.len() > 2 => match RangeSpec::parse(&s[2..]) {
-                    Ok(r) => chars_spec = Some(r),
-                    Err(e) => {
-                        let _ = stderr.write_line(&e);
-                        return 1;
-                    }
-                },
-                s if s.starts_with('-') && s.len() > 1 => {
-                    let _ = stderr.write_line(&format!("cut: unsupported flag '{s}' (supported: -d, -f, -c, -s, --complement)"));
-                    return 1;
-                }
-                _ => files.push(arg.clone()),
+    };
+    let delim = parsed
+        .last_str("delimiter")
+        .and_then(|v| v.chars().next())
+        .unwrap_or('\t');
+    let only_delimited = parsed.has("only_delimited");
+    let complement = parsed.has("complement");
+    let mode = parsed.last_of(&["fields", "chars", "bytes"]);
+    let fields = match parsed.last_str("fields") {
+        Some(v) => match RangeSpec::parse(v) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                let _ = stderr.write_line(&e);
+                return 1;
             }
-        } else {
-            files.push(arg.clone());
-        }
-        i += 1;
-    }
+        },
+        None => None,
+    };
+    let chars_spec = match parsed.last_str("chars") {
+        Some(v) => match RangeSpec::parse(v) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                let _ = stderr.write_line(&e);
+                return 1;
+            }
+        },
+        None => None,
+    };
+    let bytes_spec = match parsed.last_str("bytes") {
+        Some(v) => match RangeSpec::parse(v) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                let _ = stderr.write_line(&e);
+                return 1;
+            }
+        },
+        None => None,
+    };
+    let files = parsed.into_positionals();
 
-    if fields.is_none() && chars_spec.is_none() {
-        let _ = stderr.write_line("cut: specify -f <fields> or -c <chars>");
+    let Some(active_mode) = mode else {
+        let _ = stderr.write_line("cut: specify -f <fields>, -c <chars>, or -b <bytes>");
         return 1;
-    }
+    };
 
     let lines = match read_text_inputs(&files, cwd, ctx, &stdin, "cut", stderr) {
         Ok(l) => l,
         Err(c) => return c,
     };
 
-    let mut out = String::new();
+    let mut out_bytes = Vec::new();
     for line in lines {
         let clean = line.trim_end_matches('\r');
-        if let Some(ref spec) = chars_spec {
-            for (idx, ch) in clean.chars().enumerate() {
-                if spec.contains(idx + 1) ^ complement {
-                    out.push(ch);
+        match active_mode {
+            "bytes" => {
+                if let Some(ref spec) = bytes_spec {
+                    for (idx, &b) in clean.as_bytes().iter().enumerate() {
+                        if spec.contains(idx + 1) ^ complement {
+                            out_bytes.push(b);
+                        }
+                    }
+                    out_bytes.push(b'\n');
                 }
             }
-            out.push('\n');
-        } else if let Some(ref spec) = fields {
-            if !clean.contains(delim) {
-                if !only_delimited {
-                    out.push_str(clean);
-                    out.push('\n');
-                }
-                continue;
-            }
-            let mut picked = Vec::new();
-            for (idx, part) in clean.split(delim).enumerate() {
-                if spec.contains(idx + 1) ^ complement {
-                    picked.push(part);
+            "chars" => {
+                if let Some(ref spec) = chars_spec {
+                    let mut tmp = [0u8; 4];
+                    for (idx, ch) in clean.chars().enumerate() {
+                        if spec.contains(idx + 1) ^ complement {
+                            out_bytes.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
+                        }
+                    }
+                    out_bytes.push(b'\n');
                 }
             }
-            out.push_str(&picked.join(&delim.to_string()));
-            out.push('\n');
+            _ => {
+                if let Some(ref spec) = fields {
+                    if !clean.contains(delim) {
+                        if !only_delimited {
+                            out_bytes.extend_from_slice(clean.as_bytes());
+                            out_bytes.push(b'\n');
+                        }
+                        continue;
+                    }
+                    let mut picked = Vec::new();
+                    for (idx, part) in clean.split(delim).enumerate() {
+                        if spec.contains(idx + 1) ^ complement {
+                            picked.push(part);
+                        }
+                    }
+                    out_bytes.extend_from_slice(picked.join(&delim.to_string()).as_bytes());
+                    out_bytes.push(b'\n');
+                }
+            }
         }
     }
-    pipe_bytes(stdout, stderr, out.as_bytes(), b"");
+    pipe_bytes(stdout, stderr, &out_bytes, b"");
     0
 }
 
@@ -318,39 +308,30 @@ fn expand_tr_set(spec: &str) -> Vec<char> {
     out
 }
 
+const TR_SPECS: &[FlagSpec] = &[
+    FlagSpec::flag("delete", Some('d'), Some("delete")),
+    FlagSpec::flag("squeeze", Some('s'), Some("squeeze-repeats")),
+    FlagSpec::flag("complement", Some('c'), Some("complement")),
+    FlagSpec::flag("complement", Some('C'), None),
+];
+
 pub(crate) fn run_tr_sync(
     args: &[String],
     stdin: ShellPipeReader,
     stdout: &mut ShellPipeWriter,
     stderr: &mut ShellPipeWriter,
 ) -> i32 {
-    let mut delete = false;
-    let mut squeeze = false;
-    let mut complement = false;
-    let mut sets = Vec::new();
-    let mut after_dashdash = false;
-
-    for a in args {
-        if !after_dashdash && a == "--" {
-            after_dashdash = true;
-            continue;
+    let parsed = match PosixArgParser::parse("tr", TR_SPECS, args, ParseOptions::default()) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = stderr.write_line(&e);
+            return 1;
         }
-        if !after_dashdash && a.starts_with('-') && a.len() > 1 {
-            for ch in a[1..].chars() {
-                match ch {
-                    'd' => delete = true,
-                    's' => squeeze = true,
-                    'c' | 'C' => complement = true,
-                    other => {
-                        let _ = stderr.write_line(&format!("tr: unsupported flag '-{other}'"));
-                        return 1;
-                    }
-                }
-            }
-        } else {
-            sets.push(a.clone());
-        }
-    }
+    };
+    let delete = parsed.has("delete");
+    let squeeze = parsed.has("squeeze");
+    let complement = parsed.has("complement");
+    let sets = parsed.into_positionals();
     if sets.is_empty() {
         let _ = stderr.write_line("tr: missing set1");
         return 1;
@@ -437,6 +418,11 @@ impl ShellCommand for TeeCommand {
     }
 }
 
+const TEE_SPECS: &[FlagSpec] = &[
+    FlagSpec::flag("append", Some('a'), Some("append")),
+    FlagSpec::flag("ignore_interrupts", Some('i'), Some("ignore-interrupts")),
+];
+
 pub(crate) fn run_tee_sync(
     args: &[String],
     cwd: &Path,
@@ -445,24 +431,15 @@ pub(crate) fn run_tee_sync(
     stdout: &mut ShellPipeWriter,
     stderr: &mut ShellPipeWriter,
 ) -> i32 {
-    let mut append = false;
-    let mut files = Vec::new();
-    let mut after_dashdash = false;
-    for a in args {
-        if !after_dashdash && a == "--" {
-            after_dashdash = true;
-            continue;
-        }
-        if !after_dashdash && (a == "-a" || a == "--append") {
-            append = true;
-        } else if !after_dashdash && a == "-i" {
-        } else if !after_dashdash && a.starts_with('-') && a.len() > 1 {
-            let _ = stderr.write_line(&format!("tee: unsupported flag '{a}'"));
+    let parsed = match PosixArgParser::parse("tee", TEE_SPECS, args, ParseOptions::default()) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = stderr.write_line(&e);
             return 1;
-        } else {
-            files.push(a.clone());
         }
-    }
+    };
+    let append = parsed.has("append");
+    let files = parsed.into_positionals();
     let mut data = Vec::new();
     if let Err(e) = stdin.pipe_to(&mut data) {
         let _ = stderr.write_line(&format!("tee: {e}"));
@@ -603,6 +580,15 @@ fn chunk_xargs_args(base_args: &[String], items: &[String], max_args: Option<usi
     out
 }
 
+const XARGS_SPECS: &[FlagSpec] = &[
+    FlagSpec::flag("null", Some('0'), Some("null")),
+    FlagSpec::flag("no_run_empty", Some('r'), Some("no-run-if-empty")),
+    FlagSpec::flag("trace", Some('t'), Some("verbose")),
+    FlagSpec::usize_range("max_args", Some('n'), Some("max-args"), 1, usize::MAX),
+    FlagSpec::usize_range("max_procs", Some('P'), Some("max-procs"), 0, usize::MAX),
+    FlagSpec::str("replace", Some('I'), Some("replace")),
+];
+
 pub(crate) fn run_xargs_sync(
     args: &[String],
     cwd: &Path,
@@ -612,90 +598,34 @@ pub(crate) fn run_xargs_sync(
     stdout: &mut ShellPipeWriter,
     stderr: &mut ShellPipeWriter,
 ) -> i32 {
-    let mut null_sep = false;
-    let mut no_run_empty = false;
-    let mut max_args: Option<usize> = None;
-    let mut replace_str: Option<String> = None;
-    let mut max_procs: usize = 1;
-    let mut cmd_idx = args.len();
-
-    let mut i = 0;
-    while i < args.len() {
-        let a = &args[i];
-        match a.as_str() {
-            "-0" | "--null" => null_sep = true,
-            "-r" | "--no-run-if-empty" => no_run_empty = true,
-            "-t" => {}
-            "-n" | "--max-args" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    let _ = stderr.write_line("xargs: -n requires a number");
-                    return 1;
-                };
-                match v.parse::<usize>() {
-                    Ok(n) if n > 0 => max_args = Some(n),
-                    _ => {
-                        let _ = stderr.write_line(&format!("xargs: invalid -n '{v}'"));
-                        return 1;
-                    }
-                }
-            }
-            "-P" | "--max-procs" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    let _ = stderr.write_line("xargs: -P requires a number");
-                    return 1;
-                };
-                let parsed = v.parse::<usize>().unwrap_or(1);
-                max_procs = if parsed == 0 {
-                    std::thread::available_parallelism()
-                        .map(|n| n.get())
-                        .unwrap_or(4)
-                        .clamp(1, 16)
-                } else {
-                    parsed.clamp(1, 16)
-                };
-            }
-            "-I" => {
-                i += 1;
-                let Some(v) = args.get(i) else {
-                    let _ = stderr.write_line("xargs: -I requires a placeholder string");
-                    return 1;
-                };
-                replace_str = Some(v.clone());
-            }
-            s if s.starts_with("-n") && s.len() > 2 => {
-                max_args = s[2..].parse::<usize>().ok().filter(|&n| n > 0);
-            }
-            s if s.starts_with("-P") && s.len() > 2 => {
-                let parsed = s[2..].parse::<usize>().unwrap_or(1);
-                max_procs = if parsed == 0 {
-                    std::thread::available_parallelism()
-                        .map(|n| n.get())
-                        .unwrap_or(4)
-                        .clamp(1, 16)
-                } else {
-                    parsed.clamp(1, 16)
-                };
-            }
-            s if s.starts_with("-I") && s.len() > 2 => {
-                replace_str = Some(s[2..].to_string());
-            }
-            "--" => {
-                cmd_idx = i + 1;
-                break;
-            }
-            s if s.starts_with('-') && s.len() > 1 => {
-                let _ = stderr.write_line(&format!("xargs: unsupported flag '{s}'"));
-                return 1;
-            }
-            _ => {
-                cmd_idx = i;
-                break;
-            }
+    let parsed = match PosixArgParser::parse(
+        "xargs",
+        XARGS_SPECS,
+        args,
+        ParseOptions {
+            stop_at_first_positional: true,
+            ..Default::default()
+        },
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = stderr.write_line(&e);
+            return 1;
         }
-        i += 1;
-    }
+    };
+    let null_sep = parsed.has("null");
+    let no_run_empty = parsed.has("no_run_empty");
+    let max_args = parsed.last_usize("max_args");
+    let replace_str = parsed.last_str("replace").map(str::to_string);
+    let max_procs: usize = match parsed.last_usize("max_procs") {
+        Some(0) => std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 16),
+        Some(n) => n.clamp(1, 16),
+        None => 1,
+    };
+    let pos = parsed.into_positionals();
 
     let mut data = Vec::new();
     if let Err(e) = stdin.pipe_to(&mut data) {
@@ -703,8 +633,8 @@ pub(crate) fn run_xargs_sync(
         return 1;
     }
     let items = split_xargs_items(&data, null_sep, replace_str.is_some());
-    let (cmd_name, base_args): (String, Vec<String>) = if cmd_idx < args.len() {
-        (args[cmd_idx].clone(), args[cmd_idx + 1..].to_vec())
+    let (cmd_name, base_args): (String, Vec<String>) = if let Some(first) = pos.first() {
+        (first.clone(), pos[1..].to_vec())
     } else {
         ("echo".to_string(), Vec::new())
     };
@@ -814,6 +744,13 @@ impl ShellCommand for NlCommand {
     }
 }
 
+const NL_SPECS: &[FlagSpec] = &[
+    FlagSpec::str("body_numbering", Some('b'), Some("body-numbering")),
+    FlagSpec::usize_range("width", Some('w'), Some("number-width"), 1, usize::MAX),
+    FlagSpec::str("sep", Some('s'), Some("number-separator")),
+    FlagSpec::usize_range("start", Some('v'), Some("starting-line-number"), 0, usize::MAX),
+];
+
 pub(crate) fn run_nl_sync(
     args: &[String],
     cwd: &Path,
@@ -822,56 +759,25 @@ pub(crate) fn run_nl_sync(
     stdout: &mut ShellPipeWriter,
     stderr: &mut ShellPipeWriter,
 ) -> i32 {
-    let mut number_empty = false;
-    let mut width = 6usize;
-    let mut sep = "\t".to_string();
-    let mut start_num = 1usize;
-    let mut files = Vec::new();
-    let mut after_dashdash = false;
-    let mut i = 0;
-    while i < args.len() {
-        if !after_dashdash && args[i] == "--" {
-            after_dashdash = true;
-            i += 1;
-            continue;
+    let parsed = match PosixArgParser::parse("nl", NL_SPECS, args, ParseOptions::default()) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = stderr.write_line(&e);
+            return 1;
         }
-        if !after_dashdash {
-            match args[i].as_str() {
-                "-ba" => number_empty = true,
-                "-bt" => number_empty = false,
-                "-w" => {
-                    i += 1;
-                    if let Some(v) = args.get(i) {
-                        width = v.parse::<usize>().unwrap_or(6).clamp(1, MAX_FMT_WIDTH);
-                    }
-                }
-                "-s" => {
-                    i += 1;
-                    if let Some(v) = args.get(i) {
-                        sep = v.clone();
-                    }
-                }
-                "-v" => {
-                    i += 1;
-                    if let Some(v) = args.get(i) {
-                        start_num = v.parse().unwrap_or(1);
-                    }
-                }
-                s if s.starts_with("-w") && s.len() > 2 => {
-                    width = s[2..].parse::<usize>().unwrap_or(6).clamp(1, MAX_FMT_WIDTH);
-                }
-                s if s.starts_with("-b") && s.len() > 2 => number_empty = s == "-ba",
-                s if s.starts_with('-') && s.len() > 1 => {
-                    let _ = stderr.write_line(&format!("nl: unsupported flag '{s}'"));
-                    return 1;
-                }
-                _ => files.push(args[i].clone()),
-            }
-        } else {
-            files.push(args[i].clone());
+    };
+    let number_empty = match parsed.last_str("body_numbering") {
+        None | Some("t") => false,
+        Some("a") => true,
+        Some(other) => {
+            let _ = stderr.write_line(&format!("nl: invalid body numbering style '{other}' (expected a or t)"));
+            return 1;
         }
-        i += 1;
-    }
+    };
+    let width = parsed.last_usize("width").unwrap_or(6).min(MAX_FMT_WIDTH);
+    let sep = parsed.last_str("sep").unwrap_or("\t").to_string();
+    let start_num = parsed.last_usize("start").unwrap_or(1);
+    let files = parsed.into_positionals();
     let lines = match read_text_inputs(&files, cwd, ctx, &stdin, "nl", stderr) {
         Ok(l) => l,
         Err(c) => return c,
@@ -918,27 +824,15 @@ impl ShellCommand for StatCommand {
     }
 }
 
+const STAT_SPECS: &[FlagSpec] = &[FlagSpec::flag("lines", Some('l'), Some("lines"))];
+
 pub(crate) fn run_stat_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, String, String) {
-    let mut show_lines = false;
-    let mut paths = Vec::new();
-    let mut after_dashdash = false;
-    for a in args {
-        if !after_dashdash && a == "--" {
-            after_dashdash = true;
-            continue;
-        }
-        if !after_dashdash && (a == "--lines" || a == "-l") {
-            show_lines = true;
-        } else if !after_dashdash && a.starts_with('-') && a.len() > 1 {
-            return (
-                1,
-                String::new(),
-                format!("stat: unsupported flag '{a}' (use --lines)\n"),
-            );
-        } else {
-            paths.push(a.clone());
-        }
-    }
+    let parsed = match PosixArgParser::parse("stat", STAT_SPECS, args, ParseOptions::default()) {
+        Ok(p) => p,
+        Err(e) => return (1, String::new(), format!("{e}\n")),
+    };
+    let show_lines = parsed.has("lines");
+    let paths = parsed.into_positionals();
     if paths.is_empty() {
         return (1, String::new(), "stat: missing operand\n".to_string());
     }
@@ -1008,52 +902,21 @@ impl ShellCommand for DuCommand {
     }
 }
 
+const DU_SPECS: &[FlagSpec] = &[
+    FlagSpec::flag("summarize", Some('s'), Some("summarize")),
+    FlagSpec::flag("human", Some('h'), Some("human-readable")),
+    FlagSpec::usize_range("max_depth", Some('d'), Some("max-depth"), 0, usize::MAX),
+];
+
 pub(crate) fn run_du_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, String, String) {
-    let mut summarize = false;
-    let mut human = false;
-    let mut max_depth: Option<usize> = None;
-    let mut paths = Vec::new();
-    let mut after_dashdash = false;
-    let mut i = 0;
-    while i < args.len() {
-        let a = &args[i];
-        if !after_dashdash && a == "--" {
-            after_dashdash = true;
-            i += 1;
-            continue;
-        }
-        if !after_dashdash && (a == "-d" || a == "--max-depth") {
-            i += 1;
-            let Some(v) = args.get(i) else {
-                return (1, String::new(), "du: -d requires a depth\n".to_string());
-            };
-            match v.parse::<usize>() {
-                Ok(n) => max_depth = Some(n),
-                Err(_) => return (1, String::new(), format!("du: invalid depth '{v}'\n")),
-            }
-        } else if !after_dashdash && a.starts_with("--max-depth=") {
-            let v = &a["--max-depth=".len()..];
-            match v.parse::<usize>() {
-                Ok(n) => max_depth = Some(n),
-                Err(_) => return (1, String::new(), format!("du: invalid depth '{v}'\n")),
-            }
-        } else if !after_dashdash && a.starts_with("-d") && a.len() > 2 && a[2..].bytes().all(|b| b.is_ascii_digit()) {
-            max_depth = a[2..].parse().ok();
-        } else if !after_dashdash && a.starts_with('-') && a.len() > 1 {
-            for ch in a[1..].chars() {
-                match ch {
-                    's' => summarize = true,
-                    'h' => human = true,
-                    other => {
-                        return (1, String::new(), format!("du: unsupported flag '-{other}'\n"));
-                    }
-                }
-            }
-        } else {
-            paths.push(a.clone());
-        }
-        i += 1;
-    }
+    let parsed = match PosixArgParser::parse("du", DU_SPECS, args, ParseOptions::default()) {
+        Ok(p) => p,
+        Err(e) => return (1, String::new(), format!("{e}\n")),
+    };
+    let summarize = parsed.has("summarize");
+    let human = parsed.has("human");
+    let max_depth = parsed.last_usize("max_depth");
+    let mut paths = parsed.into_positionals();
     if paths.is_empty() {
         paths.push(".".to_string());
     }
@@ -1174,15 +1037,16 @@ pub(crate) fn run_path_util_sync(
     cwd: &Path,
     ctx: &ExecCtx,
 ) -> (i32, String, String) {
-    let mut after_dashdash = false;
-    let mut positional = Vec::new();
-    for a in args {
-        if !after_dashdash && a == "--" {
-            after_dashdash = true;
-            continue;
-        }
-        positional.push(a);
-    }
+    let cmd_name = match kind {
+        PathUtilKind::Basename => "basename",
+        PathUtilKind::Dirname => "dirname",
+        PathUtilKind::Realpath => "realpath",
+    };
+    let parsed = match PosixArgParser::parse(cmd_name, &[], args, ParseOptions::default()) {
+        Ok(p) => p,
+        Err(e) => return (1, String::new(), format!("{e}\n")),
+    };
+    let positional = parsed.into_positionals();
     let Some(raw) = positional.first() else {
         return (1, String::new(), "missing path operand\n".to_string());
     };
@@ -1254,23 +1118,15 @@ impl ShellCommand for TouchCommand {
     }
 }
 
+const TOUCH_SPECS: &[FlagSpec] = &[FlagSpec::flag("no_create", Some('c'), Some("no-create"))];
+
 pub(crate) fn run_touch_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, String, String) {
-    let mut no_create = false;
-    let mut files = Vec::new();
-    let mut after_dashdash = false;
-    for a in args {
-        if !after_dashdash && a == "--" {
-            after_dashdash = true;
-            continue;
-        }
-        if !after_dashdash && (a == "-c" || a == "--no-create") {
-            no_create = true;
-        } else if !after_dashdash && a.starts_with('-') && a.len() > 1 {
-            return (1, String::new(), format!("touch: unsupported flag '{a}'\n"));
-        } else {
-            files.push(a.clone());
-        }
-    }
+    let parsed = match PosixArgParser::parse("touch", TOUCH_SPECS, args, ParseOptions::default()) {
+        Ok(p) => p,
+        Err(e) => return (1, String::new(), format!("{e}\n")),
+    };
+    let no_create = parsed.has("no_create");
+    let files = parsed.into_positionals();
     if files.is_empty() {
         return (1, String::new(), "touch: missing file operand\n".to_string());
     }
@@ -1331,16 +1187,60 @@ pub(crate) fn run_printf_sync(args: &[String]) -> (i32, String, String) {
     if args.is_empty() {
         return (0, String::new(), String::new());
     }
-    let start_idx = if args[0] == "--" { 1 } else { 0 };
-    if start_idx >= args.len() {
+    let parsed = match PosixArgParser::parse(
+        "printf",
+        &[],
+        args,
+        ParseOptions {
+            stop_at_first_positional: true,
+            ..Default::default()
+        },
+    ) {
+        Ok(p) => p,
+        Err(e) => return (1, String::new(), format!("{e}\n")),
+    };
+    let pos = parsed.into_positionals();
+    if pos.is_empty() {
         return (0, String::new(), String::new());
     }
-    let formatted = format_printf(&args[start_idx], &args[start_idx + 1..]);
+    let formatted = format_printf(&pos[0], &pos[1..]);
     (0, formatted, String::new())
 }
 
 pub fn format_printf(fmt: &str, args: &[String]) -> String {
     format_printf_inner(fmt, args, true)
+}
+
+fn parse_printf_i64(val: &str) -> i64 {
+    let t = val.trim();
+    if let Ok(n) = t.parse::<i64>() {
+        return n;
+    }
+    if let Ok(u) = t.parse::<u64>() {
+        return u as i64;
+    }
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        if let Ok(u) = u64::from_str_radix(hex, 16) {
+            return u as i64;
+        }
+    }
+    t.parse::<f64>().unwrap_or(0.0) as i64
+}
+
+fn parse_printf_u64(val: &str) -> u64 {
+    let t = val.trim();
+    if let Ok(u) = t.parse::<u64>() {
+        return u;
+    }
+    if let Ok(n) = t.parse::<i64>() {
+        return n as u64;
+    }
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        if let Ok(u) = u64::from_str_radix(hex, 16) {
+            return u;
+        }
+    }
+    t.parse::<f64>().unwrap_or(0.0).max(0.0) as u64
 }
 
 fn format_printf_arg_padded(rendered: String, left_align: bool, zero_pad: bool, width: usize) -> String {
@@ -1355,6 +1255,8 @@ fn format_printf_arg_padded(rendered: String, left_align: bool, zero_pad: bool, 
     } else if zero_pad {
         if let Some(sign) = rendered.chars().next().filter(|c| matches!(c, '-' | '+' | ' ')) {
             format!("{sign}{}{}", "0".repeat(pad), &rendered[sign.len_utf8()..])
+        } else if let Some(prefix) = rendered.get(..2).filter(|p| *p == "0x" || *p == "0X") {
+            format!("{prefix}{}{}", "0".repeat(pad), &rendered[2..])
         } else {
             format!("{}{rendered}", "0".repeat(pad))
         }
@@ -1409,13 +1311,14 @@ fn format_printf_inner(fmt: &str, args: &[String], unescape_fmt: bool) -> String
                 let mut zero_pad = false;
                 let mut plus_sign = false;
                 let mut space_sign = false;
+                let mut alt_form = false;
                 while let Some(&f) = chars.peek() {
                     match f {
                         '-' => left_align = true,
                         '0' => zero_pad = true,
                         '+' => plus_sign = true,
                         ' ' => space_sign = true,
-                        '#' => {}
+                        '#' => alt_form = true,
                         _ => break,
                     }
                     chars.next();
@@ -1469,7 +1372,7 @@ fn format_printf_inner(fmt: &str, args: &[String], unescape_fmt: bool) -> String
                 arg_idx += 1;
                 match kind {
                     'd' | 'i' => {
-                        let n = val.trim().parse::<f64>().unwrap_or(0.0) as i64;
+                        let n = parse_printf_i64(val);
                         let s = if n >= 0 && plus_sign {
                             format!("+{n}")
                         } else if n >= 0 && space_sign {
@@ -1480,20 +1383,35 @@ fn format_printf_inner(fmt: &str, args: &[String], unescape_fmt: bool) -> String
                         out.push_str(&format_printf_arg_padded(s, left_align, zero_pad, width));
                     }
                     'u' => {
-                        let n = val.trim().parse::<f64>().unwrap_or(0.0).max(0.0) as u64;
+                        let n = parse_printf_u64(val);
                         out.push_str(&format_printf_arg_padded(n.to_string(), left_align, zero_pad, width));
                     }
                     'x' => {
-                        let n = val.trim().parse::<f64>().unwrap_or(0.0) as i64;
-                        out.push_str(&format_printf_arg_padded(format!("{n:x}"), left_align, zero_pad, width));
+                        let n = parse_printf_u64(val);
+                        let raw = if alt_form && n != 0 {
+                            format!("0x{n:x}")
+                        } else {
+                            format!("{n:x}")
+                        };
+                        out.push_str(&format_printf_arg_padded(raw, left_align, zero_pad, width));
                     }
                     'X' => {
-                        let n = val.trim().parse::<f64>().unwrap_or(0.0) as i64;
-                        out.push_str(&format_printf_arg_padded(format!("{n:X}"), left_align, zero_pad, width));
+                        let n = parse_printf_u64(val);
+                        let raw = if alt_form && n != 0 {
+                            format!("0X{n:X}")
+                        } else {
+                            format!("{n:X}")
+                        };
+                        out.push_str(&format_printf_arg_padded(raw, left_align, zero_pad, width));
                     }
                     'o' => {
-                        let n = val.trim().parse::<f64>().unwrap_or(0.0) as i64;
-                        out.push_str(&format_printf_arg_padded(format!("{n:o}"), left_align, zero_pad, width));
+                        let n = parse_printf_u64(val);
+                        let raw = if alt_form && n != 0 {
+                            format!("0{n:o}")
+                        } else {
+                            format!("{n:o}")
+                        };
+                        out.push_str(&format_printf_arg_padded(raw, left_align, zero_pad, width));
                     }
                     'f' | 'F' => {
                         let n = val.trim().parse::<f64>().unwrap_or(0.0);
@@ -1548,29 +1466,38 @@ impl ShellCommand for WhichCommand {
     }
 }
 
+const WHICH_SPECS: &[FlagSpec] = &[
+    FlagSpec::flag("all", Some('a'), Some("all")),
+    FlagSpec::flag("silent", Some('s'), Some("silent")),
+];
+
 pub(crate) fn run_which_sync(
     args: &[String],
     cwd: &Path,
     env: &HashMap<std::ffi::OsString, std::ffi::OsString>,
 ) -> (i32, String, String) {
+    let parsed = match PosixArgParser::parse("which", WHICH_SPECS, args, ParseOptions::default()) {
+        Ok(p) => p,
+        Err(e) => return (1, String::new(), format!("{e}\n")),
+    };
+    let silent = parsed.has("silent");
+    let names = parsed.into_positionals();
     let mut code = 0;
     let mut out = String::new();
     let mut err = String::new();
-    let mut after_dashdash = false;
-    for name in args {
-        if !after_dashdash && name == "--" {
-            after_dashdash = true;
-            continue;
-        }
-        if !after_dashdash && name.starts_with('-') {
-            continue;
-        }
+    for name in &names {
         if crate::shell::is_builtin_name(name) {
-            out.push_str(&format!("{name}: fastsh built-in\n"));
+            if !silent {
+                out.push_str(&format!("{name}: fastsh built-in\n"));
+            }
         } else if let Ok(p) = runner_win::resolve_executable(std::ffi::OsStr::new(name), cwd, env) {
-            out.push_str(&format!("{}\n", p.to_string_lossy().replace('\\', "/")));
+            if !silent {
+                out.push_str(&format!("{}\n", p.to_string_lossy().replace('\\', "/")));
+            }
         } else {
-            err.push_str(&format!("{name} not found\n"));
+            if !silent {
+                err.push_str(&format!("{name} not found\n"));
+            }
             code = 1;
         }
     }
@@ -1607,6 +1534,11 @@ impl ShellCommand for EnvCommand {
     }
 }
 
+const ENV_SPECS: &[FlagSpec] = &[
+    FlagSpec::flag("ignore_env", Some('i'), Some("ignore-environment")),
+    FlagSpec::str("unset", Some('u'), Some("unset")),
+];
+
 pub(crate) fn run_env_sync(
     args: &[String],
     cwd: &Path,
@@ -1616,43 +1548,33 @@ pub(crate) fn run_env_sync(
     stdout: &mut ShellPipeWriter,
     stderr: &mut ShellPipeWriter,
 ) -> i32 {
-    let mut clear_env = false;
-    let mut unsets: Vec<String> = Vec::new();
-    let mut assigns: Vec<(String, String)> = Vec::new();
-    let mut cmd_idx = args.len();
-    let mut after_dashdash = false;
-    let mut i = 0;
-
-    while i < args.len() {
-        let a = &args[i];
-        if !after_dashdash && a == "--" {
-            after_dashdash = true;
-            i += 1;
-            continue;
-        }
-        if !after_dashdash && (a == "-i" || a == "--ignore-environment") {
-            clear_env = true;
-        } else if !after_dashdash && a == "-u" {
-            i += 1;
-            let Some(k) = args.get(i) else {
-                let _ = stderr.write_line("env: -u requires a variable name");
-                return 125;
-            };
-            unsets.push(k.clone());
-        } else if !after_dashdash && a.starts_with("--unset=") {
-            unsets.push(a["--unset=".len()..].to_string());
-        } else if !after_dashdash && a.starts_with("-u") && a.len() > 2 {
-            unsets.push(a[2..].to_string());
-        } else if !after_dashdash && a.starts_with('-') && a.len() > 1 {
-            let _ = stderr.write_line(&format!("env: unsupported flag '{a}'"));
+    let parsed = match PosixArgParser::parse(
+        "env",
+        ENV_SPECS,
+        args,
+        ParseOptions {
+            stop_at_first_positional: true,
+            ..Default::default()
+        },
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = stderr.write_line(&e);
             return 125;
-        } else if let Some((k, v)) = a.split_once('=') {
+        }
+    };
+    let clear_env = parsed.has("ignore_env");
+    let unsets: Vec<String> = parsed.strs("unset").into_iter().map(str::to_string).collect();
+    let pos = parsed.into_positionals();
+    let mut assigns: Vec<(String, String)> = Vec::new();
+    let mut cmd_idx = pos.len();
+    for (idx, a) in pos.iter().enumerate() {
+        if let Some((k, v)) = a.split_once('=') {
             assigns.push((k.to_string(), v.to_string()));
         } else {
-            cmd_idx = i;
+            cmd_idx = idx;
             break;
         }
-        i += 1;
     }
 
     let mut env_map: HashMap<std::ffi::OsString, std::ffi::OsString> = if clear_env {
@@ -1682,9 +1604,9 @@ pub(crate) fn run_env_sync(
         env_map.insert(std::ffi::OsString::from(k), std::ffi::OsString::from(v));
     }
 
-    if cmd_idx < args.len() {
-        let cmd_name = &args[cmd_idx];
-        let cmd_args = &args[cmd_idx + 1..];
+    if cmd_idx < pos.len() {
+        let cmd_name = &pos[cmd_idx];
+        let cmd_args = &pos[cmd_idx + 1..];
         let (code, o, e, used_ext) =
             dispatch_subcommand(cmd_name, cmd_args, cwd, &env_map, ctx, stdin);
         if used_ext {
@@ -1780,6 +1702,12 @@ fn wrap_fold_line(line: &str, width: usize, break_spaces: bool, by_bytes: bool, 
     }
 }
 
+const FOLD_SPECS: &[FlagSpec] = &[
+    FlagSpec::flag("spaces", Some('s'), Some("spaces")),
+    FlagSpec::flag("bytes", Some('b'), Some("bytes")),
+    FlagSpec::usize_range("width", Some('w'), Some("width"), 1, usize::MAX),
+];
+
 pub(crate) fn run_fold_sync(
     args: &[String],
     cwd: &Path,
@@ -1788,76 +1716,17 @@ pub(crate) fn run_fold_sync(
     stdout: &mut ShellPipeWriter,
     stderr: &mut ShellPipeWriter,
 ) -> i32 {
-    let mut width = 80usize;
-    let mut break_spaces = false;
-    let mut by_bytes = false;
-    let mut files = Vec::new();
-    let mut after_dashdash = false;
-    let mut i = 0;
-
-    while i < args.len() {
-        let a = &args[i];
-        if !after_dashdash && a == "--" {
-            after_dashdash = true;
-            i += 1;
-            continue;
+    let parsed = match PosixArgParser::parse("fold", FOLD_SPECS, args, ParseOptions::default()) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = stderr.write_line(&e);
+            return 1;
         }
-        if !after_dashdash {
-            match a.as_str() {
-                "-s" | "--spaces" => break_spaces = true,
-                "-b" | "--bytes" => by_bytes = true,
-                "-w" | "--width" => {
-                    i += 1;
-                    let Some(v) = args.get(i) else {
-                        let _ = stderr.write_line("fold: -w requires a width");
-                        return 1;
-                    };
-                    match v.parse::<usize>() {
-                        Ok(w) if w > 0 => width = w,
-                        _ => {
-                            let _ = stderr.write_line(&format!("fold: invalid width '{v}'"));
-                            return 1;
-                        }
-                    }
-                }
-                s if s.starts_with("--width=") => {
-                    let v = &s["--width=".len()..];
-                    match v.parse::<usize>() {
-                        Ok(w) if w > 0 => width = w,
-                        _ => {
-                            let _ = stderr.write_line(&format!("fold: invalid width '{v}'"));
-                            return 1;
-                        }
-                    }
-                }
-                s if s.starts_with("-w") && s.len() > 2 => {
-                    match s[2..].parse::<usize>() {
-                        Ok(w) if w > 0 => width = w,
-                        _ => {
-                            let _ = stderr.write_line(&format!("fold: invalid width '{}'", &s[2..]));
-                            return 1;
-                        }
-                    }
-                }
-                s if s.starts_with('-') && s.len() > 1 => {
-                    for ch in s[1..].chars() {
-                        match ch {
-                            's' => break_spaces = true,
-                            'b' => by_bytes = true,
-                            _ => {
-                                let _ = stderr.write_line(&format!("fold: unsupported flag '{s}'"));
-                                return 1;
-                            }
-                        }
-                    }
-                }
-                _ => files.push(a.clone()),
-            }
-        } else {
-            files.push(a.clone());
-        }
-        i += 1;
-    }
+    };
+    let width = parsed.last_usize("width").unwrap_or(80);
+    let break_spaces = parsed.has("spaces");
+    let by_bytes = parsed.has("bytes");
+    let files = parsed.into_positionals();
 
     let lines = match read_text_inputs(&files, cwd, ctx, &stdin, "fold", stderr) {
         Ok(l) => l,
@@ -1904,19 +1773,14 @@ pub(crate) fn run_compact_sync(
     stdout: &mut ShellPipeWriter,
     stderr: &mut ShellPipeWriter,
 ) -> i32 {
-    let mut files = Vec::new();
-    let mut after_dashdash = false;
-    for a in args {
-        if !after_dashdash && a == "--" {
-            after_dashdash = true;
-            continue;
-        }
-        if !after_dashdash && a.starts_with('-') && a.len() > 1 {
-            let _ = stderr.write_line(&format!("compact: unsupported flag '{a}'"));
+    let parsed = match PosixArgParser::parse("compact", &[], args, ParseOptions::default()) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = stderr.write_line(&e);
             return 1;
         }
-        files.push(a.clone());
-    }
+    };
+    let files = parsed.into_positionals();
     let lines = match read_text_inputs(&files, cwd, ctx, &stdin, "compact", stderr) {
         Ok(l) => l,
         Err(c) => return c,
@@ -1959,13 +1823,14 @@ impl ShellCommand for AwkCommand {
     }
 }
 
+const MAX_EVAL_DEPTH: usize = 128;
+
 #[derive(Clone, Debug, PartialEq)]
 enum AwkTok {
     Ident(String),
     Str(String),
     Regex(String),
     Num(f64),
-    Field(Box<AwkTok>),
     Sym(String),
     Newline,
 }
@@ -1976,7 +1841,8 @@ enum AwkPat {
     Begin,
     End,
     Regex(grep_regex::RegexMatcher),
-    Expr(Vec<AwkTok>),
+    Expr(AwkExpr),
+    Range(AwkExpr, AwkExpr),
 }
 
 #[derive(Clone, Debug)]
@@ -1985,49 +1851,323 @@ struct AwkRule {
     body: Vec<AwkStmt>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AwkUnaryOp {
+    Neg,
+    Pos,
+    Not,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AwkBinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Pow,
+    Concat,
+    Lt,
+    Le,
+    Eq,
+    Ne,
+    Ge,
+    Gt,
+    Match,
+    NotMatch,
+    And,
+    Or,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AwkAssignOp {
+    Assign,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Pow,
+}
+
+#[derive(Clone, Debug)]
+enum AwkLValue {
+    Var(String),
+    Field(Box<AwkExpr>),
+    ArrElem { arr: String, keys: Vec<AwkExpr> },
+}
+
+#[derive(Clone, Debug)]
+enum AwkExpr {
+    Num(f64),
+    Str(String),
+    Regex(String),
+    Var(String),
+    Field(Box<AwkExpr>),
+    Index { arr: String, keys: Vec<AwkExpr> },
+    In { keys: Vec<AwkExpr>, arr: String },
+    Unary { op: AwkUnaryOp, expr: Box<AwkExpr> },
+    PreInc { target: AwkLValue, delta: f64 },
+    PostInc { target: AwkLValue, delta: f64 },
+    BinOp { op: AwkBinOp, lhs: Box<AwkExpr>, rhs: Box<AwkExpr> },
+    Ternary { cond: Box<AwkExpr>, then_e: Box<AwkExpr>, else_e: Box<AwkExpr> },
+    Assign { target: AwkLValue, op: AwkAssignOp, rhs: Box<AwkExpr> },
+    Call { name: String, args: Vec<AwkExpr> },
+}
+
 #[derive(Clone, Debug)]
 enum AwkStmt {
-    Print(Vec<Vec<AwkTok>>),
-    Printf(Vec<Vec<AwkTok>>),
-    Assign { name: String, idx: Option<Vec<AwkTok>>, op: String, rhs: Vec<AwkTok> },
-    AssignField { idx_toks: Vec<AwkTok>, op: String, rhs: Vec<AwkTok> },
-    Inc { name: String, idx: Option<Vec<AwkTok>>, delta: f64 },
-    Delete { arr: String, idx: Option<Vec<AwkTok>> },
-    If { cond: Vec<AwkTok>, then_b: Vec<AwkStmt>, else_b: Vec<AwkStmt> },
+    Print(Vec<AwkExpr>),
+    Printf(Vec<AwkExpr>),
+    Delete { arr: String, keys: Option<Vec<AwkExpr>> },
+    If { cond: AwkExpr, then_b: Vec<AwkStmt>, else_b: Vec<AwkStmt> },
     ForIn { var: String, arr: String, body: Vec<AwkStmt> },
     ForC {
         init: Option<Box<AwkStmt>>,
-        cond: Vec<AwkTok>,
+        cond: Option<AwkExpr>,
         step: Option<Box<AwkStmt>>,
         body: Vec<AwkStmt>,
     },
-    While { cond: Vec<AwkTok>, body: Vec<AwkStmt> },
+    While { cond: AwkExpr, body: Vec<AwkStmt> },
     Break,
     Continue,
     Next,
-    Exit(Option<Vec<AwkTok>>),
-    ExprStmt(Vec<AwkTok>),
+    Exit(Option<AwkExpr>),
+    ExprStmt(AwkExpr),
+    Noop,
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
+enum AwkVal {
+    #[default]
+    Uninit,
+    Num(f64),
+    Str(String),
+    NumStr(String, f64),
+}
+
+impl AwkVal {
+    fn from_input(s: String) -> Self {
+        if let Some(n) = parse_strict_awk_num(&s) {
+            AwkVal::NumStr(s, n)
+        } else {
+            AwkVal::Str(s)
+        }
+    }
+
+    fn as_num(&self) -> f64 {
+        match self {
+            AwkVal::Uninit => 0.0,
+            AwkVal::Num(n) | AwkVal::NumStr(_, n) => *n,
+            AwkVal::Str(s) => parse_awk_num_prefix(s),
+        }
+    }
+
+    fn to_awk_str(&self) -> Cow<'_, str> {
+        match self {
+            AwkVal::Uninit => Cow::Borrowed(""),
+            AwkVal::Num(n) => Cow::Owned(fmt_awk_num(*n)),
+            AwkVal::Str(s) | AwkVal::NumStr(s, _) => Cow::Borrowed(s.as_str()),
+        }
+    }
+
+    fn is_truthy(&self) -> bool {
+        match self {
+            AwkVal::Uninit => false,
+            AwkVal::Num(n) | AwkVal::NumStr(_, n) => *n != 0.0 && !n.is_nan(),
+            AwkVal::Str(s) => !s.is_empty(),
+        }
+    }
+
+    fn is_numeric_for_cmp(&self) -> bool {
+        matches!(self, AwkVal::Num(_) | AwkVal::NumStr(_, _))
+    }
+}
+
+fn norm_zero(n: f64) -> f64 {
+    if n == 0.0 { 0.0 } else { n }
+}
+
+fn parse_awk_num_span(s: &str) -> Option<(f64, usize)> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let start = i;
+    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        i += 1;
+    }
+    let mut has_digits = false;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        has_digits = true;
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            has_digits = true;
+            i += 1;
+        }
+    }
+    if !has_digits {
+        return None;
+    }
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        let exp_start = i;
+        i += 1;
+        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+            i += 1;
+        }
+        let mut exp_digits = false;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            exp_digits = true;
+            i += 1;
+        }
+        if !exp_digits {
+            i = exp_start;
+        }
+    }
+    let f = s[start..i].parse::<f64>().ok()?;
+    if f.is_finite() {
+        Some((norm_zero(f), i))
+    } else {
+        None
+    }
+}
+
+fn parse_strict_awk_num(s: &str) -> Option<f64> {
+    let (n, end) = parse_awk_num_span(s)?;
+    if s[end..].trim().is_empty() {
+        Some(n)
+    } else {
+        None
+    }
+}
+
+fn parse_awk_num_prefix(s: &str) -> f64 {
+    parse_awk_num_span(s).map(|(n, _)| n).unwrap_or(0.0)
+}
+
+fn awk_cmp(a: &AwkVal, b: &AwkVal) -> std::cmp::Ordering {
+    match (a, b) {
+        (AwkVal::Uninit, AwkVal::Uninit) => std::cmp::Ordering::Equal,
+        (AwkVal::Uninit, AwkVal::Num(n)) | (AwkVal::Uninit, AwkVal::NumStr(_, n)) => {
+            0.0f64.total_cmp(&norm_zero(*n))
+        }
+        (AwkVal::Num(n), AwkVal::Uninit) | (AwkVal::NumStr(_, n), AwkVal::Uninit) => {
+            norm_zero(*n).total_cmp(&0.0)
+        }
+        (AwkVal::Uninit, AwkVal::Str(s)) => "".cmp(s.as_str()),
+        (AwkVal::Str(s), AwkVal::Uninit) => s.as_str().cmp(""),
+        _ if a.is_numeric_for_cmp() && b.is_numeric_for_cmp() => {
+            norm_zero(a.as_num()).total_cmp(&norm_zero(b.as_num()))
+        }
+        _ => a.to_awk_str().cmp(&b.to_awk_str()),
+    }
+}
+
+fn unescape_awk_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('a') => out.push('\x07'),
+            Some('b') => out.push('\x08'),
+            Some('f') => out.push('\x0c'),
+            Some('v') => out.push('\x0b'),
+            Some('\\') => out.push('\\'),
+            Some('"') => out.push('"'),
+            Some('\'') => out.push('\''),
+            Some('/') => out.push('/'),
+            Some(d @ '0'..='7') => {
+                let mut val = (d as u8 - b'0') as u32;
+                for _ in 0..2 {
+                    if let Some(&nd @ '0'..='7') = chars.peek() {
+                        chars.next();
+                        val = val * 8 + (nd as u8 - b'0') as u32;
+                    } else {
+                        break;
+                    }
+                }
+                if let Some(ch) = char::from_u32(val) {
+                    out.push(ch);
+                }
+            }
+            Some('x') => {
+                let mut hex = String::new();
+                for _ in 0..2 {
+                    if let Some(&hc) = chars.peek() {
+                        if hc.is_ascii_hexdigit() {
+                            hex.push(hc);
+                            chars.next();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                if let Ok(v) = u32::from_str_radix(&hex, 16) {
+                    if let Some(ch) = char::from_u32(v) {
+                        out.push(ch);
+                    }
+                } else {
+                    out.push('x');
+                }
+            }
+            Some(other) => out.push(other),
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
 struct AwkVm {
-    vars: HashMap<String, String>,
-    arrays: HashMap<String, HashMap<String, String>>,
-    num_vars: HashMap<String, f64>,
-    num_arrs: HashMap<String, HashMap<String, f64>>,
+    vars: HashMap<String, AwkVal>,
+    arrays: HashMap<String, HashMap<String, AwkVal>>,
     pinned: u8,
-    fields: Vec<String>,
+    fields: Vec<AwkVal>,
     nr: usize,
     fnr: usize,
     fs: String,
     ofs: String,
+    subsep: String,
     out: String,
     next_flag: bool,
     break_flag: bool,
     continue_flag: bool,
     exit_code: Option<i32>,
-    regex_cache: HashMap<String, Option<grep_regex::RegexMatcher>>,
+    regex_cache: HashMap<String, Result<grep_regex::RegexMatcher, String>>,
     stats: Option<Arc<ExecStats>>,
+}
+
+impl Default for AwkVm {
+    fn default() -> Self {
+        Self {
+            vars: HashMap::new(),
+            arrays: HashMap::new(),
+            pinned: 0,
+            fields: Vec::new(),
+            nr: 0,
+            fnr: 0,
+            fs: " ".to_string(),
+            ofs: " ".to_string(),
+            subsep: "\x1c".to_string(),
+            out: String::new(),
+            next_flag: false,
+            break_flag: false,
+            continue_flag: false,
+            exit_code: None,
+            regex_cache: HashMap::new(),
+            stats: None,
+        }
+    }
 }
 
 impl AwkVm {
@@ -2037,423 +2177,452 @@ impl AwkVm {
             .is_some_and(|s| s.abort_flag.load(Ordering::Relaxed))
     }
 
-    fn push_field(&mut self, n: &mut usize, s: &str) {
-        if *n < self.fields.len() { self.fields[*n].clear(); self.fields[*n].push_str(s); }
-        else { self.fields.push(s.to_string()); }
-        *n += 1;
-    }
-
     fn split_fields(&mut self, line: &str) {
-        let mut n = 0usize;
-        self.push_field(&mut n, line);
+        self.fields.clear();
+        self.fields.push(AwkVal::from_input(line.to_string()));
         if self.fs == " " {
             for part in line.split_whitespace() {
-                self.push_field(&mut n, part);
+                self.fields.push(AwkVal::from_input(part.to_string()));
             }
         } else if self.fs.chars().count() == 1 {
-            let delim = self.fs.chars().next().unwrap();
-            for part in line.split(delim) {
-                self.push_field(&mut n, part);
+            if !line.is_empty() {
+                let delim = self.fs.chars().next().unwrap();
+                for part in line.split(delim) {
+                    self.fields.push(AwkVal::from_input(part.to_string()));
+                }
             }
         } else if let Ok(rm) = RegexMatcherBuilder::new().build(&self.fs) {
-            let mut last = 0usize;
-            let _ = rm.find_iter(line.as_bytes(), |m| {
-                if let Some(seg) = line.get(last..m.start()) {
-                    self.push_field(&mut n, seg);
-                    last = m.end();
-                    true
-                } else {
-                    false
-                }
-            });
-            self.push_field(&mut n, line.get(last..).unwrap_or(""));
-        } else {
-            for part in line.split(&self.fs.clone()) {
-                self.push_field(&mut n, part);
+            if !line.is_empty() {
+                let mut last = 0usize;
+                let _ = rm.find_iter(line.as_bytes(), |m| {
+                    if let Some(seg) = line.get(last..m.start()) {
+                        self.fields.push(AwkVal::from_input(seg.to_string()));
+                        last = m.end();
+                        true
+                    } else {
+                        false
+                    }
+                });
+                self.fields
+                    .push(AwkVal::from_input(line.get(last..).unwrap_or("").to_string()));
             }
-        }
-        self.fields.truncate(n);
-        self.pinned = 0;
-    }
-
-    fn field(&self, idx: usize) -> &str {
-        self.fields.get(idx).map(String::as_str).unwrap_or("")
-    }
-
-    fn set_field(&mut self, idx: usize, val: String) {
-        if idx == 0 {
-            self.split_fields(&val);
-            return;
-        }
-        if idx >= self.fields.len() {
-            self.fields.resize(idx + 1, String::new());
-        }
-        self.fields[idx] = val;
-        let rebuilt = self.fields[1..].join(&self.ofs);
-        if self.fields.is_empty() {
-            self.fields.push(rebuilt);
-        } else {
-            self.fields[0] = rebuilt;
+        } else if !line.is_empty() {
+            for part in line.split(&self.fs) {
+                self.fields.push(AwkVal::from_input(part.to_string()));
+            }
         }
         self.pinned &= !awk_pin("NF");
     }
 
-    fn get_var(&self, name: &str) -> String {
+    fn field_val(&self, idx: usize) -> AwkVal {
+        self.fields.get(idx).cloned().unwrap_or(AwkVal::Uninit)
+    }
+
+    fn field_str(&self, idx: usize) -> Cow<'_, str> {
+        self.fields
+            .get(idx)
+            .map(AwkVal::to_awk_str)
+            .unwrap_or(Cow::Borrowed(""))
+    }
+
+    fn set_field(&mut self, idx: usize, val: AwkVal) {
+        if idx == 0 {
+            let s = val.to_awk_str().into_owned();
+            self.split_fields(&s);
+            return;
+        }
+        if idx >= self.fields.len() {
+            self.fields.resize(idx + 1, AwkVal::Str(String::new()));
+        }
+        self.fields[idx] = val;
+        let rebuilt = self.fields[1..]
+            .iter()
+            .map(|v| v.to_awk_str())
+            .collect::<Vec<_>>()
+            .join(&self.ofs);
+        if self.fields.is_empty() {
+            self.fields.push(AwkVal::Str(rebuilt));
+        } else {
+            self.fields[0] = AwkVal::from_input(rebuilt);
+        }
+        self.pinned &= !awk_pin("NF");
+    }
+
+    fn get_var(&self, name: &str) -> AwkVal {
         let pin = awk_pin(name);
         if pin != 0 && (self.pinned & pin) == 0 {
-            return match name { "NR" => self.nr.to_string(), "FNR" => self.fnr.to_string(), _ => self.fields.len().saturating_sub(1).to_string() };
+            let n = match name {
+                "NR" => self.nr as f64,
+                "FNR" => self.fnr as f64,
+                _ => self.fields.len().saturating_sub(1) as f64,
+            };
+            return AwkVal::Num(n);
         }
-        if let Some(n) = self.num_vars.get(name) { return fmt_awk_num(*n); }
-        self.vars.get(name).cloned().unwrap_or_default()
+        match name {
+            "FS" if !self.vars.contains_key("FS") => AwkVal::Str(self.fs.clone()),
+            "OFS" if !self.vars.contains_key("OFS") => AwkVal::Str(self.ofs.clone()),
+            "SUBSEP" if !self.vars.contains_key("SUBSEP") => AwkVal::Str(self.subsep.clone()),
+            _ => self.vars.get(name).cloned().unwrap_or(AwkVal::Uninit),
+        }
     }
 
-    fn set_var(&mut self, name: String, val: String) {
-        self.num_vars.remove(&name); self.pinned |= awk_pin(&name); self.vars.insert(name, val);
+    fn set_var(&mut self, name: String, val: AwkVal) {
+        self.pinned |= awk_pin(&name);
+        if name == "FS" {
+            self.fs = val.to_awk_str().into_owned();
+        } else if name == "OFS" {
+            self.ofs = val.to_awk_str().into_owned();
+        } else if name == "SUBSEP" {
+            self.subsep = val.to_awk_str().into_owned();
+        }
+        self.vars.insert(name, val);
     }
 
-    fn num_get_var(&self, name: &str) -> f64 {
-        let pin = awk_pin(name);
-        if pin == 0 || (self.pinned & pin) != 0 { if let Some(n) = self.num_vars.get(name) { return *n; } }
-        self.get_var(name).trim().parse().unwrap_or(0.0)
-    }
-
-    fn num_set_var(&mut self, name: &str, v: f64) {
-        self.pinned |= awk_pin(name);
-        if let Some(slot) = self.num_vars.get_mut(name) { *slot = v; } else { self.num_vars.insert(name.to_string(), v); }
-    }
-
-    fn get_arr(&self, name: &str, key: &str) -> String {
-        if let Some(n) = self.num_arrs.get(name).and_then(|m| m.get(key)) { return fmt_awk_num(*n); }
+    fn get_arr(&self, name: &str, key: &str) -> AwkVal {
         self.arrays
             .get(name)
             .and_then(|m| m.get(key))
             .cloned()
-            .unwrap_or_default()
+            .unwrap_or(AwkVal::Uninit)
     }
 
-    fn set_arr(&mut self, name: &str, key: String, val: String) {
-        if let Some(m) = self.num_arrs.get_mut(name) { m.remove(&key); }
+    fn set_arr(&mut self, name: &str, key: String, val: AwkVal) {
         self.arrays.entry(name.to_string()).or_default().insert(key, val);
     }
 
-    fn num_get_arr(&self, name: &str, key: &str) -> f64 {
-        self.num_arrs.get(name).and_then(|m| m.get(key)).copied().unwrap_or_else(|| self.get_arr(name, key).trim().parse().unwrap_or(0.0))
-    }
-
-    fn num_set_arr(&mut self, name: &str, key: String, v: f64) {
-        if let Some(slot) = self.num_arrs.get_mut(name).and_then(|m| m.get_mut(&key)) { *slot = v; return; }
-        let _ = self.arrays.entry(name.to_string()).or_default().entry(key.clone()).or_default();
-        self.num_arrs.entry(name.to_string()).or_default().insert(key, v);
-    }
-
-    fn num_assign(&mut self, name: &str, idx: &Option<Vec<AwkTok>>, op: &str, rval: &str) {
-        let b = rval.trim().parse::<f64>().unwrap_or(0.0);
-        if let Some(key_toks) = idx {
-            let key = self.eval_tokens(key_toks);
-            self.num_set_arr(name, key.clone(), awk_binop(op, self.num_get_arr(name, &key), b));
-        } else if name == "FS" || name == "OFS" {
-            let s = fmt_awk_num(awk_binop(op, self.num_get_var(name), b));
-            if name == "FS" { self.fs = s.clone(); } else { self.ofs = s.clone(); }
-            self.set_var(name.to_string(), s);
-        } else { self.num_set_var(name, awk_binop(op, self.num_get_var(name), b)); }
-    }
-
-    fn match_regex(&mut self, pat: &str, hay: &str) -> bool {
+    fn match_regex(&mut self, pat: &str, hay: &str) -> Result<bool, String> {
         if !self.regex_cache.contains_key(pat) {
-            let compiled = RegexMatcherBuilder::new().build(pat).ok();
+            let compiled = RegexMatcherBuilder::new()
+                .build(pat)
+                .map_err(|e| format!("awk: invalid regex /{pat}/: {e}"));
             self.regex_cache.insert(pat.to_string(), compiled);
         }
-        self.regex_cache
-            .get(pat)
-            .and_then(|opt| opt.as_ref())
-            .and_then(|rm| rm.is_match(hay.as_bytes()).ok())
-            .unwrap_or(false)
+        match self.regex_cache.get(pat) {
+            Some(Ok(rm)) => Ok(rm.is_match(hay.as_bytes()).unwrap_or(false)),
+            Some(Err(e)) => Err(e.clone()),
+            None => Ok(false),
+        }
     }
 
-    fn eval_tokens(&mut self, toks: &[AwkTok]) -> String {
-        if toks.is_empty() {
-            return String::new();
+    fn eval_keys(&mut self, keys: &[AwkExpr], depth: usize) -> Result<String, String> {
+        if keys.len() == 1 {
+            return Ok(self.eval_expr(&keys[0], depth + 1)?.to_awk_str().into_owned());
         }
-        // Binary logical || / &&
-        if let Some(pos) = find_top_sym(toks, "||") {
-            let l = is_truthy(&self.eval_tokens(&toks[..pos]));
-            let r = if l { true } else { is_truthy(&self.eval_tokens(&toks[pos + 1..])) };
-            return if l || r { "1" } else { "0" }.to_string();
+        let mut parts = Vec::with_capacity(keys.len());
+        for k in keys {
+            parts.push(self.eval_expr(k, depth + 1)?.to_awk_str().into_owned());
         }
-        if let Some(pos) = find_top_sym(toks, "&&") {
-            let l = is_truthy(&self.eval_tokens(&toks[..pos]));
-            if !l {
-                return "0".to_string();
-            }
-            let r = is_truthy(&self.eval_tokens(&toks[pos + 1..]));
-            return if r { "1" } else { "0" }.to_string();
-        }
-        // Regex match ~ / !~
-        for op in ["~", "!~"] {
-            if let Some(pos) = find_top_sym(toks, op) {
-                let lhs = self.eval_tokens(&toks[..pos]);
-                let pat = match toks.get(pos + 1) {
-                    Some(AwkTok::Regex(r)) => r.clone(),
-                    _ => self.eval_tokens(&toks[pos + 1..]),
-                };
-                let matched = self.match_regex(&pat, &lhs);
-                let ok = if op == "~" { matched } else { !matched };
-                return if ok { "1" } else { "0" }.to_string();
-            }
-        }
-        // Comparisons
-        for op in ["==", "!=", "<=", ">=", "<", ">"] {
-            if let Some(pos) = find_top_sym(toks, op) {
-                let l = self.eval_tokens(&toks[..pos]);
-                let r = self.eval_tokens(&toks[pos + 1..]);
-                let res = match (l.trim().parse::<f64>(), r.trim().parse::<f64>()) {
-                    (Ok(a), Ok(b)) => match op {
-                        "==" => a == b,
-                        "!=" => a != b,
-                        "<" => a < b,
-                        "<=" => a <= b,
-                        ">" => a > b,
-                        ">=" => a >= b,
-                        _ => false,
-                    },
-                    _ => match op {
-                        "==" => l == r,
-                        "!=" => l != r,
-                        "<" => l < r,
-                        "<=" => l <= r,
-                        ">" => l > r,
-                        ">=" => l >= r,
-                        _ => false,
-                    },
-                };
-                return if res { "1" } else { "0" }.to_string();
-            }
-        }
-        // Addition / Subtraction (skip unary leading +/- and +/- right after another operator)
-        if let Some(pos) = find_top_add_sub_rev(toks) {
-            let a = self.eval_tokens(&toks[..pos]).trim().parse::<f64>().unwrap_or(0.0);
-            let b = self.eval_tokens(&toks[pos + 1..]).trim().parse::<f64>().unwrap_or(0.0);
-            let v = if matches!(&toks[pos], AwkTok::Sym(s) if s == "+") { a + b } else { a - b };
-            return fmt_awk_num(v);
-        }
-        // Mul / Div / Mod
-        if let Some(pos) = find_top_sym_rev(toks, &["*", "/", "%"]) {
-            let a = self.eval_tokens(&toks[..pos]).trim().parse::<f64>().unwrap_or(0.0);
-            let b = self.eval_tokens(&toks[pos + 1..]).trim().parse::<f64>().unwrap_or(0.0);
-            let op = match &toks[pos] {
-                AwkTok::Sym(s) => s.as_str(),
-                _ => "*",
-            };
-            let v = match op {
-                "*" => a * b,
-                "/" => if b != 0.0 { a / b } else { 0.0 },
-                "%" if b != 0.0 => a % b,
-                _ => 0.0,
-            };
-            return fmt_awk_num(v);
-        }
-
-        // Unary ! or -
-        if let Some(AwkTok::Sym(s)) = toks.first() {
-            if s == "!" {
-                return if is_truthy(&self.eval_tokens(&toks[1..])) { "0" } else { "1" }.to_string();
-            }
-            if s == "-" && toks.len() > 1 {
-                let n = self.eval_tokens(&toks[1..]).trim().parse::<f64>().unwrap_or(0.0);
-                return fmt_awk_num(-n);
-            }
-        }
-
-        // Parenthesized expression (only if outermost parens match the entire slice)
-        if matches!(toks.first(), Some(AwkTok::Sym(s)) if s == "(")
-            && matching_close(toks, 0, "(", ")") == Some(toks.len() - 1)
-        {
-            return self.eval_tokens(&toks[1..toks.len() - 1]);
-        }
-
-        // Dynamic field $(expr)
-        if matches!(toks.first(), Some(AwkTok::Sym(s)) if s == "$") {
-            if matches!(toks.get(1), Some(AwkTok::Sym(s)) if s == "(")
-                && matching_close(toks, 1, "(", ")") == Some(toks.len() - 1)
-            {
-                let idx_val = self
-                    .eval_tokens(&toks[2..toks.len() - 1])
-                    .trim()
-                    .parse::<usize>()
-                    .unwrap_or(0);
-                return self.field(idx_val).to_string();
-            }
-            if toks.len() == 2 {
-                let idx_val = self.eval_tokens(&toks[1..2]).trim().parse::<usize>().unwrap_or(0);
-                return self.field(idx_val).to_string();
-            }
-        }
-
-        // Built-in functions / array indexing
-        if toks.len() >= 3 {
-            if let (AwkTok::Ident(fn_name), Some(AwkTok::Sym(op)), Some(AwkTok::Sym(cl))) =
-                (&toks[0], toks.get(1), toks.last())
-            {
-                if op == "(" && cl == ")" && matching_close(toks, 1, "(", ")") == Some(toks.len() - 1) {
-                    let arg_groups = split_top_commas(&toks[2..toks.len() - 1]);
-                    return self.call_builtin(fn_name, &arg_groups);
-                }
-                if op == "[" && cl == "]" && matching_close(toks, 1, "[", "]") == Some(toks.len() - 1) {
-                    let key = self.eval_tokens(&toks[2..toks.len() - 1]);
-                    return self.get_arr(fn_name, &key);
-                }
-            }
-        }
-
-        if toks.len() == 1 {
-            return match &toks[0] {
-                AwkTok::Str(s) => s.clone(),
-                AwkTok::Num(n) => fmt_awk_num(*n),
-                AwkTok::Regex(r) => {
-                    let line = self.field(0).to_string();
-                    let m = self.match_regex(r, &line);
-                    if m { "1" } else { "0" }.to_string()
-                }
-                AwkTok::Ident(id) => self.get_var(id),
-                AwkTok::Field(inner) => {
-                    let idx_val = self
-                        .eval_tokens(std::slice::from_ref(inner.as_ref()))
-                        .trim()
-                        .parse::<usize>()
-                        .unwrap_or(0);
-                    self.field(idx_val).to_string()
-                }
-                AwkTok::Sym(_) | AwkTok::Newline => String::new(),
-            };
-        }
-
-        // Adjacent concatenation of primary expressions
-        let mut concat = String::new();
-        let mut idx = 0;
-        while idx < toks.len() {
-            if matches!(toks.get(idx), Some(AwkTok::Sym(s)) if s == "(") {
-                if let Some(end) = matching_close(toks, idx, "(", ")") {
-                    concat.push_str(&self.eval_tokens(&toks[idx + 1..end]));
-                    idx = end + 1;
-                    continue;
-                }
-            }
-            if matches!(toks.get(idx), Some(AwkTok::Sym(s)) if s == "$") {
-                if matches!(toks.get(idx + 1), Some(AwkTok::Sym(s)) if s == "(") {
-                    if let Some(end) = matching_close(toks, idx + 1, "(", ")") {
-                        let f_idx = self
-                            .eval_tokens(&toks[idx + 2..end])
-                            .trim()
-                            .parse::<usize>()
-                            .unwrap_or(0);
-                        concat.push_str(self.field(f_idx));
-                        idx = end + 1;
-                        continue;
-                    }
-                } else if idx + 1 < toks.len() {
-                    let f_idx = self
-                        .eval_tokens(&toks[idx + 1..idx + 2])
-                        .trim()
-                        .parse::<usize>()
-                        .unwrap_or(0);
-                    concat.push_str(self.field(f_idx));
-                    idx += 2;
-                    continue;
-                }
-            }
-            if let Some(AwkTok::Ident(name)) = toks.get(idx) {
-                if matches!(toks.get(idx + 1), Some(AwkTok::Sym(s)) if s == "(") {
-                    if let Some(end) = matching_close(toks, idx + 1, "(", ")") {
-                        let arg_groups = split_top_commas(&toks[idx + 2..end]);
-                        concat.push_str(&self.call_builtin(name, &arg_groups));
-                        idx = end + 1;
-                        continue;
-                    }
-                }
-                if matches!(toks.get(idx + 1), Some(AwkTok::Sym(s)) if s == "[") {
-                    if let Some(end) = matching_close(toks, idx + 1, "[", "]") {
-                        let k = self.eval_tokens(&toks[idx + 2..end]);
-                        concat.push_str(&self.get_arr(name, &k));
-                        idx = end + 1;
-                        continue;
-                    }
-                }
-            }
-            concat.push_str(&self.eval_tokens(&toks[idx..idx + 1]));
-            idx += 1;
-        }
-        concat
+        Ok(parts.join(&self.subsep))
     }
 
-    fn call_builtin(&mut self, name: &str, args: &[Vec<AwkTok>]) -> String {
+    fn eval_lvalue_get(&mut self, lv: &AwkLValue, depth: usize) -> Result<(AwkVal, Option<String>, Option<usize>), String> {
+        match lv {
+            AwkLValue::Var(name) => Ok((self.get_var(name), None, None)),
+            AwkLValue::Field(idx_expr) => {
+                let raw = self.eval_expr(idx_expr, depth + 1)?.as_num();
+                let idx = if raw < 0.0 || !raw.is_finite() { 0 } else { raw as usize };
+                Ok((self.field_val(idx), None, Some(idx)))
+            }
+            AwkLValue::ArrElem { arr, keys } => {
+                let key = self.eval_keys(keys, depth + 1)?;
+                let val = self.get_arr(arr, &key);
+                Ok((val, Some(key), None))
+            }
+        }
+    }
+
+    fn eval_lvalue_set(&mut self, lv: &AwkLValue, key_opt: Option<String>, idx_opt: Option<usize>, val: AwkVal) {
+        match lv {
+            AwkLValue::Var(name) => self.set_var(name.clone(), val),
+            AwkLValue::Field(_) => self.set_field(idx_opt.unwrap_or(0), val),
+            AwkLValue::ArrElem { arr, .. } => self.set_arr(arr, key_opt.unwrap_or_default(), val),
+        }
+    }
+
+    fn eval_expr(&mut self, expr: &AwkExpr, depth: usize) -> Result<AwkVal, String> {
+        if self.aborted() {
+            return Err("awk: aborted".into());
+        }
+        if depth > MAX_EVAL_DEPTH {
+            return Err("awk: expression nesting exceeds maximum depth".into());
+        }
+        match expr {
+            AwkExpr::Num(n) => Ok(AwkVal::Num(*n)),
+            AwkExpr::Str(s) => Ok(AwkVal::Str(s.clone())),
+            AwkExpr::Regex(r) => {
+                let line = self.field_str(0).into_owned();
+                let m = self.match_regex(r, &line)?;
+                Ok(AwkVal::Num(if m { 1.0 } else { 0.0 }))
+            }
+            AwkExpr::Var(name) => Ok(self.get_var(name)),
+            AwkExpr::Field(idx_expr) => {
+                let raw = self.eval_expr(idx_expr, depth + 1)?.as_num();
+                let idx = if raw < 0.0 || !raw.is_finite() { 0 } else { raw as usize };
+                Ok(self.field_val(idx))
+            }
+            AwkExpr::Index { arr, keys } => {
+                let key = self.eval_keys(keys, depth + 1)?;
+                Ok(self.get_arr(arr, &key))
+            }
+            AwkExpr::In { keys, arr } => {
+                let key = self.eval_keys(keys, depth + 1)?;
+                let has = self.arrays.get(arr).is_some_and(|m| m.contains_key(&key));
+                Ok(AwkVal::Num(if has { 1.0 } else { 0.0 }))
+            }
+            AwkExpr::Unary { op, expr } => {
+                let v = self.eval_expr(expr, depth + 1)?;
+                Ok(match op {
+                    AwkUnaryOp::Neg => AwkVal::Num(-v.as_num()),
+                    AwkUnaryOp::Pos => AwkVal::Num(v.as_num()),
+                    AwkUnaryOp::Not => AwkVal::Num(if v.is_truthy() { 0.0 } else { 1.0 }),
+                })
+            }
+            AwkExpr::PreInc { target, delta } => {
+                let (cur, key_opt, idx_opt) = self.eval_lvalue_get(target, depth + 1)?;
+                let next = AwkVal::Num(cur.as_num() + *delta);
+                self.eval_lvalue_set(target, key_opt, idx_opt, next.clone());
+                Ok(next)
+            }
+            AwkExpr::PostInc { target, delta } => {
+                let (cur, key_opt, idx_opt) = self.eval_lvalue_get(target, depth + 1)?;
+                let old_num = cur.as_num();
+                let next = AwkVal::Num(old_num + *delta);
+                self.eval_lvalue_set(target, key_opt, idx_opt, next);
+                Ok(AwkVal::Num(old_num))
+            }
+            AwkExpr::Assign { target, op, rhs } => {
+                if *op == AwkAssignOp::Assign {
+                    let rval = self.eval_expr(rhs, depth + 1)?;
+                    let (_, key_opt, idx_opt) = self.eval_lvalue_get(target, depth + 1)?;
+                    self.eval_lvalue_set(target, key_opt, idx_opt, rval.clone());
+                    Ok(rval)
+                } else {
+                    let (cur, key_opt, idx_opt) = self.eval_lvalue_get(target, depth + 1)?;
+                    let rval = self.eval_expr(rhs, depth + 1)?;
+                    let a = cur.as_num();
+                    let b = rval.as_num();
+                    let v = match op {
+                        AwkAssignOp::Add => a + b,
+                        AwkAssignOp::Sub => a - b,
+                        AwkAssignOp::Mul => a * b,
+                        AwkAssignOp::Div => {
+                            if b == 0.0 {
+                                return Err("awk: division by zero".into());
+                            }
+                            a / b
+                        }
+                        AwkAssignOp::Mod => {
+                            if b == 0.0 {
+                                return Err("awk: modulo by zero".into());
+                            }
+                            a % b
+                        }
+                        AwkAssignOp::Pow => a.powf(b),
+                        AwkAssignOp::Assign => unreachable!(),
+                    };
+                    let nv = AwkVal::Num(v);
+                    self.eval_lvalue_set(target, key_opt, idx_opt, nv.clone());
+                    Ok(nv)
+                }
+            }
+            AwkExpr::Ternary { cond, then_e, else_e } => {
+                if self.eval_expr(cond, depth + 1)?.is_truthy() {
+                    self.eval_expr(then_e, depth + 1)
+                } else {
+                    self.eval_expr(else_e, depth + 1)
+                }
+            }
+            AwkExpr::BinOp { op, lhs, rhs } => match op {
+                AwkBinOp::Or => {
+                    if self.eval_expr(lhs, depth + 1)?.is_truthy() {
+                        Ok(AwkVal::Num(1.0))
+                    } else {
+                        Ok(AwkVal::Num(if self.eval_expr(rhs, depth + 1)?.is_truthy() { 1.0 } else { 0.0 }))
+                    }
+                }
+                AwkBinOp::And => {
+                    if !self.eval_expr(lhs, depth + 1)?.is_truthy() {
+                        Ok(AwkVal::Num(0.0))
+                    } else {
+                        Ok(AwkVal::Num(if self.eval_expr(rhs, depth + 1)?.is_truthy() { 1.0 } else { 0.0 }))
+                    }
+                }
+                AwkBinOp::Match | AwkBinOp::NotMatch => {
+                    let lv = self.eval_expr(lhs, depth + 1)?.to_awk_str().into_owned();
+                    let pat = match rhs.as_ref() {
+                        AwkExpr::Regex(r) => r.clone(),
+                        _ => self.eval_expr(rhs, depth + 1)?.to_awk_str().into_owned(),
+                    };
+                    let matched = self.match_regex(&pat, &lv)?;
+                    let ok = if *op == AwkBinOp::Match { matched } else { !matched };
+                    Ok(AwkVal::Num(if ok { 1.0 } else { 0.0 }))
+                }
+                AwkBinOp::Concat => {
+                    let l = self.eval_expr(lhs, depth + 1)?.to_awk_str().into_owned();
+                    let r = self.eval_expr(rhs, depth + 1)?.to_awk_str().into_owned();
+                    Ok(AwkVal::Str(format!("{l}{r}")))
+                }
+                AwkBinOp::Lt | AwkBinOp::Le | AwkBinOp::Eq | AwkBinOp::Ne | AwkBinOp::Ge | AwkBinOp::Gt => {
+                    let l = self.eval_expr(lhs, depth + 1)?;
+                    let r = self.eval_expr(rhs, depth + 1)?;
+                    let ord = awk_cmp(&l, &r);
+                    let res = match op {
+                        AwkBinOp::Lt => ord == std::cmp::Ordering::Less,
+                        AwkBinOp::Le => ord != std::cmp::Ordering::Greater,
+                        AwkBinOp::Eq => ord == std::cmp::Ordering::Equal,
+                        AwkBinOp::Ne => ord != std::cmp::Ordering::Equal,
+                        AwkBinOp::Ge => ord != std::cmp::Ordering::Less,
+                        AwkBinOp::Gt => ord == std::cmp::Ordering::Greater,
+                        _ => false,
+                    };
+                    Ok(AwkVal::Num(if res { 1.0 } else { 0.0 }))
+                }
+                AwkBinOp::Add | AwkBinOp::Sub | AwkBinOp::Mul | AwkBinOp::Div | AwkBinOp::Mod | AwkBinOp::Pow => {
+                    let a = self.eval_expr(lhs, depth + 1)?.as_num();
+                    let b = self.eval_expr(rhs, depth + 1)?.as_num();
+                    let v = match op {
+                        AwkBinOp::Add => a + b,
+                        AwkBinOp::Sub => a - b,
+                        AwkBinOp::Mul => a * b,
+                        AwkBinOp::Div => {
+                            if b == 0.0 {
+                                return Err("awk: division by zero".into());
+                            }
+                            a / b
+                        }
+                        AwkBinOp::Mod => {
+                            if b == 0.0 {
+                                return Err("awk: modulo by zero".into());
+                            }
+                            a % b
+                        }
+                        AwkBinOp::Pow => a.powf(b),
+                        _ => unreachable!(),
+                    };
+                    Ok(AwkVal::Num(v))
+                }
+            },
+            AwkExpr::Call { name, args } => self.call_builtin(name, args, depth + 1),
+        }
+    }
+
+    fn call_builtin(&mut self, name: &str, args: &[AwkExpr], depth: usize) -> Result<AwkVal, String> {
         match name {
             "length" => {
-                let s = args.first().map(|a| self.eval_tokens(a)).unwrap_or_else(|| self.field(0).to_string());
-                s.chars().count().to_string()
+                if let Some(AwkExpr::Var(arr_name)) = args.first() {
+                    if args.len() == 1 && self.arrays.contains_key(arr_name) {
+                        return Ok(AwkVal::Num(self.arrays[arr_name].len() as f64));
+                    }
+                }
+                let s = if let Some(arg) = args.first() {
+                    self.eval_expr(arg, depth + 1)?.to_awk_str().into_owned()
+                } else {
+                    self.field_str(0).into_owned()
+                };
+                Ok(AwkVal::Num(s.chars().count() as f64))
             }
-            "tolower" => args.first().map(|a| self.eval_tokens(a).to_lowercase()).unwrap_or_default(),
-            "toupper" => args.first().map(|a| self.eval_tokens(a).to_uppercase()).unwrap_or_default(),
+            "tolower" => {
+                let s = match args.first() {
+                    Some(a) => self.eval_expr(a, depth + 1)?.to_awk_str().to_lowercase(),
+                    None => self.field_str(0).to_lowercase(),
+                };
+                Ok(AwkVal::Str(s))
+            }
+            "toupper" => {
+                let s = match args.first() {
+                    Some(a) => self.eval_expr(a, depth + 1)?.to_awk_str().to_uppercase(),
+                    None => self.field_str(0).to_uppercase(),
+                };
+                Ok(AwkVal::Str(s))
+            }
             "int" => {
-                let v = args.first().map(|a| self.eval_tokens(a)).unwrap_or_default();
-                (v.trim().parse::<f64>().unwrap_or(0.0) as i64).to_string()
+                let v = match args.first() {
+                    Some(a) => self.eval_expr(a, depth + 1)?.as_num().trunc(),
+                    None => 0.0,
+                };
+                Ok(AwkVal::Num(v))
+            }
+            "sprintf" => {
+                let Some(fmt_e) = args.first() else {
+                    return Err("awk: sprintf requires a format string".into());
+                };
+                let fmt = self.eval_expr(fmt_e, depth + 1)?.to_awk_str().into_owned();
+                let mut vals = Vec::with_capacity(args.len().saturating_sub(1));
+                for a in &args[1..] {
+                    vals.push(self.eval_expr(a, depth + 1)?.to_awk_str().into_owned());
+                }
+                Ok(AwkVal::Str(format_printf_inner(&fmt, &vals, false)))
             }
             "substr" => {
-                let s = args.first().map(|a| self.eval_tokens(a)).unwrap_or_default();
-                let raw_start = args
-                    .get(1)
-                    .and_then(|a| self.eval_tokens(a).trim().parse::<f64>().ok())
-                    .unwrap_or(1.0) as isize;
+                if args.len() < 2 {
+                    return Err("awk: substr requires at least 2 arguments".into());
+                }
+                let s = self.eval_expr(&args[0], depth + 1)?.to_awk_str().into_owned();
+                let raw_start = self.eval_expr(&args[1], depth + 1)?.as_num() as isize;
                 let start = raw_start.max(1) as usize - 1;
-                let len = args
-                    .get(2)
-                    .and_then(|a| self.eval_tokens(a).trim().parse::<f64>().ok())
-                    .map(|v| (v as isize).max(0) as usize);
+                let len = if let Some(le) = args.get(2) {
+                    Some((self.eval_expr(le, depth + 1)?.as_num() as isize).max(0) as usize)
+                } else {
+                    None
+                };
                 let chars: Vec<char> = s.chars().collect();
-                if start >= chars.len() {
+                let sub = if start >= chars.len() {
                     String::new()
                 } else if let Some(l) = len {
                     let end = start.saturating_add(l).min(chars.len());
                     chars[start..end].iter().collect()
                 } else {
                     chars[start..].iter().collect()
-                }
+                };
+                Ok(AwkVal::Str(sub))
             }
             "index" => {
-                let hay = args.first().map(|a| self.eval_tokens(a)).unwrap_or_default();
-                let needle = args.get(1).map(|a| self.eval_tokens(a)).unwrap_or_default();
-                hay.find(&needle).map(|b| hay[..b].chars().count() + 1).unwrap_or(0).to_string()
+                if args.len() < 2 {
+                    return Err("awk: index requires 2 arguments".into());
+                }
+                let hay = self.eval_expr(&args[0], depth + 1)?.to_awk_str().into_owned();
+                let needle = self.eval_expr(&args[1], depth + 1)?.to_awk_str().into_owned();
+                let pos = hay
+                    .find(&needle)
+                    .map(|b| hay[..b].chars().count() + 1)
+                    .unwrap_or(0);
+                Ok(AwkVal::Num(pos as f64))
             }
             "match" => {
-                self.num_vars.remove("RSTART"); self.num_vars.remove("RLENGTH");
-                let hay = args.first().map(|a| self.eval_tokens(a)).unwrap_or_default();
-                let pat = match args.get(1).and_then(|a| a.first()) {
-                    Some(AwkTok::Regex(r)) => r.clone(),
-                    _ => args.get(1).map(|a| self.eval_tokens(a)).unwrap_or_default(),
+                if args.len() < 2 {
+                    return Err("awk: match requires 2 arguments".into());
+                }
+                let hay = self.eval_expr(&args[0], depth + 1)?.to_awk_str().into_owned();
+                let pat = match &args[1] {
+                    AwkExpr::Regex(r) => r.clone(),
+                    other => self.eval_expr(other, depth + 1)?.to_awk_str().into_owned(),
                 };
                 if let Ok(rm) = RegexMatcherBuilder::new().build(&pat) {
                     if let Ok(Some(m)) = rm.find(hay.as_bytes()) {
                         if hay.is_char_boundary(m.start()) && hay.is_char_boundary(m.end()) {
                             let rstart = hay[..m.start()].chars().count() + 1;
                             let rlen = hay[m.start()..m.end()].chars().count();
-                            self.vars.insert("RSTART".into(), rstart.to_string());
-                            self.vars.insert("RLENGTH".into(), rlen.to_string());
-                            return rstart.to_string();
+                            self.vars.insert("RSTART".into(), AwkVal::Num(rstart as f64));
+                            self.vars.insert("RLENGTH".into(), AwkVal::Num(rlen as f64));
+                            return Ok(AwkVal::Num(rstart as f64));
                         }
                     }
                 }
-                self.vars.insert("RSTART".into(), "0".into());
-                self.vars.insert("RLENGTH".into(), "-1".into());
-                "0".to_string()
+                self.vars.insert("RSTART".into(), AwkVal::Num(0.0));
+                self.vars.insert("RLENGTH".into(), AwkVal::Num(-1.0));
+                Ok(AwkVal::Num(0.0))
             }
             "split" => {
-                let s = args.first().map(|a| self.eval_tokens(a)).unwrap_or_default();
-                let arr_name = match args.get(1).and_then(|a| a.first()) {
-                    Some(AwkTok::Ident(n)) => n.clone(),
-                    _ => return "0".to_string(),
+                if args.len() < 2 {
+                    return Err("awk: split requires at least 2 arguments".into());
+                }
+                let s = self.eval_expr(&args[0], depth + 1)?.to_awk_str().into_owned();
+                let AwkExpr::Var(arr_name) = &args[1] else {
+                    return Err("awk: split second argument must be an array".into());
                 };
-                let (sep, force_regex) = match args.get(2).map(|v| v.as_slice()) {
-                    Some([AwkTok::Regex(r)]) => (r.clone(), true),
-                    Some(toks) => (self.eval_tokens(toks), false),
+                let (sep, force_regex) = match args.get(2) {
+                    Some(AwkExpr::Regex(r)) => (r.clone(), true),
+                    Some(other) => (self.eval_expr(other, depth + 1)?.to_awk_str().into_owned(), false),
                     None => (self.fs.clone(), false),
                 };
                 let parts: Vec<String> = if s.is_empty() {
@@ -2482,22 +2651,23 @@ impl AwkVm {
                     s.split(&sep).map(|x| x.to_string()).collect()
                 };
                 let count = parts.len();
-                self.num_arrs.remove(&arr_name);
-                let map = self.arrays.entry(arr_name).or_default();
+                let map = self.arrays.entry(arr_name.clone()).or_default();
                 map.clear();
                 for (idx, part) in parts.into_iter().enumerate() {
-                    map.insert((idx + 1).to_string(), part);
+                    map.insert((idx + 1).to_string(), AwkVal::from_input(part));
                 }
-                count.to_string()
+                Ok(AwkVal::Num(count as f64))
             }
             "gsub" | "sub" => {
+                if args.len() < 2 {
+                    return Err(format!("awk: {name} requires at least 2 arguments"));
+                }
                 let global = name == "gsub";
-                let pat = match args.first().and_then(|a| a.first()) {
-                    Some(AwkTok::Regex(r)) => r.clone(),
-                    _ => args.first().map(|a| self.eval_tokens(a)).unwrap_or_default(),
+                let pat = match &args[0] {
+                    AwkExpr::Regex(r) => r.clone(),
+                    other => self.eval_expr(other, depth + 1)?.to_awk_str().into_owned(),
                 };
-                let repl = args.get(1).map(|a| self.eval_tokens(a)).unwrap_or_default();
-                let target_tok = args.get(2);
+                let repl = self.eval_expr(&args[1], depth + 1)?.to_awk_str().into_owned();
 
                 enum SubTarget {
                     WholeLine,
@@ -2507,45 +2677,24 @@ impl AwkVm {
                     None,
                 }
 
-                let (orig, target_dest) = match target_tok {
-                    None => (self.field(0).to_string(), SubTarget::WholeLine),
-                    Some(t)
-                        if t.len() >= 4
-                            && matches!(t.first(), Some(AwkTok::Ident(_)))
-                            && matches!(t.get(1), Some(AwkTok::Sym(s)) if s == "[")
-                            && matching_close(t, 1, "[", "]") == Some(t.len() - 1) =>
-                    {
-                        let AwkTok::Ident(arr) = &t[0] else { unreachable!() };
-                        let key = self.eval_tokens(&t[2..t.len() - 1]);
-                        let orig = self.get_arr(arr, &key);
+                let (orig, target_dest) = match args.get(2) {
+                    None => (self.field_str(0).into_owned(), SubTarget::WholeLine),
+                    Some(AwkExpr::Var(v)) => {
+                        (self.get_var(v).to_awk_str().into_owned(), SubTarget::Var(v.clone()))
+                    }
+                    Some(AwkExpr::Index { arr, keys }) => {
+                        let key = self.eval_keys(keys, depth + 1)?;
+                        let orig = self.get_arr(arr, &key).to_awk_str().into_owned();
                         (orig, SubTarget::Arr(arr.clone(), key))
                     }
-                    Some(t) if t.len() == 1 && matches!(&t[0], AwkTok::Ident(_)) => {
-                        let AwkTok::Ident(v) = &t[0] else { unreachable!() };
-                        (self.get_var(v), SubTarget::Var(v.clone()))
+                    Some(AwkExpr::Field(idx_e)) => {
+                        let raw = self.eval_expr(idx_e, depth + 1)?.as_num();
+                        let idx = if raw < 0.0 || !raw.is_finite() { 0 } else { raw as usize };
+                        (self.field_str(idx).into_owned(), SubTarget::Field(idx))
                     }
-                    Some(t) if t.len() == 1 && matches!(&t[0], AwkTok::Field(_)) => {
-                        let AwkTok::Field(inner) = &t[0] else { unreachable!() };
-                        let idx = self
-                            .eval_tokens(std::slice::from_ref(inner.as_ref()))
-                            .trim()
-                            .parse::<usize>()
-                            .unwrap_or(0);
-                        (self.field(idx).to_string(), SubTarget::Field(idx))
+                    Some(other) => {
+                        (self.eval_expr(other, depth + 1)?.to_awk_str().into_owned(), SubTarget::None)
                     }
-                    Some(t)
-                        if matches!(t.first(), Some(AwkTok::Sym(s)) if s == "$")
-                            && matches!(t.get(1), Some(AwkTok::Sym(s)) if s == "(")
-                            && matching_close(t, 1, "(", ")") == Some(t.len() - 1) =>
-                    {
-                        let idx = self
-                            .eval_tokens(&t[2..t.len() - 1])
-                            .trim()
-                            .parse::<usize>()
-                            .unwrap_or(0);
-                        (self.field(idx).to_string(), SubTarget::Field(idx))
-                    }
-                    Some(t) => (self.eval_tokens(t), SubTarget::None),
                 };
 
                 let mut count = 0usize;
@@ -2553,7 +2702,9 @@ impl AwkVm {
                 if let Ok(rm) = RegexMatcherBuilder::new().build(&pat) {
                     let mut last = 0usize;
                     let _ = rm.find_iter(orig.as_bytes(), |m| {
-                        let (Some(prefix), Some(matched)) = (orig.get(last..m.start()), orig.get(m.start()..m.end())) else {
+                        let (Some(prefix), Some(matched)) =
+                            (orig.get(last..m.start()), orig.get(m.start()..m.end()))
+                        else {
                             return false;
                         };
                         res.push_str(prefix);
@@ -2568,24 +2719,21 @@ impl AwkVm {
                 }
                 match target_dest {
                     SubTarget::WholeLine => self.split_fields(&res),
-                    SubTarget::Var(v) => {
-                        self.set_var(v, res);
-                    }
-                    SubTarget::Arr(arr, key) => {
-                        self.set_arr(&arr, key, res);
-                    }
-                    SubTarget::Field(idx) => {
-                        self.set_field(idx, res);
-                    }
+                    SubTarget::Var(v) => self.set_var(v, AwkVal::from_input(res)),
+                    SubTarget::Arr(arr, key) => self.set_arr(&arr, key, AwkVal::from_input(res)),
+                    SubTarget::Field(idx) => self.set_field(idx, AwkVal::from_input(res)),
                     SubTarget::None => {}
                 }
-                count.to_string()
+                Ok(AwkVal::Num(count as f64))
             }
-            _ => String::new(),
+            _ => Err(format!("awk: unsupported function '{name}'")),
         }
     }
 
-    fn exec_block(&mut self, stmts: &[AwkStmt]) {
+    fn exec_block(&mut self, stmts: &[AwkStmt], depth: usize) -> Result<(), String> {
+        if depth > MAX_EVAL_DEPTH {
+            return Err("awk: statement nesting exceeds maximum depth".into());
+        }
         for stmt in stmts {
             if self.next_flag
                 || self.exit_code.is_some()
@@ -2596,62 +2744,36 @@ impl AwkVm {
                 break;
             }
             match stmt {
+                AwkStmt::Noop => {}
                 AwkStmt::Print(exprs) => {
                     if exprs.is_empty() {
-                        let f0 = self.field(0).to_string();
+                        let f0 = self.field_str(0).into_owned();
                         self.out.push_str(&f0);
                         self.out.push('\n');
                     } else {
-                        let vals: Vec<String> = exprs.iter().map(|e| self.eval_tokens(e)).collect();
+                        let mut vals = Vec::with_capacity(exprs.len());
+                        for e in exprs {
+                            vals.push(self.eval_expr(e, 0)?.to_awk_str().into_owned());
+                        }
                         self.out.push_str(&vals.join(&self.ofs));
                         self.out.push('\n');
                     }
                 }
                 AwkStmt::Printf(exprs) => {
                     if !exprs.is_empty() {
-                        let fmt = self.eval_tokens(&exprs[0]);
-                        let vals: Vec<String> = exprs[1..].iter().map(|e| self.eval_tokens(e)).collect();
+                        let fmt = self.eval_expr(&exprs[0], 0)?.to_awk_str().into_owned();
+                        let mut vals = Vec::with_capacity(exprs.len().saturating_sub(1));
+                        for e in &exprs[1..] {
+                            vals.push(self.eval_expr(e, 0)?.to_awk_str().into_owned());
+                        }
                         self.out.push_str(&format_printf_inner(&fmt, &vals, false));
                     }
                 }
-                AwkStmt::Assign { name, idx, op, rhs } => {
-                    let rval = self.eval_tokens(rhs);
-                    if op != "=" {
-                        self.num_assign(name, idx, op, &rval);
-                    } else if let Some(key_toks) = idx {
-                        let key = self.eval_tokens(key_toks);
-                        let new_val = apply_assign_op(&self.get_arr(name, &key), op, &rval);
-                        self.set_arr(name, key, new_val);
-                    } else {
-                        let cur = self.get_var(name);
-                        let new_val = apply_assign_op(&cur, op, &rval);
-                        if name == "FS" {
-                            self.fs = new_val.clone();
-                        } else if name == "OFS" {
-                            self.ofs = new_val.clone();
-                        }
-                        self.set_var(name.clone(), new_val);
-                    }
-                }
-                AwkStmt::AssignField { idx_toks, op, rhs } => {
-                    let f_idx = self.eval_tokens(idx_toks).trim().parse::<usize>().unwrap_or(0);
-                    let rval = self.eval_tokens(rhs);
-                    let new_val = apply_assign_op(self.field(f_idx), op, &rval);
-                    self.set_field(f_idx, new_val);
-                }
-                AwkStmt::Inc { name, idx, delta } => {
-                    if let Some(key_toks) = idx {
-                        let key = self.eval_tokens(key_toks);
-                        self.num_set_arr(name, key.clone(), self.num_get_arr(name, &key) + *delta);
-                    } else {
-                        self.num_set_var(name, self.num_get_var(name) + *delta);
-                    }
-                }
                 AwkStmt::If { cond, then_b, else_b } => {
-                    if is_truthy(&self.eval_tokens(cond)) {
-                        self.exec_block(then_b);
+                    if self.eval_expr(cond, 0)?.is_truthy() {
+                        self.exec_block(then_b, depth + 1)?;
                     } else {
-                        self.exec_block(else_b);
+                        self.exec_block(else_b, depth + 1)?;
                     }
                 }
                 AwkStmt::ForIn { var, arr, body } => {
@@ -2665,8 +2787,8 @@ impl AwkVm {
                         if self.aborted() {
                             break;
                         }
-                        self.set_var(var.clone(), k);
-                        self.exec_block(body);
+                        self.set_var(var.clone(), AwkVal::from_input(k));
+                        self.exec_block(body, depth + 1)?;
                         if self.break_flag {
                             self.break_flag = false;
                             break;
@@ -2681,17 +2803,19 @@ impl AwkVm {
                 }
                 AwkStmt::ForC { init, cond, step, body } => {
                     if let Some(init_stmt) = init {
-                        self.exec_block(std::slice::from_ref(init_stmt.as_ref()));
+                        self.exec_block(std::slice::from_ref(init_stmt.as_ref()), depth + 1)?;
                     }
                     let mut guard = 0usize;
-                    while guard < 1_000_000 {
+                    while guard < 100_000_000 {
                         if self.next_flag || self.exit_code.is_some() || self.aborted() {
                             break;
                         }
-                        if !cond.is_empty() && !is_truthy(&self.eval_tokens(cond)) {
-                            break;
+                        if let Some(c) = cond {
+                            if !self.eval_expr(c, 0)?.is_truthy() {
+                                break;
+                            }
                         }
-                        self.exec_block(body);
+                        self.exec_block(body, depth + 1)?;
                         if self.break_flag {
                             self.break_flag = false;
                             break;
@@ -2703,21 +2827,24 @@ impl AwkVm {
                             break;
                         }
                         if let Some(step_stmt) = step {
-                            self.exec_block(std::slice::from_ref(step_stmt.as_ref()));
+                            self.exec_block(std::slice::from_ref(step_stmt.as_ref()), depth + 1)?;
                         }
                         guard += 1;
+                    }
+                    if guard >= 100_000_000 && !self.aborted() {
+                        return Err("awk: loop iteration limit exceeded".into());
                     }
                 }
                 AwkStmt::While { cond, body } => {
                     let mut guard = 0usize;
-                    while guard < 1_000_000 {
+                    while guard < 100_000_000 {
                         if self.next_flag || self.exit_code.is_some() || self.aborted() {
                             break;
                         }
-                        if !is_truthy(&self.eval_tokens(cond)) {
+                        if !self.eval_expr(cond, 0)?.is_truthy() {
                             break;
                         }
-                        self.exec_block(body);
+                        self.exec_block(body, depth + 1)?;
                         if self.break_flag {
                             self.break_flag = false;
                             break;
@@ -2727,76 +2854,55 @@ impl AwkVm {
                         }
                         guard += 1;
                     }
+                    if guard >= 100_000_000 && !self.aborted() {
+                        return Err("awk: loop iteration limit exceeded".into());
+                    }
                 }
-                AwkStmt::Delete { arr, idx } => {
-                    if let Some(key_toks) = idx {
-                        let key = self.eval_tokens(key_toks);
+                AwkStmt::Delete { arr, keys } => {
+                    if let Some(key_exprs) = keys {
+                        let key = self.eval_keys(key_exprs, 0)?;
                         if let Some(m) = self.arrays.get_mut(arr) {
                             m.remove(&key);
                         }
-                        if let Some(m) = self.num_arrs.get_mut(arr) { m.remove(&key); }
                     } else {
                         self.arrays.remove(arr);
-                        self.num_arrs.remove(arr);
                     }
                 }
                 AwkStmt::Break => self.break_flag = true,
                 AwkStmt::Continue => self.continue_flag = true,
                 AwkStmt::Next => self.next_flag = true,
-                AwkStmt::Exit(code_toks) => {
-                    let c = code_toks
-                        .as_ref()
-                        .map(|t| self.eval_tokens(t).trim().parse::<f64>().unwrap_or(0.0) as i32)
-                        .unwrap_or(0);
+                AwkStmt::Exit(code_expr) => {
+                    let c = match code_expr {
+                        Some(e) => self.eval_expr(e, 0)?.as_num() as i32,
+                        None => 0,
+                    };
                     self.exit_code = Some(c);
                 }
-                AwkStmt::ExprStmt(toks) => {
-                    let _ = self.eval_tokens(toks);
+                AwkStmt::ExprStmt(expr) => {
+                    let _ = self.eval_expr(expr, 0)?;
                 }
             }
         }
+        Ok(())
     }
 }
 
-fn awk_pin(name: &str) -> u8 { match name { "NF" => 1, "NR" => 2, "FNR" => 4, _ => 0 } }
-
-fn awk_binop(op: &str, a: f64, b: f64) -> f64 {
-    match op { "+=" => a + b, "-=" => a - b, "*=" => a * b, "/=" => if b != 0.0 { a / b } else { 0.0 }, _ => b }
+fn awk_pin(name: &str) -> u8 {
+    match name {
+        "NF" => 1,
+        "NR" => 2,
+        "FNR" => 4,
+        _ => 0,
+    }
 }
 
 fn fmt_awk_num(v: f64) -> String {
-    if (v - v.round()).abs() < 1e-12 && v.abs() < 1e15 {
+    let v = norm_zero(v);
+    if v.is_finite() && (v - v.round()).abs() < 1e-12 && v.abs() < 1e15 {
         format!("{}", v.round() as i64)
     } else {
         format!("{v}")
     }
-}
-
-fn is_truthy(val: &str) -> bool {
-    if val.is_empty() {
-        return false;
-    }
-    if let Ok(n) = val.trim().parse::<f64>() {
-        n != 0.0
-    } else {
-        true
-    }
-}
-
-fn apply_assign_op(cur: &str, op: &str, rhs: &str) -> String {
-    if op == "=" {
-        return rhs.to_string();
-    }
-    let a = cur.trim().parse::<f64>().unwrap_or(0.0);
-    let b = rhs.trim().parse::<f64>().unwrap_or(0.0);
-    let v = match op {
-        "+=" => a + b,
-        "-=" => a - b,
-        "*=" => a * b,
-        "/=" => if b != 0.0 { a / b } else { 0.0 },
-        _ => b,
-    };
-    fmt_awk_num(v)
 }
 
 fn matching_close(toks: &[AwkTok], open_idx: usize, open_sym: &str, close_sym: &str) -> Option<usize> {
@@ -2810,24 +2916,6 @@ fn matching_close(toks: &[AwkTok], open_idx: usize, open_sym: &str, close_sym: &
                 if depth == 0 {
                     return Some(idx);
                 }
-            }
-        }
-    }
-    None
-}
-
-fn find_top_sym(toks: &[AwkTok], target: &str) -> Option<usize> {
-    let mut paren = 0i32;
-    let mut brack = 0i32;
-    for (idx, tok) in toks.iter().enumerate() {
-        if let AwkTok::Sym(s) = tok {
-            match s.as_str() {
-                "(" => paren += 1,
-                ")" => paren -= 1,
-                "[" => brack += 1,
-                "]" => brack -= 1,
-                other if paren == 0 && brack == 0 && other == target => return Some(idx),
-                _ => {}
             }
         }
     }
@@ -2856,35 +2944,6 @@ fn expand_awk_sub_repl(repl: &str, matched: &str) -> String {
     out
 }
 
-fn find_top_add_sub_rev(toks: &[AwkTok]) -> Option<usize> {
-    let mut paren = 0i32;
-    let mut brack = 0i32;
-    for (idx, tok) in toks.iter().enumerate().rev() {
-        if let AwkTok::Sym(s) = tok {
-            match s.as_str() {
-                ")" => paren += 1,
-                "(" => paren -= 1,
-                "]" => brack += 1,
-                "[" => brack -= 1,
-                "+" | "-" if paren == 0 && brack == 0 => {
-                    if idx == 0 {
-                        continue;
-                    }
-                    let unary = matches!(
-                        toks.get(idx - 1),
-                        Some(AwkTok::Sym(prev)) if !matches!(prev.as_str(), ")" | "]")
-                    );
-                    if !unary {
-                        return Some(idx);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    None
-}
-
 fn strip_awk_newlines(toks: &[AwkTok]) -> Vec<AwkTok> {
     toks.iter()
         .filter(|t| !matches!(t, AwkTok::Newline))
@@ -2892,27 +2951,9 @@ fn strip_awk_newlines(toks: &[AwkTok]) -> Vec<AwkTok> {
         .collect()
 }
 
-fn find_top_sym_rev(toks: &[AwkTok], targets: &[&str]) -> Option<usize> {
-    let mut paren = 0i32;
-    let mut brack = 0i32;
-    for (idx, tok) in toks.iter().enumerate().rev() {
-        if let AwkTok::Sym(s) = tok {
-            match s.as_str() {
-                ")" => paren += 1,
-                "(" => paren -= 1,
-                "]" => brack += 1,
-                "[" => brack -= 1,
-                other if paren == 0 && brack == 0 && targets.contains(&other) => return Some(idx),
-                _ => {}
-            }
-        }
-    }
-    None
-}
-
-fn split_top_commas(toks: &[AwkTok]) -> Vec<Vec<AwkTok>> {
+fn split_top_commas(toks: &[AwkTok]) -> Result<Vec<Vec<AwkTok>>, String> {
     if toks.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut out = Vec::new();
     let mut cur = Vec::new();
@@ -2922,9 +2963,19 @@ fn split_top_commas(toks: &[AwkTok]) -> Vec<Vec<AwkTok>> {
         if let AwkTok::Sym(s) = tok {
             match s.as_str() {
                 "(" => paren += 1,
-                ")" => paren -= 1,
+                ")" => {
+                    paren -= 1;
+                    if paren < 0 {
+                        return Err("awk: unmatched ')'".into());
+                    }
+                }
                 "[" => brack += 1,
-                "]" => brack -= 1,
+                "]" => {
+                    brack -= 1;
+                    if brack < 0 {
+                        return Err("awk: unmatched ']'".into());
+                    }
+                }
                 "," if paren == 0 && brack == 0 => {
                     out.push(std::mem::take(&mut cur));
                     continue;
@@ -2934,11 +2985,14 @@ fn split_top_commas(toks: &[AwkTok]) -> Vec<Vec<AwkTok>> {
         }
         cur.push(tok.clone());
     }
+    if paren != 0 || brack != 0 {
+        return Err("awk: unmatched delimiter".into());
+    }
     out.push(cur);
-    out
+    Ok(out)
 }
 
-fn split_top_semicolons(toks: &[AwkTok]) -> Vec<Vec<AwkTok>> {
+fn split_top_semicolons(toks: &[AwkTok]) -> Result<Vec<Vec<AwkTok>>, String> {
     let mut out = Vec::new();
     let mut cur = Vec::new();
     let mut paren = 0i32;
@@ -2962,8 +3016,11 @@ fn split_top_semicolons(toks: &[AwkTok]) -> Vec<Vec<AwkTok>> {
         }
         cur.push(tok.clone());
     }
+    if paren != 0 || brack != 0 || brace != 0 {
+        return Err("awk: unmatched delimiter".into());
+    }
     out.push(cur);
-    out
+    Ok(out)
 }
 
 fn tokenize_awk(src: &str) -> Result<Vec<AwkTok>, String> {
@@ -2992,29 +3049,25 @@ fn tokenize_awk(src: &str) -> Result<Vec<AwkTok>, String> {
         }
         if ch == '"' {
             i += 1;
-            let mut s = String::new();
+            let start = i;
+            let mut esc = false;
+            let mut closed = false;
             while i < bytes.len() {
                 let c = src[i..].chars().next().unwrap();
                 i += c.len_utf8();
-                if c == '"' {
+                if esc {
+                    esc = false;
+                } else if c == '\\' {
+                    esc = true;
+                } else if c == '"' {
+                    closed = true;
                     break;
-                } else if c == '\\' && i < bytes.len() {
-                    let n = src[i..].chars().next().unwrap();
-                    i += n.len_utf8();
-                    match n {
-                        'n' => s.push('\n'),
-                        't' => s.push('\t'),
-                        'r' => s.push('\r'),
-                        '\\' => {
-                            // Preserve \\ so subsequent chars aren't treated as escaped, and avoid double-unescaping
-                            s.push('\\');
-                        }
-                        other => s.push(other),
-                    }
-                } else {
-                    s.push(c);
                 }
             }
+            if !closed {
+                return Err("awk: unterminated string literal".into());
+            }
+            let s = unescape_awk_string(&src[start..i - 1]);
             toks.push(AwkTok::Str(s));
             expect_regex = false;
             continue;
@@ -3022,10 +3075,12 @@ fn tokenize_awk(src: &str) -> Result<Vec<AwkTok>, String> {
         if ch == '/' && expect_regex {
             i += 1;
             let mut r = String::new();
+            let mut closed = false;
             while i < bytes.len() {
                 let c = src[i..].chars().next().unwrap();
                 i += c.len_utf8();
                 if c == '/' {
+                    closed = true;
                     break;
                 } else if c == '\\' && i < bytes.len() {
                     let n = src[i..].chars().next().unwrap();
@@ -3038,37 +3093,49 @@ fn tokenize_awk(src: &str) -> Result<Vec<AwkTok>, String> {
                     r.push(c);
                 }
             }
+            if !closed {
+                return Err("awk: unterminated regex literal".into());
+            }
             toks.push(AwkTok::Regex(r));
             expect_regex = false;
             continue;
         }
         if ch == '$' {
             i += 1;
-            if i < bytes.len() && bytes[i].is_ascii_digit() {
-                let start = i;
+            toks.push(AwkTok::Sym("$".to_string()));
+            expect_regex = true;
+            continue;
+        }
+        if ch.is_ascii_digit() || (ch == '.' && bytes.get(i + 1).is_some_and(|b| b.is_ascii_digit())) {
+            let start = i;
+            let mut seen_dot = ch == '.';
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i].is_ascii_digit() {
+                    i += 1;
+                } else if bytes[i] == b'.' && !seen_dot {
+                    seen_dot = true;
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+                i += 1;
+                if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+                    i += 1;
+                }
+                if i >= bytes.len() || !bytes[i].is_ascii_digit() {
+                    return Err(format!("awk: invalid number literal '{}'", &src[start..i]));
+                }
                 while i < bytes.len() && bytes[i].is_ascii_digit() {
                     i += 1;
                 }
-                let n: f64 = src[start..i].parse().unwrap_or(0.0);
-                toks.push(AwkTok::Field(Box::new(AwkTok::Num(n))));
-            } else if i < bytes.len() && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
-                let start = i;
-                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                    i += 1;
-                }
-                toks.push(AwkTok::Field(Box::new(AwkTok::Ident(src[start..i].to_string()))));
-            } else {
-                toks.push(AwkTok::Sym("$".to_string()));
             }
-            expect_regex = false;
-            continue;
-        }
-        if ch.is_ascii_digit() {
-            let start = i;
-            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
-                i += 1;
-            }
-            let n: f64 = src[start..i].parse().unwrap_or(0.0);
+            let num_str = &src[start..i];
+            let n: f64 = num_str
+                .parse()
+                .map_err(|_| format!("awk: invalid number literal '{num_str}'"))?;
             toks.push(AwkTok::Num(n));
             expect_regex = false;
             continue;
@@ -3079,25 +3146,433 @@ fn tokenize_awk(src: &str) -> Result<Vec<AwkTok>, String> {
                 i += 1;
             }
             let id = src[start..i].to_string();
-            expect_regex = matches!(id.as_str(), "print" | "printf" | "return" | "in");
+            expect_regex = matches!(
+                id.as_str(),
+                "print" | "printf" | "return" | "in" | "else" | "do"
+            );
             toks.push(AwkTok::Ident(id));
             continue;
         }
 
         let two = src.get(i..i + 2).unwrap_or("");
-        if matches!(two, "==" | "!=" | "<=" | ">=" | "&&" | "||" | "++" | "--" | "+=" | "-=" | "*=" | "/=" | "!~") {
+        if matches!(
+            two,
+            "==" | "!=" | "<=" | ">=" | "&&" | "||" | "++" | "--" | "+=" | "-=" | "*=" | "/=" | "%=" | "^=" | "!~"
+        ) {
             toks.push(AwkTok::Sym(two.to_string()));
             i += 2;
             expect_regex = !matches!(two, "++" | "--");
             continue;
         }
 
-        let sym = ch.to_string();
-        i += ch.len_utf8();
-        expect_regex = !matches!(sym.as_str(), ")" | "]");
-        toks.push(AwkTok::Sym(sym));
+        if matches!(
+            ch,
+            '+' | '-' | '*' | '/' | '%' | '^' | '~' | '<' | '>' | '!' | '=' | '?' | ':' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}'
+        ) {
+            let sym = ch.to_string();
+            i += ch.len_utf8();
+            expect_regex = !matches!(sym.as_str(), ")" | "]");
+            toks.push(AwkTok::Sym(sym));
+        } else {
+            return Err(format!("awk: unexpected character '{ch}'"));
+        }
     }
     Ok(toks)
+}
+
+fn expr_to_lvalue(expr: AwkExpr) -> Result<AwkLValue, String> {
+    match expr {
+        AwkExpr::Var(n) => Ok(AwkLValue::Var(n)),
+        AwkExpr::Field(e) => Ok(AwkLValue::Field(e)),
+        AwkExpr::Index { arr, keys } => Ok(AwkLValue::ArrElem { arr, keys }),
+        _ => Err("awk: invalid lvalue for assignment or increment".into()),
+    }
+}
+
+struct AwkExprParser<'a> {
+    toks: &'a [AwkTok],
+    pos: usize,
+}
+
+impl<'a> AwkExprParser<'a> {
+    fn peek(&self) -> Option<&AwkTok> {
+        self.toks.get(self.pos)
+    }
+
+    fn next(&mut self) -> Option<&AwkTok> {
+        let t = self.toks.get(self.pos);
+        if t.is_some() {
+            self.pos += 1;
+        }
+        t
+    }
+
+    fn eat_sym(&mut self, s: &str) -> bool {
+        if matches!(self.peek(), Some(AwkTok::Sym(sym)) if sym == s) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect_sym(&mut self, s: &str, msg: &str) -> Result<(), String> {
+        if self.eat_sym(s) {
+            Ok(())
+        } else {
+            Err(msg.to_string())
+        }
+    }
+
+    fn can_start_concat(&self) -> bool {
+        match self.peek() {
+            Some(AwkTok::Ident(id)) => !matches!(id.as_str(), "in" | "else"),
+            Some(AwkTok::Str(_) | AwkTok::Num(_) | AwkTok::Regex(_)) => true,
+            Some(AwkTok::Sym(s)) => matches!(s.as_str(), "$" | "(" | "!" | "++" | "--"),
+            _ => false,
+        }
+    }
+
+    fn parse_expr(&mut self, min_bp: u8, depth: usize) -> Result<AwkExpr, String> {
+        if depth > MAX_EVAL_DEPTH {
+            return Err("awk: expression nesting exceeds maximum depth".into());
+        }
+        let mut lhs = self.parse_prefix(depth)?;
+
+        while let Some(tok) = self.peek() {
+            match tok {
+                AwkTok::Sym(s) => match s.as_str() {
+                    "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "^=" => {
+                        let op = match s.as_str() {
+                            "=" => AwkAssignOp::Assign,
+                            "+=" => AwkAssignOp::Add,
+                            "-=" => AwkAssignOp::Sub,
+                            "*=" => AwkAssignOp::Mul,
+                            "/=" => AwkAssignOp::Div,
+                            "%=" => AwkAssignOp::Mod,
+                            _ => AwkAssignOp::Pow,
+                        };
+                        if 2 < min_bp {
+                            break;
+                        }
+                        self.pos += 1;
+                        let target = expr_to_lvalue(lhs)?;
+                        let rhs = self.parse_expr(1, depth + 1)?;
+                        lhs = AwkExpr::Assign {
+                            target,
+                            op,
+                            rhs: Box::new(rhs),
+                        };
+                        continue;
+                    }
+                    "?" => {
+                        if 4 < min_bp {
+                            break;
+                        }
+                        self.pos += 1;
+                        let then_e = self.parse_expr(0, depth + 1)?;
+                        self.expect_sym(":", "awk: expected ':' in ternary expression")?;
+                        let else_e = self.parse_expr(3, depth + 1)?;
+                        lhs = AwkExpr::Ternary {
+                            cond: Box::new(lhs),
+                            then_e: Box::new(then_e),
+                            else_e: Box::new(else_e),
+                        };
+                        continue;
+                    }
+                    "||" => {
+                        if 5 < min_bp {
+                            break;
+                        }
+                        self.pos += 1;
+                        let rhs = self.parse_expr(6, depth + 1)?;
+                        lhs = AwkExpr::BinOp {
+                            op: AwkBinOp::Or,
+                            lhs: Box::new(lhs),
+                            rhs: Box::new(rhs),
+                        };
+                        continue;
+                    }
+                    "&&" => {
+                        if 7 < min_bp {
+                            break;
+                        }
+                        self.pos += 1;
+                        let rhs = self.parse_expr(8, depth + 1)?;
+                        lhs = AwkExpr::BinOp {
+                            op: AwkBinOp::And,
+                            lhs: Box::new(lhs),
+                            rhs: Box::new(rhs),
+                        };
+                        continue;
+                    }
+                    "~" | "!~" => {
+                        let op = if s == "~" { AwkBinOp::Match } else { AwkBinOp::NotMatch };
+                        if 11 < min_bp {
+                            break;
+                        }
+                        self.pos += 1;
+                        let rhs = self.parse_expr(12, depth + 1)?;
+                        lhs = AwkExpr::BinOp {
+                            op,
+                            lhs: Box::new(lhs),
+                            rhs: Box::new(rhs),
+                        };
+                        continue;
+                    }
+                    "<" | "<=" | "==" | "!=" | ">=" | ">" => {
+                        let op = match s.as_str() {
+                            "<" => AwkBinOp::Lt,
+                            "<=" => AwkBinOp::Le,
+                            "==" => AwkBinOp::Eq,
+                            "!=" => AwkBinOp::Ne,
+                            ">=" => AwkBinOp::Ge,
+                            _ => AwkBinOp::Gt,
+                        };
+                        if 13 < min_bp {
+                            break;
+                        }
+                        self.pos += 1;
+                        let rhs = self.parse_expr(14, depth + 1)?;
+                        lhs = AwkExpr::BinOp {
+                            op,
+                            lhs: Box::new(lhs),
+                            rhs: Box::new(rhs),
+                        };
+                        continue;
+                    }
+                    "+" | "-" => {
+                        let op = if s == "+" { AwkBinOp::Add } else { AwkBinOp::Sub };
+                        if 17 < min_bp {
+                            break;
+                        }
+                        self.pos += 1;
+                        let rhs = self.parse_expr(18, depth + 1)?;
+                        lhs = AwkExpr::BinOp {
+                            op,
+                            lhs: Box::new(lhs),
+                            rhs: Box::new(rhs),
+                        };
+                        continue;
+                    }
+                    "*" | "/" | "%" => {
+                        let op = match s.as_str() {
+                            "*" => AwkBinOp::Mul,
+                            "/" => AwkBinOp::Div,
+                            _ => AwkBinOp::Mod,
+                        };
+                        if 19 < min_bp {
+                            break;
+                        }
+                        self.pos += 1;
+                        let rhs = self.parse_expr(20, depth + 1)?;
+                        lhs = AwkExpr::BinOp {
+                            op,
+                            lhs: Box::new(lhs),
+                            rhs: Box::new(rhs),
+                        };
+                        continue;
+                    }
+                    "^" => {
+                        if 23 < min_bp {
+                            break;
+                        }
+                        self.pos += 1;
+                        let rhs = self.parse_expr(22, depth + 1)?;
+                        lhs = AwkExpr::BinOp {
+                            op: AwkBinOp::Pow,
+                            lhs: Box::new(lhs),
+                            rhs: Box::new(rhs),
+                        };
+                        continue;
+                    }
+                    _ => {}
+                },
+                AwkTok::Ident(id) if id == "in" => {
+                    if 9 < min_bp {
+                        break;
+                    }
+                    self.pos += 1;
+                    let Some(AwkTok::Ident(arr)) = self.next().cloned() else {
+                        return Err("awk: expected array name after 'in'".into());
+                    };
+                    lhs = AwkExpr::In {
+                        keys: vec![lhs],
+                        arr,
+                    };
+                    continue;
+                }
+                _ => {}
+            }
+
+            if self.can_start_concat() {
+                if 15 < min_bp {
+                    break;
+                }
+                let rhs = self.parse_expr(16, depth + 1)?;
+                lhs = AwkExpr::BinOp {
+                    op: AwkBinOp::Concat,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                };
+                continue;
+            }
+            break;
+        }
+
+        Ok(lhs)
+    }
+
+    fn parse_prefix(&mut self, depth: usize) -> Result<AwkExpr, String> {
+        if depth > MAX_EVAL_DEPTH {
+            return Err("awk: expression nesting exceeds maximum depth".into());
+        }
+        let tok = self
+            .next()
+            .cloned()
+            .ok_or_else(|| "awk: unexpected end of expression".to_string())?;
+        match tok {
+            AwkTok::Sym(s) if s == "-" => {
+                let expr = self.parse_expr(21, depth + 1)?;
+                Ok(AwkExpr::Unary {
+                    op: AwkUnaryOp::Neg,
+                    expr: Box::new(expr),
+                })
+            }
+            AwkTok::Sym(s) if s == "+" => {
+                let expr = self.parse_expr(21, depth + 1)?;
+                Ok(AwkExpr::Unary {
+                    op: AwkUnaryOp::Pos,
+                    expr: Box::new(expr),
+                })
+            }
+            AwkTok::Sym(s) if s == "!" => {
+                let expr = self.parse_expr(21, depth + 1)?;
+                Ok(AwkExpr::Unary {
+                    op: AwkUnaryOp::Not,
+                    expr: Box::new(expr),
+                })
+            }
+            AwkTok::Sym(s) if s == "++" || s == "--" => {
+                let delta = if s == "++" { 1.0 } else { -1.0 };
+                let operand = self.parse_atom(false, depth + 1)?;
+                let target = expr_to_lvalue(operand)?;
+                Ok(AwkExpr::PreInc { target, delta })
+            }
+            other => {
+                let _ = other;
+                self.pos -= 1;
+                self.parse_atom(true, depth)
+            }
+        }
+    }
+
+    fn parse_atom(&mut self, allow_postfix_inc: bool, depth: usize) -> Result<AwkExpr, String> {
+        if depth > MAX_EVAL_DEPTH {
+            return Err("awk: expression nesting exceeds maximum depth".into());
+        }
+        let tok = self
+            .next()
+            .cloned()
+            .ok_or_else(|| "awk: unexpected end of expression".to_string())?;
+        let mut expr = match tok {
+            AwkTok::Num(n) => AwkExpr::Num(n),
+            AwkTok::Str(s) => AwkExpr::Str(s),
+            AwkTok::Regex(r) => AwkExpr::Regex(r),
+            AwkTok::Sym(s) if s == "$" => {
+                let inner = self.parse_atom(false, depth + 1)?;
+                AwkExpr::Field(Box::new(inner))
+            }
+            AwkTok::Sym(s) if s == "(" => {
+                let mut items = Vec::new();
+                if self.eat_sym(")") {
+                    return Err("awk: empty '()' in expression".into());
+                }
+                loop {
+                    items.push(self.parse_expr(0, depth + 1)?);
+                    if self.eat_sym(",") {
+                        continue;
+                    }
+                    self.expect_sym(")", "awk: unmatched '('")?;
+                    break;
+                }
+                if items.len() == 1 {
+                    items.pop().unwrap()
+                } else if matches!(self.peek(), Some(AwkTok::Ident(id)) if id == "in") {
+                    self.pos += 1;
+                    let Some(AwkTok::Ident(arr)) = self.next().cloned() else {
+                        return Err("awk: expected array name after 'in'".into());
+                    };
+                    AwkExpr::In { keys: items, arr }
+                } else {
+                    return Err("awk: unexpected ',' inside parentheses".into());
+                }
+            }
+            AwkTok::Ident(name) => {
+                if matches!(name.as_str(), "in" | "else") {
+                    return Err(format!("awk: unexpected keyword '{name}'"));
+                }
+                if self.eat_sym("(") {
+                    let mut args = Vec::new();
+                    if !self.eat_sym(")") {
+                        loop {
+                            args.push(self.parse_expr(0, depth + 1)?);
+                            if self.eat_sym(",") {
+                                continue;
+                            }
+                            self.expect_sym(")", &format!("awk: unmatched '(' in {name}(...)"))?;
+                            break;
+                        }
+                    }
+                    AwkExpr::Call { name, args }
+                } else if self.eat_sym("[") {
+                    let mut keys = Vec::new();
+                    if self.eat_sym("]") {
+                        return Err(format!("awk: empty subscript in {name}[]"));
+                    }
+                    loop {
+                        keys.push(self.parse_expr(0, depth + 1)?);
+                        if self.eat_sym(",") {
+                            continue;
+                        }
+                        self.expect_sym("]", &format!("awk: unmatched '[' in {name}[...]"))?;
+                        break;
+                    }
+                    AwkExpr::Index { arr: name, keys }
+                } else {
+                    AwkExpr::Var(name)
+                }
+            }
+            AwkTok::Sym(s) => return Err(format!("awk: unexpected token '{s}'")),
+            AwkTok::Newline => return Err("awk: unexpected newline in expression".into()),
+        };
+
+        if allow_postfix_inc {
+            while let Some(AwkTok::Sym(s)) = self.peek() {
+                if s == "++" || s == "--" {
+                    let delta = if s == "++" { 1.0 } else { -1.0 };
+                    self.pos += 1;
+                    let target = expr_to_lvalue(expr)?;
+                    expr = AwkExpr::PostInc { target, delta };
+                } else {
+                    break;
+                }
+            }
+        }
+        Ok(expr)
+    }
+}
+
+fn parse_awk_expr(toks: &[AwkTok]) -> Result<AwkExpr, String> {
+    if toks.is_empty() {
+        return Err("awk: empty expression".into());
+    }
+    let mut parser = AwkExprParser { toks, pos: 0 };
+    let expr = parser.parse_expr(0, 0)?;
+    if parser.pos < parser.toks.len() {
+        return Err("awk: unexpected trailing tokens in expression".into());
+    }
+    Ok(expr)
 }
 
 fn parse_awk_program(src: &str) -> Result<Vec<AwkRule>, String> {
@@ -3114,11 +3589,17 @@ fn parse_awk_program(src: &str) -> Result<Vec<AwkRule>, String> {
         if i >= toks.len() {
             break;
         }
+        if matches!(toks.get(i), Some(AwkTok::Sym(s)) if s == "}") {
+            return Err("awk: unmatched '}'".into());
+        }
 
         let pat = if matches!(toks.get(i), Some(AwkTok::Ident(id)) if id == "BEGIN") {
             i += 1;
             while matches!(toks.get(i), Some(AwkTok::Newline)) {
                 i += 1;
+            }
+            if !matches!(toks.get(i), Some(AwkTok::Sym(s)) if s == "{") {
+                return Err("awk: BEGIN requires an action block '{...}'".into());
             }
             AwkPat::Begin
         } else if matches!(toks.get(i), Some(AwkTok::Ident(id)) if id == "END") {
@@ -3126,37 +3607,78 @@ fn parse_awk_program(src: &str) -> Result<Vec<AwkRule>, String> {
             while matches!(toks.get(i), Some(AwkTok::Newline)) {
                 i += 1;
             }
+            if !matches!(toks.get(i), Some(AwkTok::Sym(s)) if s == "{") {
+                return Err("awk: END requires an action block '{...}'".into());
+            }
             AwkPat::End
         } else if matches!(toks.get(i), Some(AwkTok::Sym(s)) if s == "{") {
             AwkPat::Always
         } else {
             let mut pat_toks = Vec::new();
-            while i < toks.len() && !matches!(&toks[i], AwkTok::Sym(s) if s == "{") {
-                if matches!(&toks[i], AwkTok::Sym(s) if s == ";")
-                    || matches!(&toks[i], AwkTok::Newline)
-                {
+            let mut paren = 0i32;
+            let mut brack = 0i32;
+            while i < toks.len() {
+                if paren == 0 && brack == 0 && matches!(&toks[i], AwkTok::Sym(s) if s == "{") {
                     break;
                 }
-                pat_toks.push(toks[i].clone());
+                if paren == 0
+                    && brack == 0
+                    && (matches!(&toks[i], AwkTok::Sym(s) if s == ";")
+                        || matches!(&toks[i], AwkTok::Newline))
+                {
+                    let cont = pat_toks
+                        .last()
+                        .is_some_and(|t| matches!(t, AwkTok::Sym(s) if s == ","));
+                    if cont {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                if let AwkTok::Sym(s) = &toks[i] {
+                    match s.as_str() {
+                        "(" => paren += 1,
+                        ")" => paren -= 1,
+                        "[" => brack += 1,
+                        "]" => brack -= 1,
+                        _ => {}
+                    }
+                }
+                if !matches!(&toks[i], AwkTok::Newline) {
+                    pat_toks.push(toks[i].clone());
+                }
                 i += 1;
             }
-            if pat_toks.len() == 1 {
+            if paren != 0 || brack != 0 {
+                return Err("awk: unmatched delimiter in pattern".into());
+            }
+            let parts = split_top_commas(&pat_toks)?;
+            if parts.len() == 2 {
+                if parts[0].is_empty() || parts[1].is_empty() {
+                    return Err("awk: invalid range pattern".into());
+                }
+                let start_e = parse_awk_expr(&parts[0])?;
+                let end_e = parse_awk_expr(&parts[1])?;
+                AwkPat::Range(start_e, end_e)
+            } else if parts.len() > 2 {
+                return Err("awk: invalid range pattern with multiple commas".into());
+            } else if pat_toks.len() == 1 {
                 if let AwkTok::Regex(r) = &pat_toks[0] {
                     let rm = RegexMatcherBuilder::new()
                         .build(r)
                         .map_err(|e| format!("awk: invalid regex /{r}/: {e}"))?;
                     AwkPat::Regex(rm)
                 } else {
-                    AwkPat::Expr(pat_toks)
+                    AwkPat::Expr(parse_awk_expr(&pat_toks)?)
                 }
             } else {
-                AwkPat::Expr(pat_toks)
+                AwkPat::Expr(parse_awk_expr(&pat_toks)?)
             }
         };
 
         if matches!(toks.get(i), Some(AwkTok::Sym(s)) if s == "{") {
             let end = matching_close(&toks, i, "{", "}").ok_or("awk: unmatched '{'")?;
-            let body = parse_awk_stmts(&toks[i + 1..end])?;
+            let body = parse_awk_stmts(&toks[i + 1..end], 0)?;
             rules.push(AwkRule { pat, body });
             i = end + 1;
         } else {
@@ -3174,7 +3696,10 @@ fn parse_awk_program(src: &str) -> Result<Vec<AwkRule>, String> {
     Ok(rules)
 }
 
-fn parse_awk_stmts(toks: &[AwkTok]) -> Result<Vec<AwkStmt>, String> {
+fn parse_awk_stmts(toks: &[AwkTok], depth: usize) -> Result<Vec<AwkStmt>, String> {
+    if depth > MAX_EVAL_DEPTH {
+        return Err("awk: statement nesting exceeds maximum depth".into());
+    }
     let mut stmts = Vec::new();
     let mut i = 0;
     while i < toks.len() {
@@ -3186,21 +3711,24 @@ fn parse_awk_stmts(toks: &[AwkTok]) -> Result<Vec<AwkStmt>, String> {
         if i >= toks.len() {
             break;
         }
-        let (stmt, next_i) = parse_one_awk_stmt(toks, i)?;
+        let (stmt, next_i) = parse_one_awk_stmt(toks, i, depth)?;
         stmts.push(stmt);
         i = next_i;
     }
     Ok(stmts)
 }
 
-fn parse_one_awk_stmt(toks: &[AwkTok], i: usize) -> Result<(AwkStmt, usize), String> {
+fn parse_one_awk_stmt(toks: &[AwkTok], i: usize, depth: usize) -> Result<(AwkStmt, usize), String> {
+    if depth > MAX_EVAL_DEPTH {
+        return Err("awk: statement nesting exceeds maximum depth".into());
+    }
     if matches!(&toks[i], AwkTok::Ident(id) if id == "if") {
         if !matches!(toks.get(i + 1), Some(AwkTok::Sym(s)) if s == "(") {
             return Err("awk: expected '(' after if".into());
         }
         let c_end = matching_close(toks, i + 1, "(", ")").ok_or("awk: unmatched '(' in if")?;
-        let cond = strip_awk_newlines(&toks[i + 2..c_end]);
-        let (then_b, mut after) = parse_single_or_block(toks, c_end + 1)?;
+        let cond = parse_awk_expr(&strip_awk_newlines(&toks[i + 2..c_end]))?;
+        let (then_b, mut after) = parse_single_or_block(toks, c_end + 1, depth + 1)?;
         let mut lookahead = after;
         while matches!(toks.get(lookahead), Some(AwkTok::Sym(s)) if s == ";")
             || matches!(toks.get(lookahead), Some(AwkTok::Newline))
@@ -3209,7 +3737,7 @@ fn parse_one_awk_stmt(toks: &[AwkTok], i: usize) -> Result<(AwkStmt, usize), Str
         }
         let mut else_b = Vec::new();
         if matches!(toks.get(lookahead), Some(AwkTok::Ident(id)) if id == "else") {
-            let (eb, e_after) = parse_single_or_block(toks, lookahead + 1)?;
+            let (eb, e_after) = parse_single_or_block(toks, lookahead + 1, depth + 1)?;
             else_b = eb;
             after = e_after;
         }
@@ -3221,8 +3749,8 @@ fn parse_one_awk_stmt(toks: &[AwkTok], i: usize) -> Result<(AwkStmt, usize), Str
             return Err("awk: expected '(' after while".into());
         }
         let c_end = matching_close(toks, i + 1, "(", ")").ok_or("awk: unmatched '(' in while")?;
-        let cond = strip_awk_newlines(&toks[i + 2..c_end]);
-        let (body, after) = parse_single_or_block(toks, c_end + 1)?;
+        let cond = parse_awk_expr(&strip_awk_newlines(&toks[i + 2..c_end]))?;
+        let (body, after) = parse_single_or_block(toks, c_end + 1, depth + 1)?;
         return Ok((AwkStmt::While { cond, body }, after));
     }
 
@@ -3232,7 +3760,7 @@ fn parse_one_awk_stmt(toks: &[AwkTok], i: usize) -> Result<(AwkStmt, usize), Str
         }
         let c_end = matching_close(toks, i + 1, "(", ")").ok_or("awk: unmatched '(' in for")?;
         let header = strip_awk_newlines(&toks[i + 2..c_end]);
-        let (body, after) = parse_single_or_block(toks, c_end + 1)?;
+        let (body, after) = parse_single_or_block(toks, c_end + 1, depth + 1)?;
         if header.len() == 3 {
             if let (AwkTok::Ident(v), AwkTok::Ident(kw), AwkTok::Ident(arr)) =
                 (&header[0], &header[1], &header[2])
@@ -3249,7 +3777,7 @@ fn parse_one_awk_stmt(toks: &[AwkTok], i: usize) -> Result<(AwkStmt, usize), Str
                 }
             }
         }
-        let parts = split_top_semicolons(&header);
+        let parts = split_top_semicolons(&header)?;
         if parts.len() != 3 {
             return Err("awk: malformed for(...) header".into());
         }
@@ -3258,7 +3786,11 @@ fn parse_one_awk_stmt(toks: &[AwkTok], i: usize) -> Result<(AwkStmt, usize), Str
         } else {
             Some(Box::new(parse_awk_simple(&parts[0])?))
         };
-        let cond = parts[1].clone();
+        let cond = if parts[1].is_empty() {
+            None
+        } else {
+            Some(parse_awk_expr(&parts[1])?)
+        };
         let step = if parts[2].is_empty() {
             None
         } else {
@@ -3267,21 +3799,44 @@ fn parse_one_awk_stmt(toks: &[AwkTok], i: usize) -> Result<(AwkStmt, usize), Str
         return Ok((AwkStmt::ForC { init, cond, step, body }, after));
     }
 
+    if matches!(&toks[i], AwkTok::Sym(s) if s == "{") {
+        let end = matching_close(toks, i, "{", "}").ok_or("awk: unmatched '{'")?;
+        let nested = parse_awk_stmts(&toks[i + 1..end], depth + 1)?;
+        return Ok((
+            AwkStmt::If {
+                cond: AwkExpr::Num(1.0),
+                then_b: nested,
+                else_b: Vec::new(),
+            },
+            end + 1,
+        ));
+    }
+
     let mut end = i;
     let mut paren = 0i32;
     let mut brack = 0i32;
     while end < toks.len() {
         match &toks[end] {
             AwkTok::Sym(s) if s == "(" => paren += 1,
-            AwkTok::Sym(s) if s == ")" => paren -= 1,
+            AwkTok::Sym(s) if s == ")" => {
+                paren -= 1;
+                if paren < 0 {
+                    return Err("awk: unmatched ')'".into());
+                }
+            }
             AwkTok::Sym(s) if s == "[" => brack += 1,
-            AwkTok::Sym(s) if s == "]" => brack -= 1,
-            AwkTok::Sym(s) if (s == ";" || s == "}") && paren <= 0 && brack <= 0 => break,
-            AwkTok::Newline if paren <= 0 && brack <= 0 => {
+            AwkTok::Sym(s) if s == "]" => {
+                brack -= 1;
+                if brack < 0 {
+                    return Err("awk: unmatched ']'".into());
+                }
+            }
+            AwkTok::Sym(s) if (s == ";" || s == "}") && paren == 0 && brack == 0 => break,
+            AwkTok::Newline if paren == 0 && brack == 0 => {
                 let cont = end > i
                     && matches!(
                         toks.get(end - 1),
-                        Some(AwkTok::Sym(s)) if matches!(s.as_str(), "," | "&&" | "||")
+                        Some(AwkTok::Sym(s)) if matches!(s.as_str(), "," | "&&" | "||" | "?" | ":")
                     );
                 if !cont {
                     break;
@@ -3291,12 +3846,15 @@ fn parse_one_awk_stmt(toks: &[AwkTok], i: usize) -> Result<(AwkStmt, usize), Str
         }
         end += 1;
     }
+    if paren != 0 || brack != 0 {
+        return Err("awk: unmatched delimiter in statement".into());
+    }
     if end == i {
-        return Ok((AwkStmt::ExprStmt(Vec::new()), (end + 1).min(toks.len())));
+        return Err("awk: unexpected token in statement".into());
     }
     let clean_stmt_toks = strip_awk_newlines(&toks[i..end]);
     let stmt = if clean_stmt_toks.is_empty() {
-        AwkStmt::ExprStmt(Vec::new())
+        AwkStmt::Noop
     } else {
         parse_awk_simple(&clean_stmt_toks)?
     };
@@ -3310,66 +3868,83 @@ fn parse_one_awk_stmt(toks: &[AwkTok], i: usize) -> Result<(AwkStmt, usize), Str
     Ok((stmt, next_i))
 }
 
-fn parse_single_or_block(toks: &[AwkTok], mut idx: usize) -> Result<(Vec<AwkStmt>, usize), String> {
+fn parse_single_or_block(
+    toks: &[AwkTok],
+    mut idx: usize,
+    depth: usize,
+) -> Result<(Vec<AwkStmt>, usize), String> {
+    if depth > MAX_EVAL_DEPTH {
+        return Err("awk: statement nesting exceeds maximum depth".into());
+    }
     while matches!(toks.get(idx), Some(AwkTok::Newline)) {
         idx += 1;
     }
     if matches!(toks.get(idx), Some(AwkTok::Sym(s)) if s == "{") {
         let end = matching_close(toks, idx, "{", "}").ok_or("awk: unmatched '{'")?;
-        Ok((parse_awk_stmts(&toks[idx + 1..end])?, end + 1))
+        Ok((parse_awk_stmts(&toks[idx + 1..end], depth + 1)?, end + 1))
     } else if idx < toks.len() {
-        let (stmt, next_i) = parse_one_awk_stmt(toks, idx)?;
+        let (stmt, next_i) = parse_one_awk_stmt(toks, idx, depth + 1)?;
         Ok((vec![stmt], next_i))
     } else {
-        Ok((Vec::new(), idx))
+        Err("awk: expected statement or block".into())
     }
 }
 
 fn parse_awk_simple(toks: &[AwkTok]) -> Result<AwkStmt, String> {
+    if toks.is_empty() {
+        return Ok(AwkStmt::Noop);
+    }
     match &toks[0] {
-        AwkTok::Ident(id) if id == "break" => Ok(AwkStmt::Break),
-        AwkTok::Ident(id) if id == "continue" => Ok(AwkStmt::Continue),
-        AwkTok::Ident(id) if id == "next" => Ok(AwkStmt::Next),
+        AwkTok::Ident(id) if id == "break" => {
+            if toks.len() > 1 {
+                return Err("awk: unexpected tokens after break".into());
+            }
+            Ok(AwkStmt::Break)
+        }
+        AwkTok::Ident(id) if id == "continue" => {
+            if toks.len() > 1 {
+                return Err("awk: unexpected tokens after continue".into());
+            }
+            Ok(AwkStmt::Continue)
+        }
+        AwkTok::Ident(id) if id == "next" => {
+            if toks.len() > 1 {
+                return Err("awk: unexpected tokens after next".into());
+            }
+            Ok(AwkStmt::Next)
+        }
         AwkTok::Ident(id) if id == "delete" => {
             let Some(AwkTok::Ident(arr)) = toks.get(1) else {
                 return Err("awk: delete requires an array or element".into());
             };
-            let idx_opt = if matches!(toks.get(2), Some(AwkTok::Sym(s)) if s == "[") {
+            let keys_opt = if matches!(toks.get(2), Some(AwkTok::Sym(s)) if s == "[") {
                 let end = matching_close(toks, 2, "[", "]").ok_or("awk: unmatched '[' in delete")?;
-                Some(toks[3..end].to_vec())
+                if end + 1 != toks.len() {
+                    return Err("awk: unexpected tokens after delete target".into());
+                }
+                let key_groups = split_top_commas(&toks[3..end])?;
+                if key_groups.is_empty() || key_groups.iter().any(|g| g.is_empty()) {
+                    return Err("awk: empty subscript in delete".into());
+                }
+                let mut key_exprs = Vec::with_capacity(key_groups.len());
+                for g in key_groups {
+                    key_exprs.push(parse_awk_expr(&g)?);
+                }
+                Some(key_exprs)
             } else {
+                if toks.len() > 2 {
+                    return Err("awk: unexpected tokens after delete array".into());
+                }
                 None
             };
             Ok(AwkStmt::Delete {
                 arr: arr.clone(),
-                idx: idx_opt,
+                keys: keys_opt,
             })
-        }
-        AwkTok::Sym(op) if (op == "++" || op == "--") && toks.len() >= 2 => {
-            if let AwkTok::Ident(name) = &toks[1] {
-                let idx_opt = if matches!(toks.get(2), Some(AwkTok::Sym(s)) if s == "[") {
-                    matching_close(toks, 2, "[", "]").map(|end| toks[3..end].to_vec())
-                } else {
-                    None
-                };
-                return Ok(AwkStmt::Inc {
-                    name: name.clone(),
-                    idx: idx_opt,
-                    delta: if op == "++" { 1.0 } else { -1.0 },
-                });
-            }
-            if let AwkTok::Field(inner) = &toks[1] {
-                return Ok(AwkStmt::AssignField {
-                    idx_toks: vec![(**inner).clone()],
-                    op: if op == "++" { "+=".into() } else { "-=".into() },
-                    rhs: vec![AwkTok::Num(1.0)],
-                });
-            }
-            Ok(AwkStmt::ExprStmt(toks.to_vec()))
         }
         AwkTok::Ident(id) if id == "exit" => {
             let expr = if toks.len() > 1 {
-                Some(toks[1..].to_vec())
+                Some(parse_awk_expr(&toks[1..])?)
             } else {
                 None
             };
@@ -3377,11 +3952,24 @@ fn parse_awk_simple(toks: &[AwkTok]) -> Result<AwkStmt, String> {
         }
         AwkTok::Ident(id) if id == "print" => {
             let arg_toks = &toks[1..];
-            let exprs = if arg_toks.is_empty() {
-                Vec::new()
+            if arg_toks.is_empty() {
+                return Ok(AwkStmt::Print(Vec::new()));
+            }
+            let inner = if matches!(arg_toks.first(), Some(AwkTok::Sym(s)) if s == "(")
+                && matching_close(arg_toks, 0, "(", ")") == Some(arg_toks.len() - 1)
+            {
+                &arg_toks[1..arg_toks.len() - 1]
             } else {
-                split_top_commas(arg_toks)
+                arg_toks
             };
+            if inner.is_empty() {
+                return Ok(AwkStmt::Print(Vec::new()));
+            }
+            let groups = split_top_commas(inner)?;
+            let mut exprs = Vec::with_capacity(groups.len());
+            for g in groups {
+                exprs.push(parse_awk_expr(&g)?);
+            }
             Ok(AwkStmt::Print(exprs))
         }
         AwkTok::Ident(id) if id == "printf" => {
@@ -3393,77 +3981,24 @@ fn parse_awk_simple(toks: &[AwkTok]) -> Result<AwkStmt, String> {
             } else {
                 arg_toks
             };
-            Ok(AwkStmt::Printf(split_top_commas(trimmed)))
-        }
-        AwkTok::Field(inner) => {
-            if let Some(AwkTok::Sym(op)) = toks.get(1) {
-                if op == "++" || op == "--" {
-                    return Ok(AwkStmt::AssignField {
-                        idx_toks: vec![(**inner).clone()],
-                        op: if op == "++" { "+=".into() } else { "-=".into() },
-                        rhs: vec![AwkTok::Num(1.0)],
-                    });
-                }
-                if matches!(op.as_str(), "=" | "+=" | "-=" | "*=" | "/=") {
-                    return Ok(AwkStmt::AssignField {
-                        idx_toks: vec![(**inner).clone()],
-                        op: op.clone(),
-                        rhs: toks[2..].to_vec(),
-                    });
-                }
+            if trimmed.is_empty() {
+                return Err("awk: printf requires a format string".into());
             }
-            Ok(AwkStmt::ExprStmt(toks.to_vec()))
-        }
-        AwkTok::Sym(s) if s == "$" && matches!(toks.get(1), Some(AwkTok::Sym(p)) if p == "(") => {
-            let end = matching_close(toks, 1, "(", ")").ok_or("awk: unmatched '(' in $()")?;
-            let idx_toks = toks[2..end].to_vec();
-            if let Some(AwkTok::Sym(op)) = toks.get(end + 1) {
-                if op == "++" || op == "--" {
-                    return Ok(AwkStmt::AssignField {
-                        idx_toks,
-                        op: if op == "++" { "+=".into() } else { "-=".into() },
-                        rhs: vec![AwkTok::Num(1.0)],
-                    });
-                }
-                if matches!(op.as_str(), "=" | "+=" | "-=" | "*=" | "/=") {
-                    return Ok(AwkStmt::AssignField {
-                        idx_toks,
-                        op: op.clone(),
-                        rhs: toks[end + 2..].to_vec(),
-                    });
-                }
+            let groups = split_top_commas(trimmed)?;
+            let mut exprs = Vec::with_capacity(groups.len());
+            for g in groups {
+                exprs.push(parse_awk_expr(&g)?);
             }
-            Ok(AwkStmt::ExprStmt(toks.to_vec()))
+            Ok(AwkStmt::Printf(exprs))
         }
-        AwkTok::Ident(name) => {
-            let (idx_opt, after_lhs) = if matches!(toks.get(1), Some(AwkTok::Sym(s)) if s == "[") {
-                let end = matching_close(toks, 1, "[", "]").ok_or("awk: unmatched '['")?;
-                (Some(toks[2..end].to_vec()), end + 1)
-            } else {
-                (None, 1)
-            };
-            if let Some(AwkTok::Sym(op)) = toks.get(after_lhs) {
-                if op == "++" || op == "--" {
-                    return Ok(AwkStmt::Inc {
-                        name: name.clone(),
-                        idx: idx_opt,
-                        delta: if op == "++" { 1.0 } else { -1.0 },
-                    });
-                }
-                if matches!(op.as_str(), "=" | "+=" | "-=" | "*=" | "/=") {
-                    return Ok(AwkStmt::Assign {
-                        name: name.clone(),
-                        idx: idx_opt,
-                        op: op.clone(),
-                        rhs: toks[after_lhs + 1..].to_vec(),
-                    });
-                }
-            }
-            Ok(AwkStmt::ExprStmt(toks.to_vec()))
-        }
-        _ => Ok(AwkStmt::ExprStmt(toks.to_vec())),
+        _ => Ok(AwkStmt::ExprStmt(parse_awk_expr(toks)?)),
     }
 }
+
+const AWK_SPECS: &[FlagSpec] = &[
+    FlagSpec::str("field_sep", Some('F'), Some("field-separator")),
+    FlagSpec::str("var", Some('v'), Some("assign")),
+];
 
 pub(crate) fn run_awk_sync(
     args: &[String],
@@ -3473,87 +4008,55 @@ pub(crate) fn run_awk_sync(
     stdout: &mut ShellPipeWriter,
     stderr: &mut ShellPipeWriter,
 ) -> i32 {
+    let parsed = match PosixArgParser::parse(
+        "awk",
+        AWK_SPECS,
+        args,
+        ParseOptions {
+            stop_at_first_positional: true,
+            ..Default::default()
+        },
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = stderr.write_line(&e);
+            return 2;
+        }
+    };
+
     let mut vm = AwkVm {
         fs: " ".to_string(),
         ofs: " ".to_string(),
         stats: Some(ctx.stats.clone()),
         ..Default::default()
     };
-    let mut program: Option<String> = None;
-    let mut files = Vec::new();
-    let mut after_dashdash = false;
-    let mut i = 0;
 
-    while i < args.len() {
-        let a = &args[i];
-        if !after_dashdash && a == "--" {
-            after_dashdash = true;
-            i += 1;
-            continue;
+    if let Some(sep) = parsed.last_str("field_sep") {
+        let unesc = unescape_awk_string(sep);
+        vm.fs = unesc.clone();
+        vm.vars.insert("FS".to_string(), AwkVal::Str(unesc));
+    }
+    for v in parsed.strs("var") {
+        let Some((k, raw_val)) = v.split_once('=') else {
+            let _ = stderr.write_line(&format!("awk: invalid -v assignment '{v}' (expected var=value)"));
+            return 2;
+        };
+        if k.is_empty() {
+            let _ = stderr.write_line(&format!("awk: invalid -v assignment '{v}' (empty variable name)"));
+            return 2;
         }
-        if !after_dashdash {
-            match a.as_str() {
-                "-F" => {
-                    i += 1;
-                    let Some(v) = args.get(i) else {
-                        let _ = stderr.write_line("awk: -F requires a separator");
-                        return 2;
-                    };
-                    vm.fs = v.clone();
-                    vm.vars.insert("FS".to_string(), v.clone());
-                }
-                "-v" => {
-                    i += 1;
-                    if let Some(v) = args.get(i) {
-                        if let Some((k, val)) = v.split_once('=') {
-                            if k == "FS" {
-                                vm.fs = val.to_string();
-                            } else if k == "OFS" {
-                                vm.ofs = val.to_string();
-                            }
-                            vm.set_var(k.to_string(), val.to_string());
-                        }
-                    }
-                }
-                s if s.starts_with("-F") && s.len() > 2 => {
-                    vm.fs = s[2..].to_string();
-                    vm.vars.insert("FS".to_string(), vm.fs.clone());
-                }
-                s if s.starts_with("-v") && s.len() > 2 => {
-                    if let Some((k, val)) = s[2..].split_once('=') {
-                        if k == "FS" {
-                            vm.fs = val.to_string();
-                        } else if k == "OFS" {
-                            vm.ofs = val.to_string();
-                        }
-                        vm.set_var(k.to_string(), val.to_string());
-                    }
-                }
-                s if s.starts_with('-') && s.len() > 1 => {
-                    let _ = stderr.write_line(&format!("awk: unsupported flag '{s}'"));
-                    return 2;
-                }
-                _ => {
-                    if program.is_none() {
-                        program = Some(a.clone());
-                    } else {
-                        files.push(a.clone());
-                    }
-                }
-            }
-        } else if program.is_none() {
-            program = Some(a.clone());
-        } else {
-            files.push(a.clone());
-        }
-        i += 1;
+        let unesc = unescape_awk_string(raw_val);
+        vm.set_var(k.to_string(), AwkVal::from_input(unesc));
     }
 
-    let Some(prog_src) = program else {
+    let pos = parsed.into_positionals();
+    let Some(prog_src) = pos.first() else {
         let _ = stderr.write_line("awk: missing program");
         return 2;
     };
-    let rules = match parse_awk_program(&prog_src) {
+    let files = pos[1..].to_vec();
+
+    let rules = match parse_awk_program(prog_src) {
         Ok(r) => r,
         Err(e) => {
             let _ = stderr.write_line(&e);
@@ -3566,10 +4069,14 @@ pub(crate) fn run_awk_sync(
             break;
         }
         if matches!(r.pat, AwkPat::Begin) {
-            vm.exec_block(&r.body);
+            if let Err(e) = vm.exec_block(&r.body, 0) {
+                let _ = stderr.write_line(&e);
+                return 2;
+            }
         }
     }
 
+    let mut range_active = vec![false; rules.len()];
     let has_non_begin = rules.iter().any(|r| !matches!(r.pat, AwkPat::Begin));
     if vm.exit_code.is_none() && !vm.aborted() && has_non_begin {
         let targets = if files.is_empty() { vec!["-".to_string()] } else { files };
@@ -3612,7 +4119,7 @@ pub(crate) fn run_awk_sync(
                 vm.next_flag = false;
                 vm.split_fields(line);
 
-                for r in &rules {
+                for (rule_idx, r) in rules.iter().enumerate() {
                     if vm.next_flag || vm.exit_code.is_some() || vm.aborted() {
                         break;
                     }
@@ -3620,10 +4127,55 @@ pub(crate) fn run_awk_sync(
                         AwkPat::Always => true,
                         AwkPat::Begin | AwkPat::End => false,
                         AwkPat::Regex(rm) => rm.is_match(line.as_bytes()).unwrap_or(false),
-                        AwkPat::Expr(toks) => is_truthy(&vm.eval_tokens(toks)),
+                        AwkPat::Expr(expr) => match vm.eval_expr(expr, 0) {
+                            Ok(v) => v.is_truthy(),
+                            Err(e) => {
+                                let _ = stderr.write_line(&e);
+                                return 2;
+                            }
+                        },
+                        AwkPat::Range(start_e, end_e) => {
+                            if !range_active[rule_idx] {
+                                let s = match vm.eval_expr(start_e, 0) {
+                                    Ok(v) => v.is_truthy(),
+                                    Err(e) => {
+                                        let _ = stderr.write_line(&e);
+                                        return 2;
+                                    }
+                                };
+                                if s {
+                                    let e = match vm.eval_expr(end_e, 0) {
+                                        Ok(v) => v.is_truthy(),
+                                        Err(e) => {
+                                            let _ = stderr.write_line(&e);
+                                            return 2;
+                                        }
+                                    };
+                                    range_active[rule_idx] = !e;
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                let e = match vm.eval_expr(end_e, 0) {
+                                    Ok(v) => v.is_truthy(),
+                                    Err(e) => {
+                                        let _ = stderr.write_line(&e);
+                                        return 2;
+                                    }
+                                };
+                                if e {
+                                    range_active[rule_idx] = false;
+                                }
+                                true
+                            }
+                        }
                     };
                     if matched {
-                        vm.exec_block(&r.body);
+                        if let Err(e) = vm.exec_block(&r.body, 0) {
+                            let _ = stderr.write_line(&e);
+                            return 2;
+                        }
                     }
                 }
             }
@@ -3637,7 +4189,10 @@ pub(crate) fn run_awk_sync(
                 break;
             }
             if matches!(r.pat, AwkPat::End) {
-                vm.exec_block(&r.body);
+                if let Err(e) = vm.exec_block(&r.body, 0) {
+                    let _ = stderr.write_line(&e);
+                    return 2;
+                }
             }
         }
     }
@@ -3757,5 +4312,190 @@ mod tests {
             assert_eq!(code, 0, "input={input} err={err}");
             assert_eq!(out, expected, "input={input}");
         }
+    }
+
+    #[tokio::test]
+    async fn awk_pratt_parser_unified_val_and_fail_closed_regressions() {
+        // 1. !seen[$0]++ deduplication (both as pattern and inside block)
+        let dedup = crate::shell::run_command(
+            "printf 'a\\nb\\na\\nc\\nb\\n' | awk '!seen[$0]++'",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dedup.exit_code, 0, "stderr: {}", dedup.stderr);
+        assert_eq!(dedup.stdout.replace("\r\n", "\n"), "a\nb\nc\n");
+
+        // 2. `$1 in a` membership without auto-vivification
+        let mem = crate::shell::run_command(
+            "printf 'k1\\nk2\\nk3\\n' | awk 'BEGIN { a[\"k1\"]=1; a[\"k3\"]=1 } $1 in a { print $1 } END { print length(a) }'",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(mem.exit_code, 0, "stderr: {}", mem.stderr);
+        assert_eq!(mem.stdout.replace("\r\n", "\n"), "k1\nk3\n2\n");
+
+        // 3. Concatenation vs arithmetic precedence: `"v=" $1 + 1`
+        let prec = crate::shell::run_command(
+            "printf '5\\n' | awk '{ print \"v=\" $1 + 1 }'",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(prec.exit_code, 0, "stderr: {}", prec.stderr);
+        assert_eq!(prec.stdout.trim(), "v=6");
+
+        // 4. `print($1,$2)` parenthesized multi-arg print + `-v OFS='\t'` escape handling
+        let print_paren = crate::shell::run_command(
+            "printf 'alpha beta\\n' | awk -v OFS='\\t' '{ print($1,$2) }'",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(print_paren.exit_code, 0, "stderr: {}", print_paren.stderr);
+        assert_eq!(print_paren.stdout, "alpha\tbeta\n");
+
+        // 5. `/START/,/END/` range pattern (including multiple ranges)
+        let range = crate::shell::run_command(
+            "printf 'skip\\nSTART\\nin1\\nin2\\nEND\\nmid\\nSTART\\nEND\\nafter\\n' | awk '/START/,/END/'",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(range.exit_code, 0, "stderr: {}", range.stderr);
+        assert_eq!(
+            range.stdout.replace("\r\n", "\n"),
+            "START\nin1\nin2\nEND\nSTART\nEND\n"
+        );
+
+        // 6. `length(arr)` after split / insert / delete
+        let arr_len = crate::shell::run_command(
+            "awk 'BEGIN { n = split(\"x:y:z\", a, \":\"); delete a[2]; print n, length(a) }'",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(arr_len.exit_code, 0, "stderr: {}", arr_len.stderr);
+        assert_eq!(arr_len.stdout.trim(), "3 2");
+
+        // 7. Numeric vs string comparison semantics (`$1 > 5` on "20" vs "5")
+        let cmp_res = crate::shell::run_command(
+            "printf '20\\n4\\n' | awk '$1 > 5 { print $1 }'",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(cmp_res.exit_code, 0, "stderr: {}", cmp_res.stderr);
+        assert_eq!(cmp_res.stdout.trim(), "20");
+
+        // 8. Fail-closed syntax errors and depth overflow MUST return exit 2 (never silent "" + exit 0)
+        let deep_awk = format!("awk 'BEGIN {{ print {}1{} }}'", "(".repeat(200), ")".repeat(200));
+        for bad_cmd in [
+            "awk '1 +'",
+            "awk '{ 1 + }'",
+            "awk 'BEGIN { print (1 }'",
+            "awk 'BEGIN { \"unterminated }'",
+            "awk 'BEGIN { /unterminated }'",
+            "awk 'BEGIN { nope_fn(1) }'",
+            "awk -v bad_no_eq '{print}'",
+            deep_awk.as_str(),
+        ] {
+            let r = crate::shell::run_command(bad_cmd, None, None).await.unwrap();
+            assert_eq!(r.exit_code, 2, "expected exit 2 for `{bad_cmd}`, got out=`{}` err=`{}`", r.stdout, r.stderr);
+        }
+    }
+
+    #[tokio::test]
+    async fn posix_flags_and_64bit_printf_edge_cases() {
+        let base = std::env::temp_dir().join(format!("fastsh_t2_flags_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("a.txt"), "one\n").unwrap();
+        let cwd_str = base.to_string_lossy().into_owned();
+
+        // cut -sf1 and cut -b1-5
+        let cut_sf = crate::shell::run_command("printf 'a:b\\nnodelim\\nc:d\\n' | cut -d: -sf1", None, None)
+            .await
+            .unwrap();
+        assert_eq!(cut_sf.exit_code, 0, "stderr: {}", cut_sf.stderr);
+        assert_eq!(cut_sf.stdout.replace("\r\n", "\n"), "a\nc\n");
+
+        let cut_b = crate::shell::run_command("printf 'abcdefg\\n' | cut -b1-5", None, None)
+            .await
+            .unwrap();
+        assert_eq!(cut_b.exit_code, 0, "stderr: {}", cut_b.stderr);
+        assert_eq!(cut_b.stdout.trim(), "abcde");
+
+        // tee -ai cluster
+        let tee_ai = crate::shell::run_command(
+            "printf 'two\\n' | tee -ai a.txt",
+            Some(&cwd_str),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(tee_ai.exit_code, 0, "stderr: {}", tee_ai.stderr);
+        assert_eq!(fs::read_to_string(base.join("a.txt")).unwrap(), "one\ntwo\n");
+
+        // xargs -0r and --max-procs=
+        let xargs_0r_empty = crate::shell::run_command("printf '' | xargs -0r echo nope", None, None)
+            .await
+            .unwrap();
+        assert_eq!(xargs_0r_empty.exit_code, 0);
+        assert!(xargs_0r_empty.stdout.is_empty());
+
+        let xargs_0r_data = crate::shell::run_command(
+            "printf 'x\\0y\\0' | xargs -0r --max-procs=2 -n1 echo",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(xargs_0r_data.exit_code, 0, "stderr: {}", xargs_0r_data.stderr);
+        assert_eq!(xargs_0r_data.stdout.replace("\r\n", "\n"), "x\ny\n");
+
+        // du --summarize --human-readable
+        let du_sum = crate::shell::run_command("du --summarize --human-readable .", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(du_sum.exit_code, 0, "stderr: {}", du_sum.stderr);
+        assert!(du_sum.stdout.contains(".\n"));
+
+        // printf preserves negative numeric args & 64-bit ints & %#x
+        let p_neg = crate::shell::run_command("printf '%d' -5", None, None).await.unwrap();
+        assert_eq!(p_neg.exit_code, 0);
+        assert_eq!(p_neg.stdout, "-5");
+
+        let p_64 = crate::shell::run_command("printf '%d %#x' 9007199254740993 255", None, None)
+            .await
+            .unwrap();
+        assert_eq!(p_64.exit_code, 0);
+        assert_eq!(p_64.stdout, "9007199254740993 0xff");
+
+        // Invalid bounded integer flags fail closed
+        for bad in [
+            "printf 'x\\n' | xargs --max-procs=-1 echo",
+            "printf 'x\\n' | xargs --max-procs=abc echo",
+            "printf 'x\\n' | xargs -n 0 echo",
+            "printf 'x\\n' | nl -w 0",
+            "printf 'x\\n' | nl -w -3",
+            "printf 'x\\n' | fold -w 0",
+            "printf 'x\\n' | fold -w abc",
+            "du -d -1 .",
+        ] {
+            let r = crate::shell::run_command(bad, Some(&cwd_str), None).await.unwrap();
+            assert_ne!(r.exit_code, 0, "expected failure for `{bad}`");
+        }
+
+        workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
     }
 }
