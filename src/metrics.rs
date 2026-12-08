@@ -158,6 +158,132 @@ pub struct DiagnosticAlert {
     pub detail: String,
     pub client: Option<String>,
     pub project: Option<String>,
+    #[serde(default)]
+    pub params: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct RatePreset {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub rate: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct SavingsConfig {
+    pub preset: &'static str,
+    pub rate_per_m: f64,
+    pub spawn_ms: f64,
+    pub turn_s: f64,
+    pub bytes_per_token: f64,
+    pub turn_k_tokens: f64,
+    pub presets: &'static [RatePreset],
+}
+
+pub const DEFAULT_RATE_PRESETS: &[RatePreset] = &[
+    RatePreset {
+        id: "gemini",
+        label: "Gemini",
+        rate: 1.25,
+    },
+    RatePreset {
+        id: "claude",
+        label: "Claude",
+        rate: 3.00,
+    },
+    RatePreset {
+        id: "chatgpt",
+        label: "ChatGPT",
+        rate: 2.50,
+    },
+];
+
+pub const DEFAULT_SAVINGS_CONFIG: SavingsConfig = SavingsConfig {
+    preset: "gemini",
+    rate_per_m: 1.25,
+    spawn_ms: 300.0,
+    turn_s: 2.5,
+    bytes_per_token: 3.8,
+    turn_k_tokens: 10.0,
+    presets: DEFAULT_RATE_PRESETS,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SavingsEstimate {
+    pub trimmed_tokens: u64,
+    pub turn_tokens: u64,
+    pub total_tokens: u64,
+    pub rate_per_m: f64,
+    pub money_usd: f64,
+    pub time_sec: f64,
+}
+
+impl SavingsConfig {
+    pub fn preset_label(&self, id: &str) -> &'static str {
+        self.presets
+            .iter()
+            .find(|p| p.id == id)
+            .map(|p| p.label)
+            .unwrap_or("Gemini")
+    }
+
+    pub fn effective_preset(
+        &self,
+        agents: &[AgentStatus],
+        by_client: &[ClientRow],
+    ) -> (&'static str, f64) {
+        let lookup = |cid: &str| -> Option<(&'static str, f64)> {
+            let pid = agents
+                .iter()
+                .find(|a| a.id == cid)
+                .and_then(|a| a.default_preset)
+                .or_else(|| crate::agents::default_preset(cid))?;
+            let p = self.presets.iter().find(|p| p.id == pid)?;
+            Some((p.id, p.rate))
+        };
+        for c in by_client {
+            if c.events > 0 {
+                if let Some(found) = lookup(&c.id) {
+                    return found;
+                }
+            }
+        }
+        for c in by_client {
+            if c.configured {
+                if let Some(found) = lookup(&c.id) {
+                    return found;
+                }
+            }
+        }
+        for a in agents {
+            if a.configured {
+                if let Some(found) = lookup(a.id) {
+                    return found;
+                }
+            }
+        }
+        (self.preset, self.rate_per_m)
+    }
+
+    pub fn estimate(&self, totals: &MeasuredTotals, rate_override: Option<f64>) -> SavingsEstimate {
+        let trimmed_tokens =
+            ((totals.bytes_saved as f64) / self.bytes_per_token.max(1.0)).round() as u64;
+        let turn_tokens =
+            ((totals.turns_avoided as f64) * self.turn_k_tokens * 1_000.0).round() as u64;
+        let total_tokens = trimmed_tokens + turn_tokens;
+        let rate_per_m = rate_override.unwrap_or(self.rate_per_m);
+        let money_usd = (total_tokens as f64 / 1_000_000.0) * rate_per_m;
+        let time_sec = (totals.turns_avoided as f64) * self.turn_s
+            + (totals.builtin_jobs as f64) * (self.spawn_ms / 1_000.0);
+        SavingsEstimate {
+            trimmed_tokens,
+            turn_tokens,
+            total_tokens,
+            rate_per_m,
+            money_usd,
+            time_sec,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -172,6 +298,7 @@ pub struct DashboardSnapshot {
     pub available_clients: Vec<String>,
     pub available_projects: Vec<String>,
     pub totals: MeasuredTotals,
+    pub savings_config: SavingsConfig,
     pub buckets: Vec<TimeBucket>,
     pub agents: Vec<AgentStatus>,
     pub by_client: Vec<ClientRow>,
@@ -188,13 +315,7 @@ pub fn now_unix_ms() -> u64 {
 }
 
 pub fn metrics_enabled() -> bool {
-    match std::env::var("FASTSH_NO_METRICS") {
-        Ok(v) => {
-            let t = v.trim().to_ascii_lowercase();
-            !(t == "1" || t == "true" || t == "yes")
-        }
-        Err(_) => true,
-    }
+    !crate::install::env_flag_enabled("FASTSH_NO_METRICS")
 }
 
 pub fn metrics_path() -> PathBuf {
@@ -295,210 +416,16 @@ pub fn reset_metrics_at_path(path: &Path) -> Result<(), String> {
     }
 }
 
+pub use crate::agents::normalize_client;
+#[cfg(test)]
+pub(crate) use crate::agents::resolve_mcp_client_with_env;
+
 pub fn resolve_mcp_client(raw: &str) -> String {
-    resolve_mcp_client_with_env(raw, std::env::vars())
-}
-
-fn is_static_env_key(key_upper: &str) -> bool {
-    const STATIC_SUFFIXES: &[&str] = &[
-        "_HOME",
-        "_DIR",
-        "_CONFIG",
-        "_CONFIG_DIR",
-        "_CONFIG_PATH",
-        "_PATH",
-        "_FILE",
-        "_API_KEY",
-        "_KEY",
-        "_TOKEN",
-        "_SECRET",
-        "_URL",
-        "_BASE_URL",
-        "_ENDPOINT",
-        "_MODEL",
-        "_BIN",
-        "_EXE",
-    ];
-    STATIC_SUFFIXES.iter().any(|s| key_upper.ends_with(s))
-}
-
-fn has_runtime_marker(vars: &[(String, String)], prefix: &str) -> bool {
-    vars.iter().any(|(k, v)| {
-        if v.trim().is_empty() {
-            return false;
-        }
-        let up = k.to_ascii_uppercase();
-        if !up.starts_with(prefix) || is_static_env_key(&up) {
-            return false;
-        }
-        let rest = &up[prefix.len()..];
-        rest == "REQUIRE_AUTHENTICATED_UI_BOOTSTRAP"
-            || rest == "WORKSPACE_ROOT"
-            || rest == "ENTRYPOINT"
-            || rest == "SSE_PORT"
-            || rest == "CALLER"
-            || rest == "PID"
-            || rest == "CI"
-            || rest == "PROFILE"
-            || rest == "RUN_ID"
-            || rest == "TRACE_ID"
-            || rest == "THREAD_ID"
-            || rest.starts_with("SESSION")
-            || rest.starts_with("AGENT")
-            || rest.starts_with("SANDBOX")
-            || rest.starts_with("CLI_SESSION")
-    })
-}
-
-fn resolve_mcp_client_with_env(
-    raw: &str,
-    envs: impl IntoIterator<Item = (String, String)>,
-) -> String {
-    let norm = normalize_client(raw);
-    if norm != "other" {
-        return norm;
-    }
-    let vars: Vec<(String, String)> = envs.into_iter().collect();
-    if has_runtime_marker(&vars, "AGY_")
-        || has_runtime_marker(&vars, "ANTIGRAVITY_")
-        || vars.iter().any(|(k, v)| {
-            k.eq_ignore_ascii_case("CHROME_DEVTOOLS_MCP_JS")
-                && v.to_ascii_lowercase().contains("antigravity")
-        })
-    {
-        return "antigravity".to_string();
-    }
-    if has_runtime_marker(&vars, "CLAUDE_CODE_")
-        || vars
-            .iter()
-            .any(|(k, v)| k.eq_ignore_ascii_case("CLAUDECODE") && v.trim() == "1")
-    {
-        return "claude-code".to_string();
-    }
-    if has_runtime_marker(&vars, "CURSOR_") {
-        return "cursor".to_string();
-    }
-    if has_runtime_marker(&vars, "WINDSURF_") || has_runtime_marker(&vars, "CODEIUM_") {
-        return "windsurf".to_string();
-    }
-    if has_runtime_marker(&vars, "CODEX_") {
-        return "codex".to_string();
-    }
-    if has_runtime_marker(&vars, "ZCODE_") {
-        return "zcode".to_string();
-    }
-    if has_runtime_marker(&vars, "DSH_") {
-        return "dsh".to_string();
-    }
-    if has_runtime_marker(&vars, "GROK_") {
-        return "grok".to_string();
-    }
-    if has_runtime_marker(&vars, "HERMES_") {
-        return "hermes".to_string();
-    }
-    if has_runtime_marker(&vars, "OPENCODE_") {
-        return "opencode".to_string();
-    }
-    if has_runtime_marker(&vars, "MUSE_") {
-        return "muse".to_string();
-    }
-    if vars.iter().any(|(k, v)| {
-        k.eq_ignore_ascii_case("PI_CODING_AGENT") && !v.trim().is_empty() && v.trim() != "0"
-    }) || has_runtime_marker(&vars, "PI_SESSION_")
-        || vars.iter().any(|(k, v)| {
-            k.eq_ignore_ascii_case("PI_SESSION_ID") && !v.trim().is_empty()
-        })
-    {
-        return "pi".to_string();
-    }
-    "other".to_string()
-}
-
-pub fn normalize_client(raw: &str) -> String {
-    let low = raw.trim().to_ascii_lowercase();
-    if low.is_empty() {
-        return "other".to_string();
-    }
-    if low == "cli" || low == "fastsh-cli" {
-        return "cli".to_string();
-    }
-    if low.contains("antigravity")
-        || low == "agy"
-        || low.starts_with("agy-")
-        || low.starts_with("agy_")
-    {
-        return "antigravity".to_string();
-    }
-    if low.contains("claude-code") || low.contains("claude_code") || low.contains("claude code") {
-        return "claude-code".to_string();
-    }
-    if low.contains("claude") {
-        return "claude-desktop".to_string();
-    }
-    if low.contains("cursor") {
-        return "cursor".to_string();
-    }
-    if low.contains("windsurf") || low.contains("codeium") {
-        return "windsurf".to_string();
-    }
-    if low.contains("codex") {
-        return "codex".to_string();
-    }
-    if low.contains("zcode") {
-        return "zcode".to_string();
-    }
-    if low == "dsh"
-        || low.starts_with("dsh-")
-        || low.starts_with("dsh_")
-        || low.contains("deepseek harness")
-        || low.contains("deepseek-harness")
-    {
-        return "dsh".to_string();
-    }
-    if low.contains("grok") {
-        return "grok".to_string();
-    }
-    if low.contains("hermes") {
-        return "hermes".to_string();
-    }
-    if low.contains("opencode") {
-        return "opencode".to_string();
-    }
-    if low == "muse"
-        || low.starts_with("muse-")
-        || low.starts_with("muse_")
-        || low.contains("muse code")
-    {
-        return "muse".to_string();
-    }
-    if low == "pi"
-        || low.starts_with("pi-")
-        || low.starts_with("pi_")
-        || low.contains("pi coding agent")
-    {
-        return "pi".to_string();
-    }
-    "other".to_string()
+    crate::agents::resolve_mcp_client_with_env(raw, std::env::vars())
 }
 
 fn client_display_name(id: &str) -> String {
-    match id {
-        "antigravity" => "Antigravity".to_string(),
-        "claude-code" => "Claude Code".to_string(),
-        "claude-desktop" => "Claude Desktop".to_string(),
-        "cursor" => "Cursor".to_string(),
-        "windsurf" => "Windsurf".to_string(),
-        "codex" => "Codex CLI".to_string(),
-        "zcode" => "ZCode".to_string(),
-        "dsh" => "DSH".to_string(),
-        "grok" => "Grok".to_string(),
-        "hermes" => "Hermes".to_string(),
-        "opencode" => "OpenCode".to_string(),
-        "muse" => "Muse".to_string(),
-        "pi" => "Pi".to_string(),
-        "cli" => "CLI".to_string(),
-        _ => "Other".to_string(),
-    }
+    crate::agents::display_name(id).to_string()
 }
 
 fn normalize_path_for_home_cmp(raw: &str) -> String {
@@ -1339,7 +1266,8 @@ pub fn aggregate(
     } else {
         totals.compression_ratio = 1.0;
     }
-    totals.est_tokens_saved = totals.bytes_saved / 4;
+    totals.est_tokens_saved =
+        ((totals.bytes_saved as f64) / DEFAULT_SAVINGS_CONFIG.bytes_per_token.max(1.0)).round() as u64;
 
     if !latencies.is_empty() {
         latencies.sort_unstable();
@@ -1489,6 +1417,7 @@ pub fn aggregate(
         available_clients,
         available_projects,
         totals,
+        savings_config: DEFAULT_SAVINGS_CONFIG,
         buckets,
         agents,
         by_client,
@@ -1597,19 +1526,27 @@ fn detect_alerts(
             } else {
                 best_sample.ops.join(", ")
             };
+            let sig_short = &sig[..sig.len().min(6)];
+            let mut params = serde_json::Map::new();
+            params.insert("streak".to_string(), serde_json::json!(best_streak));
+            params.insert("total".to_string(), serde_json::json!(list.len()));
+            params.insert("verbs".to_string(), serde_json::json!(verbs));
+            params.insert("client".to_string(), serde_json::json!(best_sample.client));
+            params.insert("project".to_string(), serde_json::json!(best_sample.project));
+            params.insert("sig".to_string(), serde_json::json!(sig_short));
             alerts.push(DiagnosticAlert {
                 severity: "error",
                 kind: "failure_loop",
                 title: format!("Repeat failure loop ({best_streak}x in 5m)"),
                 detail: format!(
-                    "{} failed {}x running `{verbs}` in {} (sig {}).",
+                    "{} failed {}x running `{verbs}` in {} (sig {sig_short}).",
                     client_display_name(&best_sample.client),
                     list.len(),
                     best_sample.project,
-                    &sig[..sig.len().min(6)]
                 ),
                 client: Some(best_sample.client.clone()),
                 project: Some(best_sample.project.clone()),
+                params,
             });
         }
     }
@@ -1629,6 +1566,11 @@ fn detect_alerts(
             .filter(|e| e.host_spill_risk && e.client == "antigravity")
             .max_by_key(|e| e.sent_b)
             .unwrap();
+        let mut params = serde_json::Map::new();
+        params.insert("count".to_string(), serde_json::json!(agy_risk_count));
+        params.insert("max_bytes".to_string(), serde_json::json!(sample.sent_b));
+        params.insert("max_fmt".to_string(), serde_json::json!(fmt_bytes(sample.sent_b)));
+        params.insert("antigravity".to_string(), serde_json::json!(true));
         alerts.push(DiagnosticAlert {
             severity: "warn",
             kind: "host_spill_risk",
@@ -1639,8 +1581,12 @@ fn detect_alerts(
             ),
             client: Some("antigravity".to_string()),
             project: Some(sample.project.clone()),
+            params,
         });
     } else if other_risk_count > 0 {
+        let mut params = serde_json::Map::new();
+        params.insert("count".to_string(), serde_json::json!(other_risk_count));
+        params.insert("antigravity".to_string(), serde_json::json!(false));
         alerts.push(DiagnosticAlert {
             severity: "warn",
             kind: "host_spill_risk",
@@ -1648,6 +1594,7 @@ fn detect_alerts(
             detail: "Payloads over 10,000 B can trigger host context spills. Pass tighter `max_output_bytes` or `fetch --query`.".to_string(),
             client: None,
             project: None,
+            params,
         });
     }
 
@@ -1668,6 +1615,10 @@ fn detect_alerts(
             .map(|(op, _)| op.to_string())
             .unwrap_or_else(|| "external tools".to_string());
         let ext_pct = (totals.external_jobs * 100) / total_mode;
+        let mut params = serde_json::Map::new();
+        params.insert("pct".to_string(), serde_json::json!(ext_pct));
+        params.insert("external".to_string(), serde_json::json!(totals.external_jobs));
+        params.insert("top_op".to_string(), serde_json::json!(top_ext));
         alerts.push(DiagnosticAlert {
             severity: "warn",
             kind: "external_drag",
@@ -1678,6 +1629,7 @@ fn detect_alerts(
             ),
             client: None,
             project: None,
+            params,
         });
     }
 
@@ -1686,6 +1638,8 @@ fn detect_alerts(
         let seen_clients: HashSet<&str> = all_events.iter().map(|e| e.client.as_str()).collect();
         for a in agents {
             if a.configured && !seen_clients.contains(a.id) {
+                let mut params = serde_json::Map::new();
+                params.insert("name".to_string(), serde_json::json!(a.name));
                 alerts.push(DiagnosticAlert {
                     severity: "info",
                     kind: "configured_idle",
@@ -1693,6 +1647,7 @@ fn detect_alerts(
                     detail: "MCP config detected, zero calls recorded yet. Reload MCP or restart that client if you expected live traffic.".to_string(),
                     client: Some(a.id.to_string()),
                     project: None,
+                    params,
                 });
             }
         }
@@ -1755,14 +1710,15 @@ pub fn format_stats_cli(snap: &DashboardSnapshot) -> String {
             ));
         }
 
-        // Honest ESTIMATE line with transparent assumptions
-        let est_spawn_s = (t.builtin_jobs as f64) * 0.25;
-        let est_turn_s = (t.turns_avoided as f64) * 2.5;
-        let est_mins = (est_spawn_s + est_turn_s) / 60.0;
-        let est_dollars_sonnet = (t.est_tokens_saved as f64 / 1_000_000.0) * 3.0;
+        // Honest ESTIMATE line using shared SavingsConfig (matches `fastsh ui`)
+        let cfg = &snap.savings_config;
+        let (preset_id, rate) = cfg.effective_preset(&snap.agents, &snap.by_client);
+        let est = cfg.estimate(t, Some(rate));
+        let est_mins = est.time_sec / 60.0;
+        let preset_label = cfg.preset_label(preset_id);
         out.push_str(&format!(
-            "Savings         [ESTIMATED]: ~{:.1}m agent wait saved · ~${:.2} input-token spend (@ $3/M, 250ms/spawn, 2.5s/turn)\n",
-            est_mins, est_dollars_sonnet
+            "Savings         [ESTIMATED]: ~{:.1}m agent wait saved · ~${:.2} input-token spend ({} @ ${:.2}/M, {:.0}ms/spawn, {:.1}s/turn, {:.0}K tok/turn)\n",
+            est_mins, est.money_usd, preset_label, est.rate_per_m, cfg.spawn_ms, cfg.turn_s, cfg.turn_k_tokens
         ));
     }
 
@@ -2340,7 +2296,53 @@ mod tests {
         let alert_snap = aggregate(&loop_evs, TimeWindow::H24, None, None, Vec::new(), now);
         let loop_alert = alert_snap.alerts.iter().find(|a| a.kind == "failure_loop").unwrap();
         assert!(loop_alert.title.contains("(5x in 5m)"), "got {}", loop_alert.title);
+        assert_eq!(loop_alert.params.get("streak").and_then(|v| v.as_u64()), Some(5));
+        assert_eq!(loop_alert.params.get("total").and_then(|v| v.as_u64()), Some(5));
+        assert_eq!(loop_alert.params.get("client").and_then(|v| v.as_str()), Some("antigravity"));
         let spill_alert = alert_snap.alerts.iter().find(|a| a.kind == "host_spill_risk").unwrap();
         assert!(spill_alert.detail.contains(&fmt_bytes(50_000)), "got {}", spill_alert.detail);
+        assert_eq!(spill_alert.params.get("max_bytes").and_then(|v| v.as_u64()), Some(50_000));
+        assert_eq!(spill_alert.params.get("antigravity").and_then(|v| v.as_bool()), Some(true));
+    }
+
+    #[test]
+    fn shared_savings_config_and_structured_alert_params_work_across_cli_and_ui() {
+        let now = 2_000_000_000_000u64;
+        let out = mk_run_out("ok\n", false, 0, 0, 0);
+        let fmt = FormattedOutput {
+            text: "ok\n".into(),
+            raw_bytes: 3_800,
+            sent_bytes: 0,
+            spilled: false,
+        };
+        let mut ev1 = build_run_event("claude-code", "run", "rg foo", Some("F:\\r\\alpha"), &out, &fmt);
+        ev1.ts = now - 10_000;
+        ev1.jobs = 3; // 2 turns avoided
+
+        let idle_agent = AgentStatus {
+            id: "codex",
+            name: "Codex CLI",
+            detected: true,
+            configured: true,
+            default_preset: Some("chatgpt"),
+        };
+        let snap = aggregate(&[ev1], TimeWindow::H24, None, None, vec![idle_agent], now);
+        assert_eq!(snap.savings_config, DEFAULT_SAVINGS_CONFIG);
+        assert_eq!(snap.totals.est_tokens_saved, 1_000); // 3800 / 3.8
+        let (preset_id, rate) = snap.savings_config.effective_preset(&snap.agents, &snap.by_client);
+        assert_eq!(preset_id, "claude");
+        assert!((rate - 3.0).abs() < 1e-9);
+        let est = snap.savings_config.estimate(&snap.totals, Some(rate));
+        assert_eq!(est.trimmed_tokens, 1_000);
+        assert_eq!(est.turn_tokens, 20_000);
+        assert_eq!(est.total_tokens, 21_000);
+        assert!((est.time_sec - 5.3).abs() < 1e-9); // 2 * 2.5 + 1 * 0.3
+
+        let cli = format_stats_cli(&snap);
+        assert!(cli.contains("Claude @ $3.00/M, 300ms/spawn, 2.5s/turn, 10K tok/turn"), "cli:\n{cli}");
+        assert!(cli.contains("~$0.06"), "cli:\n{cli}");
+
+        let idle_alert = snap.alerts.iter().find(|a| a.kind == "configured_idle").unwrap();
+        assert_eq!(idle_alert.params.get("name").and_then(|v| v.as_str()), Some("Codex CLI"));
     }
 }
