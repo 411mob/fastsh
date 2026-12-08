@@ -335,12 +335,8 @@ fn is_passing_test_shape(trimmed: &str, lower: &str) -> bool {
         && !has_signal_word(trimmed, lower, "assertion", &["", "s"])
 }
 
-pub(crate) fn classify_signal_line(trimmed: &str) -> SignalLevel {
-    if trimmed.is_empty() {
-        return SignalLevel::None;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if is_build_chatter_shape(trimmed, &lower) || is_passing_test_shape(trimmed, &lower) {
+pub(crate) fn classify_signal_line_lower(trimmed: &str, lower: &str) -> SignalLevel {
+    if is_build_chatter_shape(trimmed, lower) || is_passing_test_shape(trimmed, lower) {
         return SignalLevel::None;
     }
 
@@ -379,22 +375,22 @@ pub(crate) fn classify_signal_line(trimmed: &str) -> SignalLevel {
         && !lower.contains("exit status 0")
         && !lower.contains("exit status: 0");
 
-    let is_hard = contains_keyword_outside_zero_count(trimmed, &lower, "error", true)
-        || contains_keyword_outside_zero_count(trimmed, &lower, "failed", false)
-        || contains_keyword_outside_zero_count(trimmed, &lower, "failure", true)
-        || has_signal_word(trimmed, &lower, "panic", &["", "s", "ked", "king"])
-        || has_signal_word(trimmed, &lower, "traceback", &[""])
-        || has_signal_word(trimmed, &lower, "assertion", &["", "s"])
-        || has_signal_word(trimmed, &lower, "exception", &["", "s"])
-        || has_signal_word(trimmed, &lower, "fatal", &[""])
+    let is_hard = contains_keyword_outside_zero_count(trimmed, lower, "error", true)
+        || contains_keyword_outside_zero_count(trimmed, lower, "failed", false)
+        || contains_keyword_outside_zero_count(trimmed, lower, "failure", true)
+        || has_signal_word(trimmed, lower, "panic", &["", "s", "ked", "king"])
+        || has_signal_word(trimmed, lower, "traceback", &[""])
+        || has_signal_word(trimmed, lower, "assertion", &["", "s"])
+        || has_signal_word(trimmed, lower, "exception", &["", "s"])
+        || has_signal_word(trimmed, lower, "fatal", &[""])
         || lower.contains("caused by:")
-        || has_signal_word(trimmed, &lower, "segfault", &["", "ed"])
+        || has_signal_word(trimmed, lower, "segfault", &["", "ed"])
         || lower.contains("segmentation fault")
         || lower.contains("core dumped")
         || lower.contains("stack overflow")
         || lower.contains("out of memory")
-        || has_signal_word(trimmed, &lower, "unhandled", &[""])
-        || has_signal_word(trimmed, &lower, "aborted", &[""])
+        || has_signal_word(trimmed, lower, "unhandled", &[""])
+        || has_signal_word(trimmed, lower, "aborted", &[""])
         || lower.contains("abort trap")
         || lower.contains("undefined reference")
         || lower.contains("unresolved external")
@@ -442,15 +438,19 @@ pub(crate) fn classify_signal_line(trimmed: &str) -> SignalLevel {
     SignalLevel::None
 }
 
+pub(crate) fn classify_signal_line(trimmed: &str) -> SignalLevel {
+    if trimmed.is_empty() {
+        return SignalLevel::None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    classify_signal_line_lower(trimmed, &lower)
+}
+
 pub(crate) fn is_hard_error_line(trimmed: &str) -> bool {
     classify_signal_line(trimmed) == SignalLevel::Error
 }
 
-pub(crate) fn is_structured_error_line(trimmed: &str) -> bool {
-    if !is_hard_error_line(trimmed) {
-        return false;
-    }
-    let lower = trimmed.to_ascii_lowercase();
+fn is_structured_error_line_lower(trimmed: &str, lower: &str) -> bool {
     lower.starts_with("error:")
         || lower.starts_with("error[")
         || lower.starts_with("fatal:")
@@ -496,6 +496,52 @@ pub(crate) fn is_structured_error_line(trimmed: &str) -> bool {
         || lower.contains("]: error")
 }
 
+#[allow(dead_code)]
+pub(crate) fn is_structured_error_line(trimmed: &str) -> bool {
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    classify_signal_line_lower(trimmed, &lower) == SignalLevel::Error
+        && is_structured_error_line_lower(trimmed, &lower)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LineSignal {
+    pub level: SignalLevel,
+    pub is_chatter_or_pass: bool,
+    pub is_structured_error: bool,
+}
+
+pub(crate) fn analyze_signal_line_with_buf(trimmed: &str, lower_buf: &mut String) -> LineSignal {
+    if trimmed.is_empty() {
+        return LineSignal {
+            level: SignalLevel::None,
+            is_chatter_or_pass: false,
+            is_structured_error: false,
+        };
+    }
+    lower_buf.clear();
+    lower_buf.push_str(trimmed);
+    lower_buf.make_ascii_lowercase();
+    let lower = lower_buf.as_str();
+    if is_build_chatter_shape(trimmed, lower) || is_passing_test_shape(trimmed, lower) {
+        return LineSignal {
+            level: SignalLevel::None,
+            is_chatter_or_pass: true,
+            is_structured_error: false,
+        };
+    }
+    let level = classify_signal_line_lower(trimmed, lower);
+    let is_structured_error =
+        level == SignalLevel::Error && is_structured_error_line_lower(trimmed, lower);
+    LineSignal {
+        level,
+        is_chatter_or_pass: false,
+        is_structured_error,
+    }
+}
+
 pub(crate) fn is_build_chatter(trimmed: &str) -> bool {
     let lower = trimmed.to_ascii_lowercase();
     is_build_chatter_shape(trimmed, &lower)
@@ -504,6 +550,26 @@ pub(crate) fn is_build_chatter(trimmed: &str) -> bool {
 pub(crate) fn is_passing_test_line(trimmed: &str) -> bool {
     let lower = trimmed.to_ascii_lowercase();
     is_passing_test_shape(trimmed, &lower)
+}
+
+fn is_build_chatter_buf(trimmed: &str, lower_buf: &mut String) -> bool {
+    if trimmed.is_empty() {
+        return false;
+    }
+    lower_buf.clear();
+    lower_buf.push_str(trimmed);
+    lower_buf.make_ascii_lowercase();
+    is_build_chatter_shape(trimmed, lower_buf.as_str())
+}
+
+fn is_passing_test_line_buf(trimmed: &str, lower_buf: &mut String) -> bool {
+    if trimmed.is_empty() {
+        return false;
+    }
+    lower_buf.clear();
+    lower_buf.push_str(trimmed);
+    lower_buf.make_ascii_lowercase();
+    is_passing_test_shape(trimmed, lower_buf.as_str())
 }
 
 /// Deterministic CLI noise compressor: folds verbose build/test chatter and exact duplicates
@@ -515,13 +581,14 @@ pub fn fold_compact(input: &str) -> String {
     }
 
     let mut out: Vec<String> = Vec::with_capacity(raw_lines.len());
+    let mut lower_buf = String::with_capacity(128);
     let mut i = 0;
     while i < raw_lines.len() {
         let trimmed = raw_lines[i].trim();
 
-        if is_build_chatter(trimmed) {
+        if is_build_chatter_buf(trimmed, &mut lower_buf) {
             let start = i;
-            while i < raw_lines.len() && is_build_chatter(raw_lines[i].trim()) {
+            while i < raw_lines.len() && is_build_chatter_buf(raw_lines[i].trim(), &mut lower_buf) {
                 i += 1;
             }
             let count = i - start;
@@ -535,9 +602,11 @@ pub fn fold_compact(input: &str) -> String {
             continue;
         }
 
-        if is_passing_test_line(trimmed) {
+        if is_passing_test_line_buf(trimmed, &mut lower_buf) {
             let start = i;
-            while i < raw_lines.len() && is_passing_test_line(raw_lines[i].trim()) {
+            while i < raw_lines.len()
+                && is_passing_test_line_buf(raw_lines[i].trim(), &mut lower_buf)
+            {
                 i += 1;
             }
             let count = i - start;
@@ -572,14 +641,194 @@ pub fn fold_compact(input: &str) -> String {
     joined
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CutMode {
+    Head,
+    HeadTail,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BudgetFrame<'a> {
+    pub header: &'a str,
+    pub body: &'a str,
+    pub footer: &'a str,
+}
+
+impl<'a> BudgetFrame<'a> {
+    #[allow(dead_code)]
+    pub(crate) fn body_budget(&self, max_bytes: usize) -> usize {
+        if max_bytes == 0 {
+            return 0;
+        }
+        max_bytes.saturating_sub(self.header.len() + self.footer.len())
+    }
+
+    pub(crate) fn render(&self, max_bytes: usize, mode: CutMode) -> String {
+        self.render_with_note(max_bytes, mode, "")
+    }
+
+    pub(crate) fn render_with_note(&self, max_bytes: usize, mode: CutMode, note: &str) -> String {
+        if max_bytes == 0 {
+            return String::new();
+        }
+        let fixed = self.header.len() + self.footer.len();
+        if fixed >= max_bytes {
+            if self.header.is_empty() && self.footer.len() <= max_bytes {
+                return fit_utf8_fence_safe(self.footer, max_bytes, CutMode::Head);
+            }
+            let combined = format!("{}{}", self.header, self.footer);
+            return fit_utf8_fence_safe(&combined, max_bytes, CutMode::Head);
+        }
+        let body_budget = max_bytes - fixed;
+        let fitted_body = if self.body.is_empty() {
+            String::new()
+        } else {
+            match mode {
+                CutMode::Head => fit_utf8_fence_safe(self.body, body_budget, CutMode::Head),
+                CutMode::HeadTail => fit_head_tail_with_note(self.body, body_budget, note),
+            }
+        };
+        let mut out =
+            String::with_capacity(self.header.len() + fitted_body.len() + self.footer.len());
+        out.push_str(self.header);
+        out.push_str(&fitted_body);
+        out.push_str(self.footer);
+        if out.len() > max_bytes
+            || ((out.contains("```") || out.contains("~~~"))
+                && scan_unclosed_fence(&out).is_some())
+        {
+            fit_utf8_fence_safe(&out, max_bytes, CutMode::Head)
+        } else {
+            out
+        }
+    }
+}
+
+fn scan_unclosed_fence(s: &str) -> Option<(usize, String)> {
+    if !s.contains("```") && !s.contains("~~~") {
+        return None;
+    }
+    let mut ft = digest::FenceTracker::default();
+    let mut open_byte_start: Option<usize> = None;
+    let mut offset = 0usize;
+    for seg in s.split_inclusive('\n') {
+        let line = seg.trim_end_matches(['\n', '\r']);
+        let was_active = ft.closing_fence().is_some();
+        ft.feed_line(line);
+        let is_active = ft.closing_fence().is_some();
+        if !was_active && is_active {
+            open_byte_start = Some(offset);
+        } else if was_active && !is_active {
+            open_byte_start = None;
+        }
+        offset += seg.len();
+    }
+    ft.closing_fence()
+        .map(|close| (open_byte_start.unwrap_or(0), close))
+}
+
+pub(crate) fn fit_utf8_fence_safe(text: &str, max_bytes: usize, mode: CutMode) -> String {
+    if max_bytes == 0 {
+        return String::new();
+    }
+    match mode {
+        CutMode::Head => fit_head_utf8_fence_safe(text, max_bytes),
+        CutMode::HeadTail => fit_head_tail_with_note(text, max_bytes, ""),
+    }
+}
+
+fn fit_head_utf8_fence_safe(text: &str, max_bytes: usize) -> String {
+    if max_bytes == 0 {
+        return String::new();
+    }
+    let mut limit = max_bytes.min(text.len());
+    if text.len() <= max_bytes {
+        match scan_unclosed_fence(text) {
+            None => return text.to_string(),
+            Some((open_start, close)) => {
+                let trimmed = text.trim_end_matches(['\r', '\n']);
+                let need = close.len() + 1;
+                if trimmed.len() + need <= max_bytes {
+                    return format!("{trimmed}\n{close}");
+                }
+                if max_bytes > need {
+                    limit = (max_bytes - need).min(text.len());
+                } else {
+                    return text[..open_start].trim_end_matches(['\r', '\n']).to_string();
+                }
+            }
+        }
+    }
+
+    for _ in 0..4 {
+        let cut = floor_char_boundary(text, limit);
+        let snapped = if cut < text.len() {
+            if let Some(nl) = text[..cut].rfind('\n') {
+                if nl > 0 && nl >= cut / 3 {
+                    nl
+                } else {
+                    cut
+                }
+            } else {
+                cut
+            }
+        } else {
+            cut
+        };
+        let prefix = text[..snapped].trim_end_matches('\r');
+        match scan_unclosed_fence(prefix) {
+            None => {
+                if prefix.len() <= max_bytes {
+                    return prefix.to_string();
+                }
+                limit = floor_char_boundary(prefix, max_bytes);
+            }
+            Some((open_start, close)) => {
+                let trimmed = prefix.trim_end_matches('\n');
+                let need = close.len() + 1;
+                if trimmed.len() + need <= max_bytes {
+                    return format!("{trimmed}\n{close}");
+                }
+                if max_bytes > need {
+                    let next_limit = max_bytes - need;
+                    if next_limit < limit {
+                        limit = next_limit;
+                        continue;
+                    }
+                }
+                return prefix[..open_start]
+                    .trim_end_matches(['\r', '\n'])
+                    .to_string();
+            }
+        }
+    }
+
+    let fallback = text[..floor_char_boundary(text, max_bytes)].trim_end_matches('\r');
+    if let Some((open_start, _)) = scan_unclosed_fence(fallback) {
+        return fallback[..open_start]
+            .trim_end_matches(['\r', '\n'])
+            .to_string();
+    }
+    fallback.to_string()
+}
+
 pub fn truncate_cmd_header(cmd: &str, max_chars: usize) -> String {
     let single_line: String = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
     let count = single_line.chars().count();
     if count <= max_chars || max_chars < 4 {
         return single_line;
     }
-    let prefix: String = single_line.chars().take(max_chars - 1).collect();
-    format!("{prefix}…")
+    let cut_byte = single_line
+        .char_indices()
+        .nth(max_chars - 1)
+        .map(|(i, _)| i)
+        .unwrap_or(single_line.len());
+    BudgetFrame {
+        header: "",
+        body: &single_line[..cut_byte],
+        footer: "…",
+    }
+    .render(cut_byte + "…".len(), CutMode::Head)
 }
 
 pub(crate) fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
@@ -628,23 +877,31 @@ fn balance_head_tail_fences(text: &str, head_end: usize, tail_start: usize) -> (
         tail_ft.feed_line(line);
     }
     if let Some(close) = tail_ft.closing_fence() {
-        tail.push('\n');
-        tail.push_str(&close);
+        let trimmed_end = tail.trim_end_matches(['\r', '\n']);
+        tail = format!("{trimmed_end}\n{close}");
     }
     (head, tail)
 }
 
-/// Strictly truncates UTF-8 `text` keeping head and tail so the returned string is NEVER longer
-/// than `max_bytes` (when `max_bytes > 0`).
-pub(crate) fn truncate_head_tail_strict(text: &str, max_bytes: usize, note: &str) -> String {
-    if max_bytes == 0 || text.len() <= max_bytes {
-        return text.to_string();
+fn fit_head_tail_with_note(text: &str, max_bytes: usize, note: &str) -> String {
+    if max_bytes == 0 {
+        return String::new();
+    }
+    if text.len() <= max_bytes {
+        return fit_head_utf8_fence_safe(text, max_bytes);
     }
 
     let total = text.len();
-    let probe_marker = format!(
-        "\n\n... [output capped: {total} bytes total, {total} bytes omitted; {note}] ...\n\n"
-    );
+    let make_marker = |omitted: usize| -> String {
+        if note.is_empty() {
+            format!("\n\n... [output capped: {total} bytes total, {omitted} bytes omitted] ...\n\n")
+        } else {
+            format!(
+                "\n\n... [output capped: {total} bytes total, {omitted} bytes omitted; {note}] ...\n\n"
+            )
+        }
+    };
+    let probe_marker = make_marker(total);
     if max_bytes > probe_marker.len() + 32 {
         let mut reserve = 0usize;
         for _ in 0..3 {
@@ -672,10 +929,11 @@ pub(crate) fn truncate_head_tail_strict(text: &str, max_bytes: usize, note: &str
 
             let (head, tail) = balance_head_tail_fences(text, head_end, tail_start);
             let omitted = total.saturating_sub(head_end + total.saturating_sub(tail_start));
+            let marker = make_marker(omitted);
             let candidate = if tail.is_empty() {
-                format!("{head}\n\n... [output capped: {total} bytes total, {omitted} bytes omitted; {note}] ...")
+                format!("{head}{}", marker.trim_end_matches('\n'))
             } else {
-                format!("{head}\n\n... [output capped: {total} bytes total, {omitted} bytes omitted; {note}] ...\n\n{tail}")
+                format!("{head}{marker}{tail}")
             };
             if candidate.len() <= max_bytes {
                 return candidate;
@@ -685,28 +943,42 @@ pub(crate) fn truncate_head_tail_strict(text: &str, max_bytes: usize, note: &str
     }
 
     let compact_marker = if note.is_empty() {
-        format!("\n... [capped: {total}B] ...\n")
+        format!("\n... [capped: {total}B] ...")
     } else {
-        format!("\n... [capped: {total}B; {note}] ...\n")
+        format!("\n... [capped: {total}B; {note}] ...")
     };
     if max_bytes > compact_marker.len() + 8 {
-        let keep = max_bytes - compact_marker.len();
-        let head = digest::truncate_utf8_fence_safe(text, keep);
-        let candidate = format!("{head}{compact_marker}");
+        let candidate = BudgetFrame {
+            header: "",
+            body: text,
+            footer: &compact_marker,
+        }
+        .render(max_bytes, CutMode::Head);
         if candidate.len() <= max_bytes {
             return candidate;
         }
     }
 
-    let short = format!("[capped: {total}B; {note}]");
-    if short.len() <= max_bytes {
-        return short;
+    if !note.is_empty() {
+        let short = format!("[capped: {total}B; {note}]");
+        if short.len() <= max_bytes {
+            return short;
+        }
     }
     let minimal = format!("[capped: {total}B]");
     if minimal.len() <= max_bytes {
         return minimal;
     }
-    text[..floor_char_boundary(text, max_bytes)].to_string()
+    fit_head_utf8_fence_safe(text, max_bytes)
+}
+
+/// Strictly truncates UTF-8 `text` keeping head and tail so the returned string is NEVER longer
+/// than `max_bytes` (when `max_bytes > 0`).
+pub(crate) fn truncate_head_tail_strict(text: &str, max_bytes: usize, note: &str) -> String {
+    if max_bytes == 0 || text.len() <= max_bytes {
+        return text.to_string();
+    }
+    fit_head_tail_with_note(text, max_bytes, note)
 }
 
 pub fn cap_mcp_output(text: String, max_bytes: usize) -> String {
@@ -724,28 +996,131 @@ pub fn cap_mcp_output(text: String, max_bytes: usize) -> String {
     truncate_head_tail_strict(&cleaned, max_bytes, &saved_note)
 }
 
-fn prepare_run_body(out: &RunOutput, compact: bool) -> String {
-    let mut body = String::new();
-    if !out.stdout.is_empty() {
-        body.push_str(&out.stdout);
-        if !body.ends_with('\n') {
-            body.push('\n');
+#[derive(Debug, Clone)]
+pub(crate) struct StreamBody {
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl StreamBody {
+    pub(crate) fn from_run(out: &RunOutput, compact: bool) -> Self {
+        let clean_stream = |raw: &str| -> String {
+            if raw.is_empty() {
+                return String::new();
+            }
+            let cleaned = strip_ansi(raw);
+            if compact {
+                fold_compact(&cleaned)
+            } else {
+                cleaned
+            }
+        };
+        Self {
+            stdout: clean_stream(&out.stdout),
+            stderr: clean_stream(&out.stderr),
         }
     }
-    if !out.stderr.is_empty() {
-        if !body.is_empty() {
-            body.push_str("[stderr]\n");
-        }
-        body.push_str(&out.stderr);
-        if !body.ends_with('\n') {
-            body.push('\n');
+
+    pub(crate) fn from_error(err: &str) -> Self {
+        Self {
+            stdout: format!("{err}\n"),
+            stderr: String::new(),
         }
     }
-    let clean = strip_ansi(&body);
-    if compact {
-        fold_compact(&clean)
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.stdout.is_empty() && self.stderr.is_empty()
+    }
+
+    pub(crate) fn has_both_streams(&self) -> bool {
+        !self.stdout.is_empty() && !self.stderr.is_empty()
+    }
+
+    pub(crate) fn ends_with_newline(&self) -> bool {
+        !self.is_empty()
+    }
+
+    pub(crate) fn combined_len(&self) -> usize {
+        let mut len = 0usize;
+        if !self.stdout.is_empty() {
+            len += self.stdout.len();
+            if !self.stdout.ends_with('\n') {
+                len += 1;
+            }
+        }
+        if !self.stderr.is_empty() {
+            if !self.stdout.is_empty() {
+                len += "[stderr]\n".len();
+            }
+            len += self.stderr.len();
+            if !self.stderr.ends_with('\n') {
+                len += 1;
+            }
+        }
+        len
+    }
+
+    pub(crate) fn push_combined_into(&self, out: &mut String) -> usize {
+        let mut lines = 0usize;
+        if !self.stdout.is_empty() {
+            out.push_str(&self.stdout);
+            lines += self.stdout.bytes().filter(|&b| b == b'\n').count();
+            if !self.stdout.ends_with('\n') {
+                out.push('\n');
+                lines += 1;
+            }
+        }
+        if !self.stderr.is_empty() {
+            if !self.stdout.is_empty() {
+                out.push_str("[stderr]\n");
+                lines += 1;
+            }
+            out.push_str(&self.stderr);
+            lines += self.stderr.bytes().filter(|&b| b == b'\n').count();
+            if !self.stderr.ends_with('\n') {
+                out.push('\n');
+                lines += 1;
+            }
+        }
+        lines
+    }
+
+    pub(crate) fn render_combined(&self) -> String {
+        let mut out = String::with_capacity(self.combined_len());
+        self.push_combined_into(&mut out);
+        out
+    }
+}
+
+pub(crate) fn render_source_ref(src: &SourceRef, body: &str, budget: usize) -> String {
+    let hint = JumpHint::Web {
+        url: src.url.clone(),
+        compact_only: budget < 1_500,
+    };
+    let is_raw = src.kind == "raw";
+    let kind_hint = Some(src.kind.as_str());
+    let rendered = if let Some(ref q) = src.query {
+        if !src.filtered {
+            if let Some(full) = web::read_cached_display_body(
+                &src.url,
+                is_raw,
+                src.keep_links,
+                src.cache_path.as_deref(),
+            ) {
+                digest::extract_query_chunks(&full, q, budget, kind_hint, 0, &hint)
+            } else {
+                digest::extract_query_chunks(body, q, budget, kind_hint, 0, &hint)
+            }
+        } else {
+            digest::extract_query_chunks(body, q, budget, kind_hint, 0, &hint)
+        }
     } else {
-        clean
+        digest::smart_digest(body, budget, kind_hint, 0, &hint)
+    };
+    if budget > 0 && rendered.len() > budget {
+        fit_utf8_fence_safe(&rendered, budget, CutMode::HeadTail)
+    } else {
+        rendered
     }
 }
 
@@ -761,24 +1136,23 @@ pub fn format_capped_run(out: &RunOutput, max_bytes: usize, compact: bool) -> St
     format_capped_run_measured(out, max_bytes, compact).text
 }
 
-pub fn format_capped_run_measured(out: &RunOutput, max_bytes: usize, compact: bool) -> FormattedOutput {
-    let body = prepare_run_body(out, compact);
-    let footer = out.timing_footer();
-    let sep_len = usize::from(!body.is_empty() && !body.ends_with('\n'));
-    let raw_bytes = body.len() + sep_len + footer.len();
-
-    let un_capped = || -> String {
-        if body.is_empty() {
-            footer.clone()
-        } else if body.ends_with('\n') {
-            format!("{body}{footer}")
-        } else {
-            format!("{body}\n{footer}")
-        }
-    };
+pub fn format_capped_run_measured(
+    out: &RunOutput,
+    max_bytes: usize,
+    compact: bool,
+) -> FormattedOutput {
+    let streams = StreamBody::from_run(out, compact);
+    let timing_footer = out.timing_footer();
+    let body_len = streams.combined_len();
+    let sep_len = usize::from(body_len > 0 && !streams.ends_with_newline());
+    let raw_bytes = body_len + sep_len + timing_footer.len();
 
     if max_bytes == 0 || raw_bytes <= max_bytes {
-        let text = un_capped();
+        let mut text = streams.render_combined();
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&timing_footer);
         let sent_bytes = text.len();
         return FormattedOutput {
             text,
@@ -788,29 +1162,49 @@ pub fn format_capped_run_measured(out: &RunOutput, max_bytes: usize, compact: bo
         };
     }
 
-    let body_budget = max_bytes.saturating_sub(footer.len() + 1);
     let is_web_source = out.source_ref.is_some();
-    if body_budget >= 32 {
-        let capped = digest_for_run(out, &body, body_budget);
-        let assembled = if capped.is_empty() {
-            footer.clone()
-        } else if capped.ends_with('\n') {
-            format!("{capped}{footer}")
+    let reserved_footer = if streams.is_empty() {
+        timing_footer.clone()
+    } else {
+        format!("\n{timing_footer}")
+    };
+    let body_budget = max_bytes.saturating_sub(reserved_footer.len());
+
+    let digested_body = if body_budget >= 32 {
+        digest_for_run(out, &streams, body_budget)
+    } else {
+        String::new()
+    };
+
+    let text = if !digested_body.is_empty() {
+        let body_trimmed = digested_body.trim_end_matches('\n');
+        let frame_footer = if body_trimmed.is_empty() {
+            timing_footer.as_str()
         } else {
-            format!("{capped}\n{footer}")
+            reserved_footer.as_str()
         };
-        if assembled.len() <= max_bytes {
-            let sent_bytes = assembled.len();
-            return FormattedOutput {
-                text: assembled,
-                raw_bytes,
-                sent_bytes,
-                spilled: !is_web_source,
-            };
+        BudgetFrame {
+            header: "",
+            body: body_trimmed,
+            footer: frame_footer,
         }
-    }
-    let full = un_capped();
-    let text = truncate_head_tail_strict(&full, max_bytes, "");
+        .render(max_bytes, CutMode::HeadTail)
+    } else {
+        let full_body = streams.render_combined();
+        let body_trimmed = full_body.trim_end_matches('\n');
+        let frame_footer = if body_trimmed.is_empty() {
+            timing_footer.as_str()
+        } else {
+            reserved_footer.as_str()
+        };
+        BudgetFrame {
+            header: "",
+            body: body_trimmed,
+            footer: frame_footer,
+        }
+        .render(max_bytes, CutMode::HeadTail)
+    };
+
     let sent_bytes = text.len();
     FormattedOutput {
         text,
@@ -821,9 +1215,8 @@ pub fn format_capped_run_measured(out: &RunOutput, max_bytes: usize, compact: bo
 }
 
 fn digest_local_output(
-    body: &str,
+    streams: &StreamBody,
     exit_failed: bool,
-    has_both_streams: bool,
     budget: usize,
     line_offset: usize,
     hint: &JumpHint,
@@ -832,75 +1225,73 @@ fn digest_local_output(
         return String::new();
     }
     let kind_hint = if exit_failed { Some("log") } else { None };
-    let mut rendered = if has_both_streams && budget >= 240 {
-        if let Some(pos) = body.rfind("\n[stderr]\n") {
-            let marker = "\n[stderr]\n";
-            let stdout_part = &body[..pos + 1];
-            let stderr_part = &body[pos + marker.len()..];
-            let stderr_line_offset =
-                line_offset + stdout_part.bytes().filter(|&b| b == b'\n').count() + 1;
-            let stderr_budget = (budget / 2)
-                .min(stderr_part.len() + 24)
-                .max(120)
-                .min(budget.saturating_sub(80));
-            let min_stdout_budget = budget.saturating_sub(stderr_budget + marker.len() + 2);
-            let stdout_will_omit_or_digest =
-                min_stdout_budget < 64 || stdout_part.len() > min_stdout_budget;
-            let stderr_hint = if stderr_part.len() > stderr_budget && !stdout_will_omit_or_digest {
+    let mut rendered = if streams.has_both_streams() && budget >= 240 {
+        let stdout_part = streams.stdout.as_str();
+        let stderr_part = streams.stderr.as_str();
+        let marker = "\n[stderr]\n";
+        let stdout_newlines = stdout_part.bytes().filter(|&b| b == b'\n').count()
+            + usize::from(!stdout_part.ends_with('\n'));
+        let stderr_line_offset = line_offset + stdout_newlines + 1;
+        let stderr_budget = (budget / 2)
+            .min(stderr_part.len() + 24)
+            .max(120)
+            .min(budget.saturating_sub(80));
+        let min_stdout_budget = budget.saturating_sub(stderr_budget + marker.len() + 2);
+        let stdout_will_omit_or_digest =
+            min_stdout_budget < 64 || stdout_part.len() > min_stdout_budget;
+        let stderr_hint = if stderr_part.len() > stderr_budget && !stdout_will_omit_or_digest {
+            hint
+        } else {
+            &JumpHint::None
+        };
+        let stderr_rendered = if stderr_part.len() <= stderr_budget {
+            stderr_part.trim_end_matches('\n').to_string()
+        } else {
+            digest::smart_digest(
+                stderr_part,
+                stderr_budget,
+                Some("log"),
+                stderr_line_offset,
+                stderr_hint,
+            )
+        };
+        let stdout_budget = budget.saturating_sub(stderr_rendered.len() + marker.len() + 2);
+        if stdout_budget >= 64 {
+            let stdout_hint = if matches!(stderr_hint, JumpHint::None) {
                 hint
             } else {
                 &JumpHint::None
             };
-            let stderr_rendered = if stderr_part.len() <= stderr_budget {
-                stderr_part.trim_end_matches('\n').to_string()
-            } else {
+            let stdout_rendered = digest::smart_digest(
+                stdout_part,
+                stdout_budget,
+                kind_hint,
+                line_offset,
+                stdout_hint,
+            );
+            format!(
+                "{}{}{}",
+                stdout_rendered.trim_end_matches('\n'),
+                marker,
+                stderr_rendered
+            )
+        } else {
+            let stderr_only = if stderr_part.len() > budget.saturating_sub(10) {
                 digest::smart_digest(
                     stderr_part,
-                    stderr_budget,
+                    budget.saturating_sub(10),
                     Some("log"),
                     stderr_line_offset,
-                    stderr_hint,
-                )
-            };
-            let stdout_budget = budget.saturating_sub(stderr_rendered.len() + marker.len() + 2);
-            if stdout_budget >= 64 {
-                let stdout_hint = if matches!(stderr_hint, JumpHint::None) {
-                    hint
-                } else {
-                    &JumpHint::None
-                };
-                let stdout_rendered = digest::smart_digest(
-                    stdout_part,
-                    stdout_budget,
-                    kind_hint,
-                    line_offset,
-                    stdout_hint,
-                );
-                format!(
-                    "{}{}{}",
-                    stdout_rendered.trim_end_matches('\n'),
-                    marker,
-                    stderr_rendered
+                    hint,
                 )
             } else {
-                let stderr_only = if stderr_part.len() > budget.saturating_sub(10) {
-                    digest::smart_digest(
-                        stderr_part,
-                        budget.saturating_sub(10),
-                        Some("log"),
-                        stderr_line_offset,
-                        hint,
-                    )
-                } else {
-                    stderr_rendered
-                };
-                format!("[stderr]\n{stderr_only}")
-            }
-        } else {
-            digest::smart_digest(body, budget, kind_hint, line_offset, hint)
+                stderr_rendered
+            };
+            format!("[stderr]\n{stderr_only}")
         }
     } else {
-        digest::smart_digest(body, budget, kind_hint, line_offset, hint)
+        let combined = streams.render_combined();
+        digest::smart_digest(&combined, budget, kind_hint, line_offset, hint)
     };
 
     if let JumpHint::SpillFile {
@@ -912,54 +1303,34 @@ fn digest_local_output(
             let spill_line = format!("\n[full output saved to: {path}]");
             if rendered.len() + spill_line.len() <= budget {
                 rendered.push_str(&spill_line);
-            } else if budget > spill_line.len() + 48 {
-                let trimmed =
-                    digest::truncate_utf8_fence_safe(&rendered, budget - spill_line.len());
-                rendered = format!("{trimmed}{spill_line}");
+            } else if budget > spill_line.len() + 24 {
+                rendered = BudgetFrame {
+                    header: "",
+                    body: rendered.trim_end_matches('\n'),
+                    footer: &spill_line,
+                }
+                .render(budget, CutMode::HeadTail);
             }
         }
     }
 
     if rendered.len() > budget {
-        truncate_head_tail_strict(&rendered, budget, "")
+        fit_utf8_fence_safe(&rendered, budget, CutMode::HeadTail)
     } else {
         rendered
     }
 }
 
-fn digest_for_run(out: &RunOutput, body: &str, body_budget: usize) -> String {
+fn digest_for_run(out: &RunOutput, streams: &StreamBody, body_budget: usize) -> String {
     if body_budget == 0 {
         return String::new();
     }
     let rendered = if let Some(ref src) = out.source_ref {
-        let hint = JumpHint::Web {
-            url: src.url.clone(),
-            compact_only: body_budget < 1_500,
-        };
-        if let Some(ref q) = src.query {
-            if let Some(full) = web::read_cached_display_body(
-                &src.url,
-                false,
-                src.keep_links,
-                src.cache_path.as_deref(),
-            ) {
-                digest::extract_query_chunks(
-                    &full,
-                    q,
-                    body_budget,
-                    Some(&src.kind),
-                    0,
-                    &hint,
-                )
-            } else {
-                digest::smart_digest(body, body_budget, Some(&src.kind), 0, &hint)
-            }
-        } else {
-            digest::smart_digest(body, body_budget, Some(&src.kind), 0, &hint)
-        }
+        let body = streams.render_combined();
+        render_source_ref(src, &body, body_budget)
     } else {
-        let cleaned = strip_ansi(body);
-        let hint = match save_overflow_file(&cleaned) {
+        let full = streams.render_combined();
+        let hint = match save_overflow_file(&full) {
             Ok(p) => JumpHint::SpillFile {
                 path: p.display().to_string(),
                 is_batch: false,
@@ -967,11 +1338,10 @@ fn digest_for_run(out: &RunOutput, body: &str, body_budget: usize) -> String {
             Err(_) => JumpHint::None,
         };
         let exit_failed = out.exit_code != 0 || out.timed_out;
-        let has_both_streams = !out.stdout.is_empty() && !out.stderr.is_empty();
-        digest_local_output(&cleaned, exit_failed, has_both_streams, body_budget, 0, &hint)
+        digest_local_output(streams, exit_failed, body_budget, 0, &hint)
     };
     if rendered.len() > body_budget {
-        truncate_head_tail_strict(&rendered, body_budget, "")
+        fit_utf8_fence_safe(&rendered, body_budget, CutMode::HeadTail)
     } else {
         rendered
     }
@@ -996,11 +1366,10 @@ pub fn format_budgeted_batch_measured(
     compact: bool,
 ) -> FormattedOutput {
     let mut headers = Vec::with_capacity(jobs.len());
-    let mut bodies = Vec::with_capacity(jobs.len());
+    let mut streams_list: Vec<StreamBody> = Vec::with_capacity(jobs.len());
     let mut footers = Vec::with_capacity(jobs.len());
     let mut src_refs: Vec<Option<&SourceRef>> = Vec::with_capacity(jobs.len());
     let mut exit_failed_flags: Vec<bool> = Vec::with_capacity(jobs.len());
-    let mut has_both_streams_flags: Vec<bool> = Vec::with_capacity(jobs.len());
 
     let mut builtin_count = 0usize;
     let mut external_count = 0usize;
@@ -1034,8 +1403,7 @@ pub fn format_budgeted_batch_measured(
                     error_count += 1;
                 }
                 exit_failed_flags.push(failed);
-                has_both_streams_flags.push(!run.stdout.is_empty() && !run.stderr.is_empty());
-                bodies.push(prepare_run_body(run, compact));
+                streams_list.push(StreamBody::from_run(run, compact));
                 footers.push(run.timing_footer());
                 src_refs.push(run.source_ref.as_ref());
             }
@@ -1045,8 +1413,7 @@ pub fn format_budgeted_batch_measured(
                     skipped_count += 1;
                 }
                 exit_failed_flags.push(true);
-                has_both_streams_flags.push(false);
-                bodies.push(format!("{err}\n"));
+                streams_list.push(StreamBody::from_error(err));
                 footers.push("[0ms · error]".to_string());
                 src_refs.push(None);
             }
@@ -1073,8 +1440,9 @@ pub fn format_budgeted_batch_measured(
     }
     let batch_footer = format!("\n\n[{}]", footer_parts.join(" · "));
 
+    let body_lens: Vec<usize> = streams_list.iter().map(|s| s.combined_len()).collect();
     let raw_len: usize = headers.iter().map(|h| h.len()).sum::<usize>()
-        + bodies.iter().map(|b| b.len()).sum::<usize>()
+        + body_lens.iter().sum::<usize>()
         + footers.iter().map(|f| f.len() + 1).sum::<usize>()
         + jobs.len().saturating_sub(1) * 2
         + batch_footer.len();
@@ -1104,6 +1472,7 @@ pub fn format_budgeted_batch_measured(
     };
 
     if total_budget == 0 || raw_len <= total_budget {
+        let bodies: Vec<String> = streams_list.iter().map(|s| s.render_combined()).collect();
         let text = assemble_with(&headers, &bodies, None);
         let len = text.len();
         return FormattedOutput {
@@ -1126,15 +1495,7 @@ pub fn format_budgeted_batch_measured(
         raw_full.push_str(&headers[i]);
         cur_lines += headers[i].bytes().filter(|&c| c == b'\n').count();
         job_line_offsets.push(cur_lines);
-        let b = &bodies[i];
-        if !b.is_empty() {
-            raw_full.push_str(b);
-            cur_lines += b.bytes().filter(|&c| c == b'\n').count();
-            if !b.ends_with('\n') {
-                raw_full.push('\n');
-                cur_lines += 1;
-            }
-        }
+        cur_lines += streams_list[i].push_combined_into(&mut raw_full);
         raw_full.push_str(&footers[i]);
         cur_lines += footers[i].bytes().filter(|&c| c == b'\n').count();
     }
@@ -1181,9 +1542,9 @@ pub fn format_budgeted_batch_measured(
         let fair_share = rem_budget / remaining;
         let mut changed = false;
         for i in 0..jobs.len() {
-            if alloc[i].is_none() && bodies[i].len() <= fair_share {
-                alloc[i] = Some(bodies[i].len());
-                rem_budget = rem_budget.saturating_sub(bodies[i].len());
+            if alloc[i].is_none() && body_lens[i] <= fair_share {
+                alloc[i] = Some(body_lens[i]);
+                rem_budget = rem_budget.saturating_sub(body_lens[i]);
                 remaining -= 1;
                 changed = true;
             }
@@ -1194,46 +1555,18 @@ pub fn format_budgeted_batch_measured(
     }
 
     let capped_bodies: Vec<String> = match rem_budget.checked_div(remaining) {
-        None => bodies,
-        Some(share) => bodies
-            .into_iter()
+        None => streams_list.iter().map(|s| s.render_combined()).collect(),
+        Some(share) => streams_list
+            .iter()
             .enumerate()
-            .map(|(i, b)| {
-                if alloc[i].is_some() || b.len() <= share {
-                    b
+            .map(|(i, s)| {
+                if alloc[i].is_some() || body_lens[i] <= share {
+                    s.render_combined()
                 } else if share == 0 {
                     String::new()
                 } else if let Some(src) = src_refs[i] {
-                    let hint = JumpHint::Web {
-                        url: src.url.clone(),
-                        compact_only: share < 1_500,
-                    };
-                    let d = if let Some(ref q) = src.query {
-                        if let Some(full) = web::read_cached_display_body(
-                            &src.url,
-                            false,
-                            src.keep_links,
-                            src.cache_path.as_deref(),
-                        ) {
-                            digest::extract_query_chunks(
-                                &full,
-                                q,
-                                share,
-                                Some(&src.kind),
-                                0,
-                                &hint,
-                            )
-                        } else {
-                            digest::smart_digest(&b, share, Some(&src.kind), 0, &hint)
-                        }
-                    } else {
-                        digest::smart_digest(&b, share, Some(&src.kind), 0, &hint)
-                    };
-                    if d.len() > share {
-                        truncate_head_tail_strict(&d, share, "")
-                    } else {
-                        d
-                    }
+                    let body = s.render_combined();
+                    render_source_ref(src, &body, share)
                 } else {
                     let hint = match &spill_path_str {
                         Some(p) => JumpHint::SpillFile {
@@ -1242,19 +1575,13 @@ pub fn format_budgeted_batch_measured(
                         },
                         None => JumpHint::None,
                     };
-                    let d = digest_local_output(
-                        &b,
+                    digest_local_output(
+                        s,
                         exit_failed_flags[i],
-                        has_both_streams_flags[i],
                         share,
                         job_line_offsets[i],
                         &hint,
-                    );
-                    if d.len() > share {
-                        truncate_head_tail_strict(&d, share, "")
-                    } else {
-                        d
-                    }
+                    )
                 }
             })
             .collect(),
@@ -1563,7 +1890,7 @@ mod tests {
             kind: "md".into(),
             query: Some("ReadDirectoryChangesW watcher".into()),
             keep_links: false,
-            filtered: true,
+            filtered: false,
         });
         jobs.push(BatchJob {
             id: Some("wb".into()),
@@ -1866,5 +2193,141 @@ mod tests {
             let fence_count = capped.lines().filter(|l| l.trim() == "```" || l.trim().starts_with("```rust")).count();
             assert_eq!(fence_count % 2, 0, "unbalanced fences in {cap}B output:\n{capped}");
         }
+    }
+
+    #[test]
+    fn budget_frame_and_fit_utf8_fence_safe_invariants() {
+        assert_eq!(fit_utf8_fence_safe("hello", 0, CutMode::Head), "");
+        assert_eq!(fit_utf8_fence_safe("hello", 0, CutMode::HeadTail), "");
+
+        let fenced = "intro\n```rust\nlet x = \"🦀αβγ\";\nlet y = 2;\n```\n";
+        for mode in [CutMode::Head, CutMode::HeadTail] {
+            for cap in [4usize, 6, 10, 18, 30, 48] {
+                let out = fit_utf8_fence_safe(fenced, cap, mode);
+                assert!(out.len() <= cap, "mode {mode:?} cap {cap} exceeded: {}", out.len());
+                let opens = out
+                    .lines()
+                    .filter(|l| l.trim_start().starts_with("```"))
+                    .count();
+                assert_eq!(opens % 2, 0, "unbalanced fence in {mode:?} {cap}B:\n{out}");
+            }
+        }
+
+        let tilde_fenced = "header\n~~~~python\nprint('🦀')\nprint('ok')\n";
+        for cap in [5usize, 12, 24, 64] {
+            let out = fit_utf8_fence_safe(tilde_fenced, cap, CutMode::Head);
+            assert!(out.len() <= cap, "tilde cap {cap} exceeded: {}", out.len());
+            let opens = out
+                .lines()
+                .filter(|l| l.trim_start().starts_with("~~~~"))
+                .count();
+            assert_eq!(opens % 2, 0, "unbalanced tilde fence at {cap}B:\n{out}");
+        }
+
+        // BudgetFrame reserves header + footer before budgeting body
+        let body = "```rust\n".to_string() + &"let v = 123;\n".repeat(40) + "```";
+        let frame = BudgetFrame {
+            header: "=== HDR ===\n",
+            body: &body,
+            footer: "\n[full output saved to: spill.txt]\n[5ms · built-in]",
+        };
+        let rendered = frame.render(140, CutMode::Head);
+        assert!(rendered.len() <= 140, "frame exceeded 140B: {}", rendered.len());
+        assert!(rendered.starts_with("=== HDR ==="), "header dropped:\n{rendered}");
+        assert!(
+            rendered.contains("[full output saved to: spill.txt]\n[5ms · built-in]"),
+            "footer dropped:\n{rendered}"
+        );
+        let fence_cnt = rendered
+            .lines()
+            .filter(|l| l.trim_start().starts_with("```"))
+            .count();
+        assert_eq!(fence_cnt % 2, 0, "unbalanced fence in frame:\n{rendered}");
+
+        assert_eq!(truncate_cmd_header("echo   αβγδεζηθ", 8), "echo αβ…");
+    }
+
+    #[test]
+    fn stream_body_preserves_literal_stderr_marker_in_stdout() {
+        let mut stdout = String::new();
+        for i in 0..120 {
+            stdout.push_str(&format!("stdout line {i:03} padding content\n"));
+        }
+        stdout.push_str("\n[stderr]\nFAKE_EMBEDDED_STDERR_MARKER\n");
+        for i in 120..200 {
+            stdout.push_str(&format!("stdout trailing line {i:03} padding\n"));
+        }
+        let mut run = mk_run(&stdout);
+        run.stderr = "FatalError: real stderr failure at io.rs:77\n".to_string();
+        run.exit_code = 1;
+
+        let formatted = format_capped_run(&run, 1_200, false);
+        assert!(formatted.len() <= 1_200, "got {}B", formatted.len());
+        assert!(
+            formatted.contains("FatalError: real stderr failure at io.rs:77"),
+            "real stderr lost due to embedded marker:\n{formatted}"
+        );
+        if let Some(start) = formatted.find("full output saved to: ") {
+            let rest = &formatted[start + "full output saved to: ".len()..];
+            if let Some(end) = rest.find([' ', '\n', '—']) {
+                let _ = std::fs::remove_file(rest[..end].trim());
+            }
+        }
+    }
+
+    #[test]
+    fn render_source_ref_respects_filtered_and_raw_semantics() {
+        let pid = std::process::id();
+        let cache_file = std::env::temp_dir().join(format!("fastsh-render-src-{pid}.txt"));
+        let full_doc = "# Full Document\n\n## Alpha Section\nContains alpha_secret_token here.\n\n## Beta Section\nContains beta_only_token with [DocLink](https://docs.example.test/sub).\n";
+        std::fs::write(&cache_file, full_doc).unwrap();
+
+        // 1. filtered: true must NOT replace filtered body with unfiltered cache
+        let filtered_src = SourceRef {
+            url: "https://docs.example.test/page".into(),
+            cache_path: Some(cache_file.clone()),
+            kind: "md".into(),
+            query: Some("alpha_secret_token".into()),
+            keep_links: false,
+            filtered: true,
+        };
+        let filtered_body = "## Beta Section\nContains beta_only_token.\n";
+        let out_filtered = render_source_ref(&filtered_src, filtered_body, 600);
+        assert!(
+            out_filtered.contains("beta_only_token"),
+            "filtered body was lost:\n{out_filtered}"
+        );
+        assert!(
+            !out_filtered.contains("alpha_secret_token"),
+            "unfiltered cache leaked past filtered=true:\n{out_filtered}"
+        );
+
+        // 2. filtered: false uses cached full body for query re-ranking
+        let unfiltered_src = SourceRef {
+            filtered: false,
+            ..filtered_src
+        };
+        let out_unfiltered = render_source_ref(&unfiltered_src, "placeholder", 600);
+        assert!(
+            out_unfiltered.contains("alpha_secret_token"),
+            "expected cached query match:\n{out_unfiltered}"
+        );
+
+        // 3. kind: "raw" preserves raw markdown links (does not strip same-origin links)
+        let raw_src = SourceRef {
+            url: "https://docs.example.test/page".into(),
+            cache_path: Some(cache_file.clone()),
+            kind: "raw".into(),
+            query: Some("beta_only_token".into()),
+            keep_links: false,
+            filtered: false,
+        };
+        let out_raw = render_source_ref(&raw_src, "placeholder", 600);
+        assert!(
+            out_raw.contains("https://docs.example.test/sub"),
+            "raw mode stripped link:\n{out_raw}"
+        );
+
+        let _ = std::fs::remove_file(&cache_file);
     }
 }
