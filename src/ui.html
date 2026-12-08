@@ -1762,7 +1762,7 @@
     if (st.snap) {
       renderAll();
       if ($("estPopover").classList.contains("open")) renderPopoverInputs();
-      if ($("shareModal").classList.contains("open")) drawShareCard();
+      if ($("shareModal").classList.contains("open")) renderShareCard();
     }
   }
 
@@ -2347,8 +2347,8 @@
     return c ? tr(c.key) : tr("cat.shell");
   }
 
-  function traceId(ev) {
-    return `${ev.ts}-${ev.client}-${ev.tool}`;
+  function traceIdBase(ev) {
+    return `${ev.ts}-${ev.client}-${ev.tool}-${ev.op_sig || ""}-${ev.ms || 0}-${ev.sent_b || 0}`;
   }
 
   function summarizeTrace(ev) {
@@ -2408,8 +2408,12 @@
 
     const shown = st.traceCat === "all" ? tagged : tagged.filter(item => item.cat === st.traceCat);
 
+    const seenTraceIds = new Map();
     const rows = shown.map(({ ev, cat }) => {
-      const id = traceId(ev);
+      const baseId = traceIdBase(ev);
+      const dupIdx = seenTraceIds.get(baseId) || 0;
+      seenTraceIds.set(baseId, dupIdx + 1);
+      const id = dupIdx === 0 ? baseId : `${baseId}#${dupIdx}`;
       const isOpen = st.expandedTrace.has(id);
       const hasIssue = (ev.failed || 0) > 0 || (ev.timed_out || 0) > 0;
       const dotCls = hasIssue ? "dot-err" : ev.host_spill_risk ? "dot-warn" : "dot-live";
@@ -2728,7 +2732,10 @@
 
     const winLabel = snap.window === "all" ? tr("share.allTime") : tr("share.lastWin", { win: snap.window });
     const stamp = new Date().toLocaleDateString(activeLocale(), { year: "numeric", month: "short", day: "numeric" });
-    const hostTxt = st.client ? tr("share.hostPrefix", { host: st.client }) : tr("share.allHosts");
+    const hostName = st.client
+      ? ((snap.by_client || []).find(c => c.id === st.client)?.name || clientLabel(st.client))
+      : "";
+    const hostTxt = st.client ? tr("share.hostPrefix", { host: hostName }) : tr("share.allHosts");
     const rightMeta = (!hideProj && st.project) ? `${hostTxt} · ${st.project} · ${winLabel} · ${stamp}` : `${hostTxt} · ${winLabel} · ${stamp}`;
     ctx.fillStyle = "#9A9DA6";
     ctx.font = `400 15px ${UI_FONT}`;
@@ -3018,6 +3025,7 @@
       $("moreMenu").classList.remove("open");
       try {
         await postApi("/api/stop");
+        st.pollingPaused = true;
         clearInterval(st.pollTimer);
         setLiveStatus(false);
         showToast(tr("toast.stopped"));
@@ -3141,7 +3149,9 @@
   });
   wireEvents();
   refresh(true);
-  st.pollTimer = setInterval(() => refresh(false), 1500);
+  st.pollTimer = setInterval(() => {
+    if (!document.hidden && !st.pollingPaused) refresh(false);
+  }, 1500);
 })();
 </script>
 </body>
