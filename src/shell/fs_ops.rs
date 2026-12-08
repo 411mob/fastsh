@@ -1,0 +1,1738 @@
+use std::collections::{HashSet, VecDeque};
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use deno_task_shell::{
+    EnvChange, ExecuteResult, ShellCommand, ShellCommandContext, ShellPipeReader, ShellPipeWriter,
+};
+use futures::future::LocalBoxFuture;
+use futures::FutureExt;
+
+use crate::args::{FlagSpec, ParseOptions, ParsedValue, PosixArgParser};
+use crate::workspace_cache;
+
+use super::fence::{
+    blocked_root_err, canonicalize_clean, check_path_within_root, check_path_within_root_access,
+    normalize_lexical_components, path_starts_with_ci, resolve_arg_path, ExecCtx, PathAccess,
+};
+use super::ExecStats;
+
+pub(super) struct PipeReadAdapter(pub(super) ShellPipeReader);
+
+impl io::Read for PipeReadAdapter {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+pub(crate) fn stdin_is_connected(stdin: &ShellPipeReader) -> bool {
+    match stdin {
+        ShellPipeReader::OsPipe(_) => true,
+        ShellPipeReader::StdFile(file) => file
+            .metadata()
+            .map(|m| m.file_type().is_file())
+            .unwrap_or(false),
+    }
+}
+
+pub(crate) fn arg_strings(args: &[OsString]) -> Vec<String> {
+    args.iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect()
+}
+
+pub(crate) fn format_path_display(base: &Path, path: &Path) -> String {
+    if let Ok(rel) = path.strip_prefix(base) {
+        let s = rel.to_string_lossy().replace('\\', "/");
+        return if s.is_empty() { ".".to_string() } else { s };
+    }
+    let b_s = base.to_string_lossy().replace('/', "\\");
+    let b_trim = b_s.trim_end_matches('\\');
+    let p_s = path.to_string_lossy().replace('/', "\\");
+    let b_low = b_trim.to_ascii_lowercase();
+    let p_low = p_s.to_ascii_lowercase();
+    if p_low == b_low {
+        return ".".to_string();
+    }
+    if p_low.starts_with(&format!("{b_low}\\")) && p_s.is_char_boundary(b_trim.len() + 1) {
+        let s = p_s[b_trim.len() + 1..].replace('\\', "/");
+        return if s.is_empty() { ".".to_string() } else { s };
+    }
+    if let (Ok(cb), Ok(cp)) = (canonicalize_clean(base), canonicalize_clean(path)) {
+        if let Ok(rel) = cp.strip_prefix(&cb) {
+            let s = rel.to_string_lossy().replace('\\', "/");
+            return if s.is_empty() { ".".to_string() } else { s };
+        }
+        let cb_s = cb.to_string_lossy().replace('/', "\\");
+        let cb_trim = cb_s.trim_end_matches('\\');
+        let cp_s = cp.to_string_lossy().replace('/', "\\");
+        let cb_low = cb_trim.to_ascii_lowercase();
+        let cp_low = cp_s.to_ascii_lowercase();
+        if cp_low == cb_low {
+            return ".".to_string();
+        }
+        if cp_low.starts_with(&format!("{cb_low}\\")) && cp_s.is_char_boundary(cb_trim.len() + 1) {
+            let s = cp_s[cb_trim.len() + 1..].replace('\\', "/");
+            return if s.is_empty() { ".".to_string() } else { s };
+        }
+    }
+    let s = path.to_string_lossy().replace('\\', "/");
+    if s.is_empty() { ".".to_string() } else { s }
+}
+
+pub(crate) fn read_text_inputs(
+    files: &[String],
+    cwd: &Path,
+    ctx: &ExecCtx,
+    stdin: &ShellPipeReader,
+    cmd_name: &str,
+    stderr: &mut ShellPipeWriter,
+) -> Result<Vec<String>, i32> {
+    let targets = if files.is_empty() {
+        vec!["-".to_string()]
+    } else {
+        files.to_vec()
+    };
+    let mut lines = Vec::new();
+    for f in targets {
+        let data: Arc<Vec<u8>> = if f == "-" {
+            let mut buf = Vec::new();
+            if let Err(e) = stdin.clone().pipe_to(&mut buf) {
+                let _ = stderr.write_line(&format!("{cmd_name}: {f}: {e}"));
+                return Err(2);
+            }
+            Arc::new(buf)
+        } else {
+            let full = match ctx.resolve_path(cwd, &f, PathAccess::Read) {
+                Ok(p) => p,
+                Err(msg) => {
+                    let _ = stderr.write_line(&msg);
+                    return Err(1);
+                }
+            };
+            match workspace_cache::global().read_file_verified(&full) {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = stderr.write_line(&format!("{cmd_name}: {f}: {e}"));
+                    return Err(2);
+                }
+            }
+        };
+        let s = String::from_utf8_lossy(&data);
+        for line in s.lines() {
+            lines.push(line.to_string());
+        }
+    }
+    Ok(lines)
+}
+
+// ============================================================================
+// Built-in: `ls`
+// ============================================================================
+
+const LS_FLAGS: &[FlagSpec] = &[
+    FlagSpec::flag("all", Some('a'), Some("all")),
+    FlagSpec::flag("almost_all", Some('A'), Some("almost-all")),
+    FlagSpec::flag("long", Some('l'), None),
+    FlagSpec::flag("one", Some('1'), None),
+    FlagSpec::flag("human", Some('h'), Some("human-readable")),
+    FlagSpec::flag("recursive", Some('R'), Some("recursive")),
+    FlagSpec::flag("reverse", Some('r'), Some("reverse")),
+    FlagSpec::flag("sort_size", Some('S'), None),
+    FlagSpec::flag("sort_time", Some('t'), None),
+    FlagSpec::flag("dir_only", Some('d'), Some("directory")),
+    FlagSpec::flag("classify", Some('F'), Some("classify")),
+];
+
+pub(super) struct LsCommand {
+    pub ctx: ExecCtx,
+}
+
+impl ShellCommand for LsCommand {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
+        let ctx = self.ctx.clone();
+        async move {
+            let args = arg_strings(&context.args);
+            let cwd = context.state.cwd().clone();
+            let mut stdout = context.stdout;
+            let mut stderr = context.stderr;
+
+            let code = tokio::task::spawn_blocking(move || match run_ls_sync(&args, &cwd, &ctx) {
+                Ok((code, out, err)) => {
+                    if !out.is_empty() {
+                        let _ = stdout.write_all(out.as_bytes());
+                    }
+                    if !err.is_empty() {
+                        let _ = stderr.write_all(err.as_bytes());
+                    }
+                    code
+                }
+                Err(e) => {
+                    let _ = stderr.write_line(&format!("ls: {e}"));
+                    if e.starts_with("[blocked by --root") { 1 } else { 2 }
+                }
+            })
+            .await
+            .unwrap_or(2);
+            ExecuteResult::from_exit_code(code)
+        }
+        .boxed_local()
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct LsOpts {
+    all: bool,
+    almost_all: bool,
+    long: bool,
+    human: bool,
+    recursive: bool,
+    reverse: bool,
+    sort_size: bool,
+    sort_time: bool,
+    dir_only: bool,
+}
+
+pub(super) fn run_ls_sync(
+    args: &[String],
+    cwd: &Path,
+    ctx: &ExecCtx,
+) -> Result<(i32, String, String), String> {
+    let parsed = PosixArgParser::parse("ls", LS_FLAGS, args, ParseOptions::default())
+        .map_err(|e| e.strip_prefix("ls: ").unwrap_or(&e).to_string())?;
+    let opts = LsOpts {
+        all: parsed.has("all"),
+        almost_all: parsed.has("almost_all"),
+        long: parsed.has("long"),
+        human: parsed.has("human"),
+        recursive: parsed.has("recursive"),
+        reverse: parsed.has("reverse"),
+        sort_size: parsed.has("sort_size"),
+        sort_time: parsed.has("sort_time"),
+        dir_only: parsed.has("dir_only"),
+    };
+    let mut targets = parsed.into_positionals();
+    if targets.is_empty() {
+        targets.push(".".to_string());
+    }
+
+    let mut out = String::new();
+    let mut err = String::new();
+    let mut exit_code = 0;
+
+    let mut files = Vec::new();
+    let mut dirs = Vec::new();
+
+    for t in &targets {
+        let resolved = match ctx.resolve_path(cwd, t, PathAccess::Read) {
+            Ok(p) => p,
+            Err(msg) => {
+                err.push_str(&format!("{msg}\n"));
+                exit_code = 1;
+                continue;
+            }
+        };
+        match fs::metadata(&resolved) {
+            Ok(meta) => {
+                if opts.dir_only || !meta.is_dir() {
+                    files.push((t.clone(), resolved, meta));
+                } else {
+                    dirs.push((t.clone(), resolved));
+                }
+            }
+            Err(e) => {
+                err.push_str(&format!("ls: cannot access '{t}': {e}\n"));
+                exit_code = 1;
+            }
+        }
+    }
+
+    if !files.is_empty() {
+        sort_ls_entries(&mut files, opts);
+        for (name, _, meta) in &files {
+            format_ls_entry(&mut out, name, meta, opts);
+        }
+    }
+
+    let show_headers = targets.len() > 1 || opts.recursive;
+    let mut visited: HashSet<PathBuf> = HashSet::new();
+    for (idx, (display, dir_path)) in dirs.iter().enumerate() {
+        if !files.is_empty() || idx > 0 {
+            out.push('\n');
+        }
+        list_dir_recursive(
+            &mut out,
+            &mut err,
+            &mut exit_code,
+            display,
+            dir_path,
+            opts,
+            show_headers,
+            &mut visited,
+        );
+    }
+
+    Ok((exit_code, out, err))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn list_dir_recursive(
+    out: &mut String,
+    err: &mut String,
+    exit_code: &mut i32,
+    display: &str,
+    dir_path: &Path,
+    opts: LsOpts,
+    show_header: bool,
+    visited: &mut HashSet<PathBuf>,
+) {
+    if opts.recursive {
+        if let Ok(canon) = canonicalize_clean(dir_path) {
+            let ci = PathBuf::from(canon.to_string_lossy().to_ascii_lowercase());
+            if !visited.insert(ci) {
+                return;
+            }
+        }
+    }
+    if show_header {
+        out.push_str(&format!("{display}:\n"));
+    }
+    let read_dir = match fs::read_dir(dir_path) {
+        Ok(rd) => rd,
+        Err(e) => {
+            err.push_str(&format!("ls: cannot open '{display}': {e}\n"));
+            *exit_code = 1;
+            return;
+        }
+    };
+
+    let mut entries = Vec::new();
+    if opts.all && !opts.almost_all {
+        if let Ok(m) = fs::metadata(dir_path) {
+            entries.push((".".to_string(), dir_path.to_path_buf(), m));
+        }
+        if let Some(parent) = dir_path.parent() {
+            if let Ok(m) = fs::metadata(parent) {
+                entries.push(("..".to_string(), parent.to_path_buf(), m));
+            }
+        }
+    }
+
+    for entry in read_dir.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !opts.all && !opts.almost_all && name.starts_with('.') {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata() {
+            entries.push((name, entry.path(), meta));
+        }
+    }
+
+    sort_ls_entries(&mut entries, opts);
+    let mut subdirs = Vec::new();
+    for (name, path, meta) in &entries {
+        format_ls_entry(out, name, meta, opts);
+        if opts.recursive && meta.is_dir() && name != "." && name != ".." {
+            let sub_disp = if display == "." {
+                name.clone()
+            } else {
+                format!("{}/{}", display.trim_end_matches('/'), name)
+            };
+            subdirs.push((sub_disp, path.clone()));
+        }
+    }
+
+    for (sub_disp, sub_path) in subdirs {
+        out.push('\n');
+        list_dir_recursive(out, err, exit_code, &sub_disp, &sub_path, opts, true, visited);
+    }
+}
+
+fn sort_ls_entries(entries: &mut [(String, PathBuf, fs::Metadata)], opts: LsOpts) {
+    entries.sort_by(|a, b| {
+        let ord = if opts.sort_size {
+            b.2.len().cmp(&a.2.len()).then_with(|| a.0.cmp(&b.0))
+        } else if opts.sort_time {
+            let ta = a.2.modified().unwrap_or(UNIX_EPOCH);
+            let tb = b.2.modified().unwrap_or(UNIX_EPOCH);
+            tb.cmp(&ta).then_with(|| a.0.cmp(&b.0))
+        } else {
+            a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase())
+        };
+        if opts.reverse { ord.reverse() } else { ord }
+    });
+}
+
+fn format_ls_entry(out: &mut String, name: &str, meta: &fs::Metadata, opts: LsOpts) {
+    if !opts.long {
+        if meta.is_dir() {
+            out.push_str(&format!("{name}/\n"));
+        } else {
+            out.push_str(&format!("{name}\n"));
+        }
+        return;
+    }
+
+    let kind = if meta.is_dir() {
+        'd'
+    } else if meta.is_symlink() {
+        'l'
+    } else {
+        '-'
+    };
+    let ro = if meta.permissions().readonly() {
+        "r-x"
+    } else {
+        "rwx"
+    };
+    let size_str = if opts.human {
+        format_human_size(meta.len())
+    } else {
+        meta.len().to_string()
+    };
+    let mtime = meta
+        .modified()
+        .ok()
+        .map(format_system_time)
+        .unwrap_or_else(|| "---- -- -- --:--".to_string());
+    let suffix = if meta.is_dir() { "/" } else { "" };
+    out.push_str(&format!("{kind}{ro}{ro}{ro} {size_str:>8} {mtime} {name}{suffix}\n"));
+}
+
+fn format_human_size(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "K", "M", "G", "T"];
+    let mut size = bytes as f64;
+    let mut unit = 0;
+    while size >= 1024.0 && unit < UNITS.len() - 1 {
+        size /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes}B")
+    } else {
+        format!("{size:.1}{}", UNITS[unit])
+    }
+}
+
+fn format_system_time(st: SystemTime) -> String {
+    let secs = st.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let y = y + if m <= 2 { 1 } else { 0 };
+    format!("{y:04}-{m:02}-{d:02} {hour:02}:{min:02}")
+}
+
+// ============================================================================
+// Built-in: `cat`
+// ============================================================================
+
+const CAT_FLAGS: &[FlagSpec] = &[
+    FlagSpec::flag("number_all", Some('n'), Some("number")),
+    FlagSpec::flag("number_nonblank", Some('b'), Some("number-nonblank")),
+    FlagSpec::flag("squeeze_blank", Some('s'), Some("squeeze-blank")),
+];
+
+pub(super) struct CatCommand {
+    pub ctx: ExecCtx,
+}
+
+impl ShellCommand for CatCommand {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
+        let ctx = self.ctx.clone();
+        async move {
+            let args = arg_strings(&context.args);
+            let cwd = context.state.cwd().clone();
+            let stdin = context.stdin;
+            let mut stdout = context.stdout;
+            let mut stderr = context.stderr;
+            let code = tokio::task::spawn_blocking(move || {
+                run_cat_sync(&args, &cwd, &ctx, stdin, &mut stdout, &mut stderr)
+            })
+            .await
+            .unwrap_or(1);
+            ExecuteResult::from_exit_code(code)
+        }
+        .boxed_local()
+    }
+}
+
+pub(super) fn run_cat_sync(
+    args: &[String],
+    cwd: &Path,
+    ctx: &ExecCtx,
+    stdin: ShellPipeReader,
+    stdout: &mut ShellPipeWriter,
+    stderr: &mut ShellPipeWriter,
+) -> i32 {
+    let parsed = match PosixArgParser::parse("cat", CAT_FLAGS, args, ParseOptions::default()) {
+        Ok(p) => p,
+        Err(msg) => {
+            let _ = stderr.write_line(&msg);
+            return 1;
+        }
+    };
+    let number_all = parsed.has("number_all");
+    let number_nonblank = parsed.has("number_nonblank");
+    let squeeze_blank = parsed.has("squeeze_blank");
+    let mut files = parsed.into_positionals();
+    if files.is_empty() {
+        files.push("-".to_string());
+    }
+
+    let mut exit_code = 0;
+    let mut line_num = 1usize;
+    let mut prev_blank = false;
+
+    for path_str in files {
+        if !number_all && !number_nonblank && !squeeze_blank {
+            if path_str == "-" {
+                if let Err(e) = stdin.clone().pipe_to_sender(stdout.clone()) {
+                    let _ = stderr.write_line(&format!("cat: {e}"));
+                    exit_code = 1;
+                }
+            } else {
+                let full = match ctx.resolve_path(cwd, &path_str, PathAccess::Read) {
+                    Ok(p) => p,
+                    Err(msg) => {
+                        let _ = stderr.write_line(&msg);
+                        exit_code = 1;
+                        continue;
+                    }
+                };
+                match File::open(&full) {
+                    Ok(mut f) => {
+                        let mut buf = vec![0u8; 64 * 1024];
+                        loop {
+                            match f.read(&mut buf) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    if stdout.write_all(&buf[..n]).is_err() {
+                                        break;
+                                    }
+                                }
+                                Err(e) => {
+                                    let _ = stderr.write_line(&format!("cat: {path_str}: {e}"));
+                                    exit_code = 1;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let _ = stderr.write_line(&format!("cat: {path_str}: {e}"));
+                        exit_code = 1;
+                    }
+                }
+            }
+            continue;
+        }
+
+        let reader: Box<dyn BufRead> = if path_str == "-" {
+            Box::new(BufReader::with_capacity(64 * 1024, PipeReadAdapter(stdin.clone())))
+        } else {
+            let full = match ctx.resolve_path(cwd, &path_str, PathAccess::Read) {
+                Ok(p) => p,
+                Err(msg) => {
+                    let _ = stderr.write_line(&msg);
+                    exit_code = 1;
+                    continue;
+                }
+            };
+            match File::open(&full) {
+                Ok(f) => Box::new(BufReader::with_capacity(64 * 1024, f)),
+                Err(e) => {
+                    let _ = stderr.write_line(&format!("cat: {path_str}: {e}"));
+                    exit_code = 1;
+                    continue;
+                }
+            }
+        };
+
+        let mut reader = reader;
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    let is_blank = line == "\n" || line == "\r\n";
+                    if squeeze_blank && is_blank && prev_blank {
+                        continue;
+                    }
+                    prev_blank = is_blank;
+                    if number_nonblank {
+                        if is_blank {
+                            let _ = stdout.write_all(line.as_bytes());
+                        } else {
+                            let _ = stdout.write_all(format!("{line_num:6}\t{line}").as_bytes());
+                            line_num += 1;
+                        }
+                    } else if number_all {
+                        let _ = stdout.write_all(format!("{line_num:6}\t{line}").as_bytes());
+                        line_num += 1;
+                    } else {
+                        let _ = stdout.write_all(line.as_bytes());
+                    }
+                }
+                Err(e) => {
+                    let _ = stderr.write_line(&format!("cat: {path_str}: {e}"));
+                    exit_code = 1;
+                    break;
+                }
+            }
+        }
+    }
+
+    exit_code
+}
+
+// ============================================================================
+// Built-in: `head` & `tail`
+// ============================================================================
+
+const HEAD_TAIL_FLAGS: &[FlagSpec] = &[
+    FlagSpec::flag("quiet", Some('q'), Some("quiet")).with_aliases(&["silent"]),
+    FlagSpec::flag("verbose", Some('v'), Some("verbose")),
+    FlagSpec::str("lines", Some('n'), Some("lines")),
+    FlagSpec::usize_range("bytes", Some('c'), Some("bytes"), 0, usize::MAX),
+];
+
+pub(super) struct HeadCommand {
+    pub ctx: ExecCtx,
+}
+
+impl ShellCommand for HeadCommand {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
+        execute_head_or_tail(context, self.ctx.clone(), true)
+    }
+}
+
+pub(super) struct TailCommand {
+    pub ctx: ExecCtx,
+}
+
+impl ShellCommand for TailCommand {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
+        execute_head_or_tail(context, self.ctx.clone(), false)
+    }
+}
+
+pub(super) enum SliceCount {
+    Lines(usize),
+    FromLine(usize),
+    Bytes(usize),
+}
+
+pub(super) fn parse_slice_line_count(is_head: bool, v: &str) -> Result<SliceCount, String> {
+    if !is_head {
+        if let Some(plus) = v.strip_prefix('+') {
+            return plus
+                .parse::<usize>()
+                .map(|n| SliceCount::FromLine(n.max(1)))
+                .map_err(|_| format!("invalid line count '{v}'"));
+        }
+    }
+    v.parse::<usize>()
+        .map(SliceCount::Lines)
+        .map_err(|_| format!("invalid line count '{v}'"))
+}
+
+fn execute_head_or_tail(
+    context: ShellCommandContext,
+    ctx: ExecCtx,
+    is_head: bool,
+) -> LocalBoxFuture<'static, ExecuteResult> {
+    async move {
+        let args = arg_strings(&context.args);
+        let cwd = context.state.cwd().clone();
+        let stdin = context.stdin;
+        let mut stdout = context.stdout;
+        let mut stderr = context.stderr;
+        let code = tokio::task::spawn_blocking(move || {
+            run_head_or_tail_sync(is_head, &args, &cwd, &ctx, stdin, &mut stdout, &mut stderr)
+        })
+        .await
+        .unwrap_or(1);
+        ExecuteResult::from_exit_code(code)
+    }
+    .boxed_local()
+}
+
+pub(super) fn run_head_or_tail_sync(
+    is_head: bool,
+    args: &[String],
+    cwd: &Path,
+    ctx: &ExecCtx,
+    stdin: ShellPipeReader,
+    stdout: &mut ShellPipeWriter,
+    stderr: &mut ShellPipeWriter,
+) -> i32 {
+    let cmd_name = if is_head { "head" } else { "tail" };
+    let parsed = match PosixArgParser::parse(
+        cmd_name,
+        HEAD_TAIL_FLAGS,
+        args,
+        ParseOptions {
+            allow_dash_number: true,
+            ..Default::default()
+        },
+    ) {
+        Ok(p) => p,
+        Err(msg) => {
+            let _ = stderr.write_line(&msg);
+            return 1;
+        }
+    };
+
+    let mut count = SliceCount::Lines(10);
+    if let Some(num) = parsed.dash_number() {
+        match num.parse::<usize>() {
+            Ok(n) => count = SliceCount::Lines(n),
+            Err(_) => {
+                let _ = stderr.write_line(&format!("{cmd_name}: invalid count '-{num}'"));
+                return 1;
+            }
+        }
+    }
+    for (id, val) in parsed.occurrences() {
+        match (id, val) {
+            ("lines", ParsedValue::Str(v)) => match parse_slice_line_count(is_head, v) {
+                Ok(c) => count = c,
+                Err(msg) => {
+                    let _ = stderr.write_line(&format!("{cmd_name}: {msg}"));
+                    return 1;
+                }
+            },
+            ("bytes", ParsedValue::Usize(n)) => count = SliceCount::Bytes(*n),
+            _ => {}
+        }
+    }
+
+    let quiet = parsed.has("quiet");
+    let verbose = parsed.has("verbose");
+    let mut files = parsed.into_positionals();
+    if files.is_empty() {
+        files.push("-".to_string());
+    }
+
+    let show_headers = verbose || (!quiet && files.len() > 1);
+    let mut exit_code = 0;
+
+    for (idx, path_str) in files.iter().enumerate() {
+        if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+            return 124;
+        }
+        let mut reader: Box<dyn BufRead> = if path_str == "-" {
+            Box::new(BufReader::with_capacity(64 * 1024, PipeReadAdapter(stdin.clone())))
+        } else {
+            let full = match ctx.resolve_path(cwd, path_str, PathAccess::Read) {
+                Ok(p) => p,
+                Err(msg) => {
+                    let _ = stderr.write_line(&msg);
+                    exit_code = 1;
+                    continue;
+                }
+            };
+            match File::open(&full) {
+                Ok(f) => Box::new(BufReader::with_capacity(64 * 1024, f)),
+                Err(e) => {
+                    let _ = stderr.write_line(&format!("{cmd_name}: {path_str}: {e}"));
+                    exit_code = 1;
+                    continue;
+                }
+            }
+        };
+
+        if show_headers {
+            if idx > 0 {
+                let _ = stdout.write_all(b"\n");
+            }
+            let title = if path_str == "-" { "standard input" } else { path_str.as_str() };
+            let _ = stdout.write_line(&format!("==> {title} <=="));
+        }
+
+        match (&count, is_head) {
+            (SliceCount::Lines(n), true) => {
+                let mut line = Vec::new();
+                for _ in 0..*n {
+                    if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                        return 124;
+                    }
+                    line.clear();
+                    match reader.read_until(b'\n', &mut line) {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            let _ = stdout.write_all(&line);
+                        }
+                        Err(e) => {
+                            let _ = stderr.write_line(&format!("{cmd_name}: {e}"));
+                            exit_code = 1;
+                            break;
+                        }
+                    }
+                }
+            }
+            (SliceCount::Bytes(n), true) => {
+                let mut remaining = *n;
+                let mut buf = [0u8; 8192];
+                while remaining > 0 {
+                    if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                        return 124;
+                    }
+                    let to_read = remaining.min(buf.len());
+                    match reader.read(&mut buf[..to_read]) {
+                        Ok(0) => break,
+                        Ok(got) => {
+                            let _ = stdout.write_all(&buf[..got]);
+                            remaining -= got;
+                        }
+                        Err(e) => {
+                            let _ = stderr.write_line(&format!("{cmd_name}: {e}"));
+                            exit_code = 1;
+                            break;
+                        }
+                    }
+                }
+            }
+            (SliceCount::Lines(n), false) => {
+                if *n == 0 {
+                    continue;
+                }
+                let mut ring: VecDeque<Vec<u8>> = VecDeque::with_capacity((*n).min(1024));
+                let mut line = Vec::new();
+                loop {
+                    if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                        return 124;
+                    }
+                    line.clear();
+                    match reader.read_until(b'\n', &mut line) {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            if ring.len() == *n {
+                                ring.pop_front();
+                            }
+                            ring.push_back(line.clone());
+                        }
+                        Err(e) => {
+                            let _ = stderr.write_line(&format!("{cmd_name}: {e}"));
+                            exit_code = 1;
+                            break;
+                        }
+                    }
+                }
+                for l in ring {
+                    if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                        return 124;
+                    }
+                    let _ = stdout.write_all(&l);
+                }
+            }
+            (SliceCount::FromLine(start_line), false) => {
+                let mut cur = 1usize;
+                let mut line = Vec::new();
+                loop {
+                    if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                        return 124;
+                    }
+                    line.clear();
+                    match reader.read_until(b'\n', &mut line) {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            if cur >= *start_line {
+                                let _ = stdout.write_all(&line);
+                            }
+                            cur += 1;
+                        }
+                        Err(e) => {
+                            let _ = stderr.write_line(&format!("{cmd_name}: {e}"));
+                            exit_code = 1;
+                            break;
+                        }
+                    }
+                }
+            }
+            (SliceCount::Bytes(n), false) => {
+                if *n == 0 {
+                    continue;
+                }
+                let mut ring: VecDeque<u8> = VecDeque::with_capacity((*n).min(65536));
+                let mut buf = [0u8; 8192];
+                loop {
+                    if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                        return 124;
+                    }
+                    match reader.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(got) => {
+                            for &b in &buf[..got] {
+                                if ring.len() == *n {
+                                    ring.pop_front();
+                                }
+                                ring.push_back(b);
+                            }
+                        }
+                        Err(e) => {
+                            let _ = stderr.write_line(&format!("{cmd_name}: {e}"));
+                            exit_code = 1;
+                            break;
+                        }
+                    }
+                }
+                let (s1, s2) = ring.as_slices();
+                let _ = stdout.write_all(s1);
+                let _ = stdout.write_all(s2);
+            }
+            (SliceCount::FromLine(_), true) => {}
+        }
+    }
+
+    exit_code
+}
+
+// ============================================================================
+// Built-in: `wc`
+// ============================================================================
+
+const WC_FLAGS: &[FlagSpec] = &[
+    FlagSpec::flag("lines", Some('l'), Some("lines")),
+    FlagSpec::flag("words", Some('w'), Some("words")),
+    FlagSpec::flag("bytes", Some('c'), Some("bytes")),
+    FlagSpec::flag("chars", Some('m'), Some("chars")),
+    FlagSpec::flag("max_line", Some('L'), Some("max-line-length")),
+];
+
+pub(super) struct WcCommand {
+    pub ctx: ExecCtx,
+}
+
+#[derive(Default, Clone, Copy)]
+struct WcCounts {
+    lines: usize,
+    words: usize,
+    bytes: usize,
+    chars: usize,
+    max_line: usize,
+}
+
+impl ShellCommand for WcCommand {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
+        let ctx = self.ctx.clone();
+        async move {
+            let args = arg_strings(&context.args);
+            let cwd = context.state.cwd().clone();
+            let stdin = context.stdin;
+            let mut stdout = context.stdout;
+            let mut stderr = context.stderr;
+            let code = tokio::task::spawn_blocking(move || {
+                run_wc_sync(&args, &cwd, &ctx, stdin, &mut stdout, &mut stderr)
+            })
+            .await
+            .unwrap_or(1);
+            ExecuteResult::from_exit_code(code)
+        }
+        .boxed_local()
+    }
+}
+
+pub(super) fn run_wc_sync(
+    args: &[String],
+    cwd: &Path,
+    ctx: &ExecCtx,
+    stdin: ShellPipeReader,
+    stdout: &mut ShellPipeWriter,
+    stderr: &mut ShellPipeWriter,
+) -> i32 {
+    let parsed = match PosixArgParser::parse("wc", WC_FLAGS, args, ParseOptions::default()) {
+        Ok(p) => p,
+        Err(msg) => {
+            let _ = stderr.write_line(&msg);
+            return 1;
+        }
+    };
+    let mut show_l = parsed.has("lines");
+    let mut show_w = parsed.has("words");
+    let mut show_c = parsed.has("bytes");
+    let show_m = parsed.has("chars");
+    let show_max = parsed.has("max_line");
+
+    if !show_l && !show_w && !show_c && !show_m && !show_max {
+        show_l = true;
+        show_w = true;
+        show_c = true;
+    }
+
+    let mut files = parsed.into_positionals();
+    let is_stdin_only = files.is_empty();
+    if is_stdin_only {
+        files.push("-".to_string());
+    }
+
+    let mut total = WcCounts::default();
+    let mut rows: Vec<(WcCounts, Option<String>)> = Vec::new();
+    let mut exit_code = 0;
+    let parallel = files.len() > 1 && files.iter().all(|f| f != "-");
+    if parallel {
+        let n = std::thread::available_parallelism()
+            .map(|p| p.get())
+            .unwrap_or(4)
+            .min(files.len())
+            .max(1);
+        let mut loaded = Vec::new();
+        std::thread::scope(|scope| {
+            let mut jobs = Vec::new();
+            for c in files.chunks(files.len().div_ceil(n)) {
+                jobs.push(scope.spawn(|| {
+                    c.iter()
+                        .map(|f| -> Result<WcCounts, String> {
+                            if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                                return Err("wc: aborted".to_string());
+                            }
+                            let full = ctx.resolve_path(cwd, f, PathAccess::Read)?;
+                            let data = workspace_cache::global()
+                                .read_file_verified(&full)
+                                .map_err(|e| format!("wc: {f}: {e}"))?;
+                            count_wc(&data, show_w, show_m, show_max, Some(&ctx.stats.abort_flag))
+                                .ok_or_else(|| "wc: aborted".to_string())
+                        })
+                        .collect::<Vec<_>>()
+                }));
+            }
+            for job in jobs {
+                loaded.extend(job.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
+            }
+        });
+        if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+            return 124;
+        }
+        for (f, res) in files.iter().zip(loaded) {
+            match res {
+                Ok(c) => {
+                    total.lines += c.lines;
+                    total.words += c.words;
+                    total.bytes += c.bytes;
+                    total.chars += c.chars;
+                    total.max_line = total.max_line.max(c.max_line);
+                    rows.push((c, Some(f.clone())));
+                }
+                Err(msg) => {
+                    let _ = stderr.write_line(&msg);
+                    exit_code = 1;
+                }
+            }
+        }
+    }
+    if !parallel {
+        for f in &files {
+            if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                return 124;
+            }
+            let mut owned_buf = Vec::new();
+            let data_slice: Arc<Vec<u8>> = if f == "-" {
+                let mut r = stdin.clone();
+                let mut chunk = [0u8; 8192];
+                loop {
+                    if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                        return 124;
+                    }
+                    match r.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(got) => owned_buf.extend_from_slice(&chunk[..got]),
+                        Err(e) => {
+                            let _ = stderr.write_line(&format!("wc: {f}: {e}"));
+                            exit_code = 1;
+                            break;
+                        }
+                    }
+                }
+                Arc::new(owned_buf)
+            } else {
+                let full = match ctx.resolve_path(cwd, f, PathAccess::Read) {
+                    Ok(p) => p,
+                    Err(msg) => {
+                        let _ = stderr.write_line(&msg);
+                        exit_code = 1;
+                        continue;
+                    }
+                };
+                match workspace_cache::global().read_file_verified(&full) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let _ = stderr.write_line(&format!("wc: {f}: {e}"));
+                        exit_code = 1;
+                        continue;
+                    }
+                }
+            };
+            let Some(counts) = count_wc(&data_slice, show_w, show_m, show_max, Some(&ctx.stats.abort_flag)) else {
+                return 124;
+            };
+            total.lines += counts.lines;
+            total.words += counts.words;
+            total.bytes += counts.bytes;
+            total.chars += counts.chars;
+            total.max_line = total.max_line.max(counts.max_line);
+            rows.push((counts, if is_stdin_only { None } else { Some(f.clone()) }));
+        }
+    }
+
+    let multi = rows.len() > 1;
+    let only_one_metric = [show_l, show_w, show_c, show_m, show_max]
+        .iter()
+        .filter(|&&b| b)
+        .count()
+        == 1;
+
+    for (counts, name) in &rows {
+        let line = format_wc_row(
+            *counts,
+            name.as_deref(),
+            show_l,
+            show_w,
+            show_c,
+            show_m,
+            show_max,
+            only_one_metric && name.is_none(),
+        );
+        let _ = stdout.write_line(&line);
+    }
+    if multi {
+        let line = format_wc_row(total, Some("total"), show_l, show_w, show_c, show_m, show_max, false);
+        let _ = stdout.write_line(&line);
+    }
+
+    exit_code
+}
+
+fn count_wc(
+    data: &[u8],
+    need_words: bool,
+    need_chars: bool,
+    need_max: bool,
+    abort_flag: Option<&std::sync::atomic::AtomicBool>,
+) -> Option<WcCounts> {
+    if abort_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+        return None;
+    }
+    let lines = memchr::memchr_iter(b'\n', data).count();
+    let mut words = 0usize;
+    let mut max_line = 0usize;
+
+    if need_words || need_max {
+        let mut in_word = false;
+        let mut cur_line_len = 0usize;
+        for chunk in data.chunks(65_536) {
+            if abort_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                return None;
+            }
+            for &b in chunk {
+                if need_max {
+                    if b == b'\n' {
+                        max_line = max_line.max(cur_line_len);
+                        cur_line_len = 0;
+                    } else if b != b'\r' {
+                        cur_line_len += 1;
+                    }
+                }
+                if need_words {
+                    if b.is_ascii_whitespace() {
+                        in_word = false;
+                    } else if !in_word {
+                        in_word = true;
+                        words += 1;
+                    }
+                }
+            }
+        }
+        if need_max {
+            max_line = max_line.max(cur_line_len);
+        }
+    }
+
+    if abort_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
+        return None;
+    }
+    let chars = if need_chars {
+        String::from_utf8_lossy(data).chars().count()
+    } else {
+        0
+    };
+    Some(WcCounts {
+        lines,
+        words,
+        bytes: data.len(),
+        chars,
+        max_line,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_wc_row(
+    c: WcCounts,
+    name: Option<&str>,
+    show_l: bool,
+    show_w: bool,
+    show_c: bool,
+    show_m: bool,
+    show_max: bool,
+    compact_single: bool,
+) -> String {
+    let mut vals = Vec::new();
+    if show_l {
+        vals.push(c.lines);
+    }
+    if show_w {
+        vals.push(c.words);
+    }
+    if show_m {
+        vals.push(c.chars);
+    }
+    if show_c {
+        vals.push(c.bytes);
+    }
+    if show_max {
+        vals.push(c.max_line);
+    }
+    if compact_single && vals.len() == 1 {
+        return vals[0].to_string();
+    }
+    let mut out = vals
+        .iter()
+        .map(|v| format!("{v:>7}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if let Some(n) = name {
+        out.push(' ');
+        out.push_str(n);
+    }
+    out
+}
+
+// ============================================================================
+// `--root` Guarded Mutating Built-ins (`cd`, `mkdir`, `rm`, `cp`, `mv`)
+// ============================================================================
+
+pub(super) struct GuardedCdCommand {
+    pub stats: Arc<ExecStats>,
+    pub root: PathBuf,
+}
+
+impl ShellCommand for GuardedCdCommand {
+    fn execute(&self, mut context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.stats.used_builtin.store(true, Ordering::Relaxed);
+        let args = arg_strings(&context.args);
+        let cwd = context.state.cwd().clone();
+        let target = if args.is_empty() {
+            self.root.clone()
+        } else if args[0] == "-" {
+            context
+                .state
+                .get_var(OsStr::new("OLDPWD"))
+                .map(PathBuf::from)
+                .unwrap_or_else(|| self.root.clone())
+        } else {
+            resolve_arg_path(&cwd, &args[0])
+        };
+
+        match check_path_within_root(&self.root, &target) {
+            Ok(clean) => {
+                if !clean.is_dir() {
+                    let _ = context
+                        .stderr
+                        .write_line(&format!("cd: {}: Not a directory", target.display()));
+                    return Box::pin(futures::future::ready(ExecuteResult::from_exit_code(1)));
+                }
+                Box::pin(futures::future::ready(ExecuteResult::Continue(
+                    0,
+                    vec![EnvChange::Cd(clean)],
+                    Vec::new(),
+                )))
+            }
+            Err(msg) => {
+                let _ = context.stderr.write_line(&msg);
+                Box::pin(futures::future::ready(ExecuteResult::from_exit_code(1)))
+            }
+        }
+    }
+}
+
+const MKDIR_FLAGS: &[FlagSpec] = &[FlagSpec::flag("parents", Some('p'), Some("parents"))];
+
+pub(super) struct GuardedMkdirCommand {
+    pub ctx: ExecCtx,
+}
+
+pub(super) fn run_mkdir_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, String, String) {
+    let parsed = match PosixArgParser::parse("mkdir", MKDIR_FLAGS, args, ParseOptions::default()) {
+        Ok(p) => p,
+        Err(msg) => return (1, String::new(), format!("{msg}\n")),
+    };
+    let parents = parsed.has("parents");
+    let paths = parsed.into_positionals();
+    if paths.is_empty() {
+        return (1, String::new(), "mkdir: missing operand\n".to_string());
+    }
+    let mut code = 0;
+    let mut err = String::new();
+    for raw in paths {
+        match ctx.resolve_path(cwd, &raw, PathAccess::Write) {
+            Ok(clean) => {
+                let res = if parents {
+                    fs::create_dir_all(&clean)
+                } else {
+                    fs::create_dir(&clean)
+                };
+                if let Err(e) = res {
+                    err.push_str(&format!("mkdir: {raw}: {e}\n"));
+                    code = 1;
+                } else {
+                    workspace_cache::global().invalidate_file_mutation(&clean, true);
+                }
+            }
+            Err(msg) => {
+                err.push_str(&format!("{msg}\n"));
+                code = 1;
+            }
+        }
+    }
+    (code, String::new(), err)
+}
+
+impl ShellCommand for GuardedMkdirCommand {
+    fn execute(&self, mut context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
+        let args = arg_strings(&context.args);
+        let cwd = context.state.cwd().clone();
+        let (code, _, err) = run_mkdir_sync(&args, &cwd, &self.ctx);
+        if !err.is_empty() {
+            let _ = context.stderr.write_all(err.as_bytes());
+        }
+        Box::pin(futures::future::ready(ExecuteResult::from_exit_code(code)))
+    }
+}
+
+const RM_FLAGS: &[FlagSpec] = &[
+    FlagSpec::flag("recursive", Some('r'), Some("recursive")),
+    FlagSpec::flag("recursive", Some('R'), None),
+    FlagSpec::flag("force", Some('f'), Some("force")),
+    FlagSpec::flag("dir", Some('d'), Some("dir")),
+];
+
+pub(super) struct GuardedRmCommand {
+    pub ctx: ExecCtx,
+}
+
+pub(super) fn run_rm_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, String, String) {
+    let parsed = match PosixArgParser::parse("rm", RM_FLAGS, args, ParseOptions::default()) {
+        Ok(p) => p,
+        Err(msg) => return (1, String::new(), format!("{msg}\n")),
+    };
+    let recursive = parsed.has("recursive");
+    let force = parsed.has("force");
+    let remove_empty_dirs = parsed.has("dir");
+    let paths = parsed.into_positionals();
+    if paths.is_empty() && !force {
+        return (1, String::new(), "rm: missing operand\n".to_string());
+    }
+    let mut code = 0;
+    let mut err = String::new();
+    for raw in paths {
+        let clean = match ctx.resolve_path(cwd, &raw, PathAccess::Unlink) {
+            Ok(c) => c,
+            Err(msg) => {
+                err.push_str(&format!("{msg}\n"));
+                code = 1;
+                continue;
+            }
+        };
+        if let Some(ref root_dir) = ctx.root {
+            if path_starts_with_ci(root_dir, &clean) && path_starts_with_ci(&clean, root_dir) {
+                err.push_str("[blocked by --root: cannot delete root directory]\n");
+                code = 1;
+                continue;
+            }
+        }
+        let meta = match fs::symlink_metadata(&clean) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if !force {
+                    err.push_str(&format!("rm: {raw}: No such file or directory\n"));
+                    code = 1;
+                }
+                continue;
+            }
+            Err(e) => {
+                err.push_str(&format!("rm: {raw}: {e}\n"));
+                code = 1;
+                continue;
+            }
+        };
+        let canon_clean = if meta.file_type().is_symlink() {
+            clean
+                .parent()
+                .and_then(|p| canonicalize_clean(p).ok())
+                .and_then(|cp| clean.file_name().map(|n| cp.join(n)))
+                .unwrap_or_else(|| normalize_lexical_components(&clean))
+        } else {
+            canonicalize_clean(&clean).unwrap_or_else(|_| normalize_lexical_components(&clean))
+        };
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            workspace_cache::global().unwatch_root(&canon_clean);
+        }
+        workspace_cache::global().invalidate_file_mutation(&canon_clean, true);
+        let res = if meta.file_type().is_symlink() {
+            // Never recurse through a symlink/junction target; remove only the link itself.
+            fs::remove_file(&clean).or_else(|_| fs::remove_dir(&clean))
+        } else if meta.is_dir() {
+            if recursive {
+                fs::remove_dir_all(&clean)
+            } else if remove_empty_dirs {
+                fs::remove_dir(&clean)
+            } else {
+                err.push_str(&format!("rm: {raw}: is a directory\n"));
+                code = 1;
+                continue;
+            }
+        } else {
+            fs::remove_file(&clean)
+        };
+        if let Err(e) = res {
+            err.push_str(&format!("rm: {raw}: {e}\n"));
+            code = 1;
+        } else {
+            workspace_cache::global().invalidate_file_mutation(&canon_clean, true);
+        }
+    }
+    (code, String::new(), err)
+}
+
+impl ShellCommand for GuardedRmCommand {
+    fn execute(&self, mut context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
+        let args = arg_strings(&context.args);
+        let cwd = context.state.cwd().clone();
+        let (code, _, err) = run_rm_sync(&args, &cwd, &self.ctx);
+        if !err.is_empty() {
+            let _ = context.stderr.write_all(err.as_bytes());
+        }
+        Box::pin(futures::future::ready(ExecuteResult::from_exit_code(code)))
+    }
+}
+
+const CP_FLAGS: &[FlagSpec] = &[
+    FlagSpec::flag("recursive", Some('r'), Some("recursive")),
+    FlagSpec::flag("recursive", Some('R'), None),
+    FlagSpec::flag("force", Some('f'), Some("force")),
+    FlagSpec::flag("preserve", Some('p'), None),
+];
+
+pub(super) struct GuardedCpCommand {
+    pub ctx: ExecCtx,
+}
+
+pub(super) fn run_cp_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, String, String) {
+    let parsed = match PosixArgParser::parse("cp", CP_FLAGS, args, ParseOptions::default()) {
+        Ok(p) => p,
+        Err(msg) => return (1, String::new(), format!("{msg}\n")),
+    };
+    let recursive = parsed.has("recursive");
+    let mut paths = parsed.into_positionals();
+    if paths.len() < 2 {
+        return (1, String::new(), "cp: missing file operand\n".to_string());
+    }
+    let dst_raw = paths.pop().unwrap();
+    let dst = match ctx.resolve_path(cwd, &dst_raw, PathAccess::Write) {
+        Ok(p) => p,
+        Err(msg) => return (1, String::new(), format!("{msg}\n")),
+    };
+    if paths.len() > 1 && !dst.is_dir() {
+        return (1, String::new(), format!("cp: target '{dst_raw}' is not a directory\n"));
+    }
+    let mut code = 0;
+    let mut err = String::new();
+    for src_raw in &paths {
+        let src = match ctx.resolve_path(cwd, src_raw, PathAccess::Read) {
+            Ok(p) => p,
+            Err(msg) => {
+                err.push_str(&format!("{msg}\n"));
+                code = 1;
+                continue;
+            }
+        };
+        let target_cand = if dst.is_dir() {
+            match src.file_name() {
+                Some(n) => dst.join(n),
+                None => dst.clone(),
+            }
+        } else {
+            dst.clone()
+        };
+        let target = match ctx.root {
+            Some(ref r) => match check_path_within_root_access(r, &target_cand, PathAccess::Write) {
+                Ok(p) => p,
+                Err(msg) => {
+                    err.push_str(&format!("{msg}\n"));
+                    code = 1;
+                    continue;
+                }
+            },
+            None => target_cand,
+        };
+        if let (Ok(sc), Ok(tc)) = (canonicalize_clean(&src), canonicalize_clean(&target)) {
+            if path_starts_with_ci(&sc, &tc) && path_starts_with_ci(&tc, &sc) {
+                err.push_str(&format!(
+                    "cp: '{src_raw}' and '{}' are the same file\n",
+                    target.display()
+                ));
+                code = 1;
+                continue;
+            }
+        }
+        if src.is_dir() {
+            if let Ok(sc) = canonicalize_clean(&src) {
+                let tn =
+                    canonicalize_clean(&target).unwrap_or_else(|_| normalize_lexical_components(&target));
+                if path_starts_with_ci(&tn, &sc) {
+                    err.push_str(&format!("cp: cannot copy directory '{src_raw}' into itself\n"));
+                    code = 1;
+                    continue;
+                }
+            }
+        }
+        let res = if src.is_dir() {
+            if recursive {
+                copy_dir_recursive(&src, &target, ctx.root.as_deref())
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "omitting directory (pass -r)",
+                ))
+            }
+        } else {
+            fs::copy(&src, &target).map(|_| ())
+        };
+        if let Err(e) = res {
+            err.push_str(&format!("cp: {src_raw}: {e}\n"));
+            code = 1;
+        } else {
+            workspace_cache::global().invalidate_file_mutation(&target, true);
+        }
+    }
+    (code, String::new(), err)
+}
+
+impl ShellCommand for GuardedCpCommand {
+    fn execute(&self, mut context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
+        let args = arg_strings(&context.args);
+        let cwd = context.state.cwd().clone();
+        let (code, _, err) = run_cp_sync(&args, &cwd, &self.ctx);
+        if !err.is_empty() {
+            let _ = context.stderr.write_all(err.as_bytes());
+        }
+        Box::pin(futures::future::ready(ExecuteResult::from_exit_code(code)))
+    }
+}
+
+fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path, root: Option<&Path>) -> io::Result<()> {
+    if let Some(r) = root {
+        check_path_within_root_access(r, src, PathAccess::Read)
+            .map_err(|m| io::Error::new(io::ErrorKind::PermissionDenied, m))?;
+        check_path_within_root_access(r, dst, PathAccess::Write)
+            .map_err(|m| io::Error::new(io::ErrorKind::PermissionDenied, m))?;
+    }
+    if let Ok(dst_meta) = fs::symlink_metadata(dst) {
+        if is_reparse_or_symlink(&dst_meta) {
+            if let Some(r) = root {
+                if check_path_within_root_access(r, dst, PathAccess::Write).is_err() {
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, blocked_root_err()));
+                }
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refusing to write through destination symlink/junction",
+            ));
+        }
+    }
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let entry_path = entry.path();
+        let meta = fs::symlink_metadata(&entry_path)?;
+        if is_reparse_or_symlink(&meta) {
+            if let Some(r) = root {
+                match canonicalize_clean(&entry_path) {
+                    Ok(canon) if check_path_within_root_access(r, &canon, PathAccess::Read).is_ok() => {}
+                    _ => {
+                        return Err(io::Error::new(io::ErrorKind::PermissionDenied, blocked_root_err()));
+                    }
+                }
+            }
+            continue;
+        }
+        let out_path = dst.join(entry.file_name());
+        if let Some(r) = root {
+            check_path_within_root_access(r, &entry_path, PathAccess::Read)
+                .map_err(|m| io::Error::new(io::ErrorKind::PermissionDenied, m))?;
+            check_path_within_root_access(r, &out_path, PathAccess::Write)
+                .map_err(|m| io::Error::new(io::ErrorKind::PermissionDenied, m))?;
+        }
+        if meta.is_dir() {
+            copy_dir_recursive(&entry_path, &out_path, root)?;
+        } else {
+            if let Ok(out_meta) = fs::symlink_metadata(&out_path) {
+                if is_reparse_or_symlink(&out_meta) {
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, blocked_root_err()));
+                }
+            }
+            fs::copy(&entry_path, &out_path)?;
+        }
+    }
+    Ok(())
+}
+
+const MV_FLAGS: &[FlagSpec] = &[FlagSpec::flag("force", Some('f'), Some("force"))];
+
+pub(super) struct GuardedMvCommand {
+    pub ctx: ExecCtx,
+}
+
+pub(super) fn run_mv_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, String, String) {
+    let parsed = match PosixArgParser::parse("mv", MV_FLAGS, args, ParseOptions::default()) {
+        Ok(p) => p,
+        Err(msg) => return (1, String::new(), format!("{msg}\n")),
+    };
+    let mut paths = parsed.into_positionals();
+    if paths.len() < 2 {
+        return (1, String::new(), "mv: missing file operand\n".to_string());
+    }
+    let dst_raw = paths.pop().unwrap();
+    let dst = match ctx.resolve_path(cwd, &dst_raw, PathAccess::Write) {
+        Ok(p) => p,
+        Err(msg) => return (1, String::new(), format!("{msg}\n")),
+    };
+    if paths.len() > 1 && !dst.is_dir() {
+        return (1, String::new(), format!("mv: target '{dst_raw}' is not a directory\n"));
+    }
+    let mut code = 0;
+    let mut err = String::new();
+    for src_raw in &paths {
+        let src = match ctx.resolve_path(cwd, src_raw, PathAccess::Unlink) {
+            Ok(p) => p,
+            Err(msg) => {
+                err.push_str(&format!("{msg}\n"));
+                code = 1;
+                continue;
+            }
+        };
+        let target_cand = if dst.is_dir() {
+            match src.file_name() {
+                Some(n) => dst.join(n),
+                None => dst.clone(),
+            }
+        } else {
+            dst.clone()
+        };
+        let target = match ctx.root {
+            Some(ref r) => match check_path_within_root_access(r, &target_cand, PathAccess::Write) {
+                Ok(p) => p,
+                Err(msg) => {
+                    err.push_str(&format!("{msg}\n"));
+                    code = 1;
+                    continue;
+                }
+            },
+            None => target_cand,
+        };
+        if src.is_dir() {
+            if let Ok(sc) = canonicalize_clean(&src) {
+                let tn =
+                    canonicalize_clean(&target).unwrap_or_else(|_| normalize_lexical_components(&target));
+                if path_starts_with_ci(&tn, &sc) {
+                    err.push_str(&format!(
+                        "mv: cannot move '{src_raw}' into a subdirectory of itself\n"
+                    ));
+                    code = 1;
+                    continue;
+                }
+            }
+        }
+        let src_is_sym = fs::symlink_metadata(&src)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
+        let canon_src = if src_is_sym {
+            src.parent()
+                .and_then(|p| canonicalize_clean(p).ok())
+                .and_then(|cp| src.file_name().map(|n| cp.join(n)))
+                .unwrap_or_else(|| normalize_lexical_components(&src))
+        } else {
+            canonicalize_clean(&src).unwrap_or_else(|_| normalize_lexical_components(&src))
+        };
+        let canon_target = target
+            .parent()
+            .and_then(|p| canonicalize_clean(p).ok())
+            .and_then(|cp| target.file_name().map(|n| cp.join(n)))
+            .unwrap_or_else(|| normalize_lexical_components(&target));
+        if src.is_dir() && !src_is_sym {
+            workspace_cache::global().unwatch_root(&canon_src);
+        }
+        workspace_cache::global().invalidate_file_mutation(&canon_src, true);
+        if let Err(e) = fs::rename(&src, &target) {
+            err.push_str(&format!("mv: {src_raw}: {e}\n"));
+            code = 1;
+        } else {
+            workspace_cache::global().invalidate_file_mutation(&canon_src, true);
+            workspace_cache::global().invalidate_file_mutation(&canon_target, true);
+        }
+    }
+    (code, String::new(), err)
+}
+
+impl ShellCommand for GuardedMvCommand {
+    fn execute(&self, mut context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
+        let args = arg_strings(&context.args);
+        let cwd = context.state.cwd().clone();
+        let (code, _, err) = run_mv_sync(&args, &cwd, &self.ctx);
+        if !err.is_empty() {
+            let _ = context.stderr.write_all(err.as_bytes());
+        }
+        Box::pin(futures::future::ready(ExecuteResult::from_exit_code(code)))
+    }
+}

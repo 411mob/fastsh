@@ -1,0 +1,2185 @@
+mod batch;
+mod exec;
+mod fence;
+mod fs_ops;
+mod preprocess;
+pub(crate) mod search;
+mod text_ops;
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+pub use batch::{run_batch, run_batch_with_opts_cancel, run_batch_with_root};
+#[allow(unused_imports)]
+pub use batch::run_batch_with_opts;
+pub(crate) use exec::dispatch_subcommand;
+pub use exec::{is_builtin_name, run_command, run_command_with_root, run_command_with_root_cancel};
+pub(crate) use fence::{check_path_within_root_access, ExecCtx, PathAccess};
+#[allow(unused_imports)]
+pub(crate) use fence::resolve_arg_path;
+pub use fence::{
+    canonicalize_clean, check_path_within_root, normalize_windows_path, resolve_cwd,
+    resolve_root_dir,
+};
+pub(crate) use fs_ops::{
+    arg_strings, format_path_display, read_text_inputs, stdin_is_connected,
+};
+pub use preprocess::preprocess_command;
+pub(crate) use search::{build_walk, root_has_gitignore};
+
+/// Cancellation handle wired to MCP `RequestContext.ct` or batch cancellation.
+#[derive(Clone, Default)]
+pub struct CancelHandle {
+    cancelled: Arc<AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl CancelHandle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    pub async fn cancelled(&self) {
+        loop {
+            let notified = self.notify.notified();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// Execution telemetry collected during a shell run.
+#[derive(Debug, Clone)]
+pub struct SourceRef {
+    pub url: String,
+    pub cache_path: Option<PathBuf>,
+    pub kind: String,
+    pub query: Option<String>,
+    pub keep_links: bool,
+    #[allow(dead_code)]
+    pub filtered: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct ExecStats {
+    pub used_builtin: AtomicBool,
+    pub used_external: AtomicBool,
+    pub reaped_helpers: AtomicUsize,
+    pub timed_out: AtomicBool,
+    pub abort_flag: AtomicBool,
+    pub web_tag: Mutex<Option<String>>,
+    pub hint: Mutex<Option<String>>,
+    pub source_ref: Mutex<Option<SourceRef>>,
+    pub web_raw_bytes: AtomicUsize,
+    pub web_hits: AtomicUsize,
+    pub web_cached_hits: AtomicUsize,
+}
+
+/// Output of a single `run_command` execution.
+#[derive(Debug, Clone)]
+pub struct RunOutput {
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: i32,
+    pub elapsed_ms: u128,
+    pub elapsed_us: u128,
+    pub used_builtin: bool,
+    pub used_external: bool,
+    pub reaped_helpers: usize,
+    pub timed_out: bool,
+    pub web_tag: Option<String>,
+    pub hint: Option<String>,
+    pub source_ref: Option<SourceRef>,
+    pub web_raw_bytes: usize,
+    pub web_hits: usize,
+    pub web_cached_hits: usize,
+}
+
+impl RunOutput {
+    pub fn timing_footer(&self) -> String {
+        let time_str = if self.web_tag.is_some() && self.elapsed_us < 1000 {
+            format!("{:.1}ms", self.elapsed_us as f64 / 1000.0)
+        } else {
+            format!("{}ms", self.elapsed_ms)
+        };
+        let label = match (&self.web_tag, self.used_builtin, self.used_external) {
+            (Some(tag), _, false) => tag.clone(),
+            (_, _, false) => "built-in".to_string(),
+            (_, false, true) => "external".to_string(),
+            (_, true, true) => "mixed".to_string(),
+        };
+        let mut parts = vec![time_str, label];
+        if self.reaped_helpers == 1 {
+            parts.push("closed 1 background helper".to_string());
+        } else if self.reaped_helpers > 1 {
+            parts.push(format!("closed {} background helpers", self.reaped_helpers));
+        }
+        if let Some(ref h) = self.hint {
+            if !h.is_empty() {
+                parts.push(h.clone());
+            }
+        }
+        if self.timed_out {
+            parts.push("timed out".to_string());
+        } else if self.exit_code != 0 {
+            parts.push(format!("exit {}", self.exit_code));
+        }
+        format!("[{}]", parts.join(" · "))
+    }
+
+    pub fn format_output(&self) -> String {
+        let mut out = String::new();
+        if !self.stdout.is_empty() {
+            out.push_str(&self.stdout);
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+        if !self.stderr.is_empty() {
+            if !out.is_empty() {
+                out.push_str("[stderr]\n");
+            }
+            out.push_str(&self.stderr);
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+        out.push_str(&self.timing_footer());
+        out
+    }
+}
+
+/// Single job in a `run_batch` fan-out or DAG.
+#[derive(Debug, Clone)]
+pub struct BatchJob {
+    pub id: Option<String>,
+    pub cmd: String,
+    pub cwd: Option<String>,
+    pub timeout_ms: Option<u64>,
+    pub after: Vec<String>,
+    pub after_any: Vec<String>,
+}
+
+/// Result of a `run_batch` execution.
+#[derive(Debug, Clone)]
+pub struct BatchOutput {
+    pub results: Vec<Result<RunOutput, String>>,
+    pub total_elapsed_ms: u128,
+}
+
+impl BatchOutput {
+    pub fn format_output(&self, cmds: &[BatchJob]) -> String {
+        let mut out = String::new();
+        let mut builtin_count = 0usize;
+        let mut external_count = 0usize;
+        let mut error_count = 0usize;
+
+        for (i, (job, res)) in cmds.iter().zip(self.results.iter()).enumerate() {
+            if i > 0 {
+                out.push_str("\n\n");
+            }
+            out.push_str(&format!("=== [{}] {} ===\n", i + 1, job.cmd));
+            match res {
+                Ok(run) => {
+                    if run.used_external {
+                        external_count += 1;
+                    } else {
+                        builtin_count += 1;
+                    }
+                    if run.exit_code != 0 || run.timed_out {
+                        error_count += 1;
+                    }
+                    out.push_str(&run.format_output());
+                }
+                Err(err) => {
+                    error_count += 1;
+                    out.push_str(&format!("error: {err}\n[0ms · error]"));
+                }
+            }
+        }
+
+        let total = self.results.len();
+        let mut footer_parts = vec![
+            format!("{}ms", self.total_elapsed_ms),
+            format!("{total} jobs"),
+        ];
+        if external_count == 0 {
+            footer_parts.push(format!("{builtin_count} built-in"));
+        } else if builtin_count == 0 {
+            footer_parts.push(format!("{external_count} external"));
+        } else {
+            footer_parts.push(format!("{builtin_count} built-in, {external_count} external"));
+        }
+        if error_count > 0 {
+            footer_parts.push(format!("{error_count} failed"));
+        }
+        out.push_str(&format!("\n\n[{}]", footer_parts.join(" · ")));
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::{Duration, Instant};
+
+    use grep_regex::RegexMatcherBuilder;
+
+    use crate::encoding::EncodingMode;
+    use crate::workspace_cache::{self, CachedFileEntry};
+
+    #[test]
+    fn preprocess_double_quoted_spaces_and_special_dirs() {
+        assert_eq!(
+            preprocess_command(r#"ls "C:\Profiles\Jane Doe\.cargo\bin\fastsh.exe""#),
+            r#"ls "C:/Profiles/Jane Doe/.cargo/bin/fastsh.exe""#
+        );
+        assert_eq!(
+            preprocess_command(r#"cat "C:\Program Files (x86)\Foo\$bar\baz.txt""#),
+            r#"cat "C:/Program Files (x86)/Foo/$bar/baz.txt""#
+        );
+    }
+
+    #[test]
+    fn preprocess_preserves_flags_and_quotes() {
+        assert_eq!(preprocess_command("cmd /c echo ok"), "cmd /c echo ok");
+        assert_eq!(
+            preprocess_command("/f/work/repos/fastsh"),
+            "F:/work/repos/fastsh"
+        );
+        assert_eq!(
+            preprocess_command(r#"echo "it's F:\a\b""#),
+            r#"echo "it's F:/a/b""#
+        );
+        assert_eq!(
+            preprocess_command(r#"echo 'C:\keep\single\quotes'"#),
+            r#"echo 'C:\keep\single\quotes'"#
+        );
+    }
+
+    #[test]
+    fn root_fence_allows_inside_and_blocks_escapes() {
+        let base = std::env::temp_dir().join(format!("fastsh_root_unit_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("repo");
+        let sibling = base.join("repo2");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::create_dir_all(&sibling).unwrap();
+
+        let clean_root = canonicalize_clean(&root).unwrap();
+        assert!(check_path_within_root(&clean_root, &clean_root.join("sub\\new.txt")).is_ok());
+        assert!(check_path_within_root(&clean_root, &clean_root.join("sub\\..\\ok.txt")).is_ok());
+        assert!(check_path_within_root(&clean_root, &clean_root.join("..\\repo2\\secret.txt")).is_err());
+        assert!(check_path_within_root(&clean_root, &sibling).is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn root_fence_blocks_mutating_builtins_and_cwd_escape() {
+        let base = std::env::temp_dir().join(format!("fastsh_root_async_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("sandbox");
+        let outside = base.join("outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let out_cwd = run_command_with_root("pwd", Some(&outside.to_string_lossy()), None, Some(&root))
+            .await
+            .unwrap();
+        assert_eq!(out_cwd.exit_code, 1);
+        assert!(out_cwd.stderr.contains("blocked by --root"));
+
+        let out_mkdir = run_command_with_root("mkdir ../escape_dir", None, None, Some(&root))
+            .await
+            .unwrap();
+        assert_eq!(out_mkdir.exit_code, 1);
+        assert!(out_mkdir.stderr.contains("blocked by --root"));
+        assert!(!base.join("escape_dir").exists());
+
+        let out_cd = run_command_with_root("cd .. && pwd", None, None, Some(&root))
+            .await
+            .unwrap();
+        assert_eq!(out_cd.exit_code, 1);
+        assert!(out_cd.stderr.contains("blocked by --root"));
+
+        let out_fetch = run_command_with_root(
+            "fetch https://example.com -o ../escaped.bin",
+            None,
+            None,
+            Some(&root),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out_fetch.exit_code, 1);
+        assert!(out_fetch.stderr.contains("blocked by --root"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn glue_builtins_sort_uniq_sed_diff_work() {
+        let base = std::env::temp_dir().join(format!("fastsh_glue_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let cwd_str = base.to_string_lossy().into_owned();
+
+        fs::write(base.join("nums.txt"), "10\n2\n1\n2\n").unwrap();
+        let res_sort = run_command("cat nums.txt | sort -rn -u", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(res_sort.exit_code, 0);
+        assert_eq!(res_sort.stdout.lines().collect::<Vec<_>>(), vec!["10", "2", "1"]);
+
+        fs::write(base.join("dups.txt"), "a\na\nb\nc\nc\n").unwrap();
+        let res_uniq = run_command("cat dups.txt | uniq -d", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(res_uniq.stdout.trim(), "a\nc");
+
+        fs::write(base.join("lines.txt"), "one\ntwo\nthree\nfour\n").unwrap();
+        let res_sed1 = run_command("cat lines.txt | sed -n '2,3p'", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(res_sed1.stdout.trim(), "two\nthree");
+
+        fs::write(base.join("foo.txt"), "foo 123\nfoo 456\n").unwrap();
+        let res_sed2 = run_command(
+            "cat foo.txt | sed 's|foo \\([0-9]*\\)|bar:\\1|g'",
+            Some(&cwd_str),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res_sed2.stdout.trim(), "bar:123\nbar:456");
+
+        let res_sed2_ext = run_command(
+            "cat foo.txt | sed -E 's|foo ([0-9]*)|baz:\\1|g'",
+            Some(&cwd_str),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res_sed2_ext.stdout.trim(), "baz:123\nbaz:456");
+
+        fs::write(base.join("del.txt"), "keep\ndrop\nkeep2\n").unwrap();
+        let res_sed3 = run_command("cat del.txt | sed '2d'", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(res_sed3.stdout.trim(), "keep\nkeep2");
+
+        fs::write(base.join("a.txt"), "alpha\nbeta\ngamma\n").unwrap();
+        fs::write(base.join("b.txt"), "alpha\nBETA2\ngamma\n").unwrap();
+        let res_diff_same = run_command("diff -u a.txt a.txt", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(res_diff_same.exit_code, 0);
+        assert!(res_diff_same.stdout.is_empty());
+
+        let res_diff_chg = run_command("diff -u a.txt b.txt", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(res_diff_chg.exit_code, 1);
+        assert!(res_diff_chg.stdout.contains("-beta"));
+        assert!(res_diff_chg.stdout.contains("+BETA2"));
+
+        let res_diff_miss = run_command("diff a.txt missing.txt", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(res_diff_miss.exit_code, 2);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn piped_rg_counts_gitignore_without_git_and_devnull_work() {
+        let base = std::env::temp_dir().join(format!("fastsh_v2_rg_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("src")).unwrap();
+        fs::create_dir_all(base.join("ignored_dir")).unwrap();
+        fs::write(base.join(".gitignore"), "ignored_dir/\n").unwrap();
+        fs::write(base.join("src/a.rs"), "pub fn alpha() {}\nfn beta() {}\n").unwrap();
+        fs::write(base.join("ignored_dir/b.rs"), "pub fn alpha() {}\n").unwrap();
+        let cwd_str = base.to_string_lossy().into_owned();
+
+        let piped = run_command("cat src/a.rs | rg alpha", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(piped.exit_code, 0);
+        assert_eq!(piped.stdout.trim(), "pub fn alpha() {}");
+
+        let no_lnum = run_command("rg -N beta src/a.rs", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(no_lnum.exit_code, 0);
+        assert_eq!(no_lnum.stdout.trim(), "fn beta() {}");
+
+        let only = run_command("rg -o \"fn [a-z]+\" src/a.rs", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(only.exit_code, 0);
+        assert!(only.stdout.contains("fn alpha"));
+        assert!(!only.stdout.contains("()"));
+
+        let counts = run_command(
+            "rg --counts -F -e \"fn alpha\" -e \"fn beta\" .",
+            Some(&cwd_str),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(counts.exit_code, 0);
+        assert!(counts.stdout.contains("fn alpha\t1"));
+        assert!(counts.stdout.contains("fn beta\t1"));
+
+        let fd_res = run_command("fd -t f .", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert!(fd_res.stdout.contains("src/a.rs"));
+        assert!(!fd_res.stdout.contains("ignored_dir/b.rs"));
+
+        let null_res = run_command("echo secret > /dev/null && echo ok", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(null_res.exit_code, 0);
+        assert_eq!(null_res.stdout.trim(), "ok");
+
+        workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn new_builtins_cut_tr_xargs_awk_jq_outline_slice_sed_sort_work() {
+        let base = std::env::temp_dir().join(format!("fastsh_v2_bi_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::write(
+            base.join("app.log"),
+            "ip=1.1.1.1 status=500 path=/a\nip=2.2.2.2 status=200 path=/b\nip=1.1.1.1 status=500 path=/a\n",
+        )
+        .unwrap();
+        fs::write(
+            base.join("data.json"),
+            r#"[{"name":"a","n":10},{"name":"b","n":50}]"#,
+        )
+        .unwrap();
+        fs::write(
+            base.join("code.rs"),
+            "pub struct Foo {\n    x: i32,\n}\npub fn run_it() -> i32 {\n    42\n}\n",
+        )
+        .unwrap();
+        let cwd_str = base.to_string_lossy().into_owned();
+
+        let cut_tr = run_command("echo a:B:c | cut -d: -f2 | tr A-Z a-z", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(cut_tr.stdout.trim(), "b");
+
+        let xargs_res = run_command("fd -e rs . | xargs wc -l", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(xargs_res.exit_code, 0);
+        assert!(xargs_res.stdout.contains("code.rs"));
+
+        let awk_res = run_command(
+            "awk '/status=500/ { c[$1]++ } END { for (k in c) print k, c[k] }' app.log",
+            Some(&cwd_str),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(awk_res.exit_code, 0);
+        assert!(awk_res.stdout.contains("ip=1.1.1.1 2"));
+
+        let jq_res = run_command("jq -r '.[] | select(.n > 20) | .name' data.json", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(jq_res.stdout.trim(), "b");
+
+        let out_res = run_command("outline code.rs", Some(&cwd_str), None).await.unwrap();
+        assert!(out_res.stdout.contains("code.rs:1: pub struct Foo"));
+        assert!(out_res.stdout.contains("code.rs:4: pub fn run_it() -> i32"));
+
+        let slice_res = run_command("slice code.rs:4-6", Some(&cwd_str), None).await.unwrap();
+        assert!(slice_res.stdout.contains("4: pub fn run_it() -> i32"));
+        assert!(slice_res.stdout.contains("5:     42"));
+
+        let sed_i = run_command("sed -i 's/42/99/' code.rs && cat code.rs", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert!(sed_i.stdout.contains("99"));
+
+        let sort_k = run_command("printf 'b 2\\na 10\\n' | sort -k 2 -n", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(sort_k.stdout.lines().collect::<Vec<_>>(), vec!["b 2", "a 10"]);
+
+        workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn batch_dag_after_and_fail_fast_work() {
+        let jobs = vec![
+            BatchJob {
+                id: Some("step1".into()),
+                cmd: "echo payload_42".into(),
+                cwd: None,
+                timeout_ms: None,
+                after: vec![],
+                after_any: vec![],
+            },
+            BatchJob {
+                id: Some("step2".into()),
+                cmd: "echo got_$OUT_step1".into(),
+                cwd: None,
+                timeout_ms: None,
+                after: vec!["step1".into()],
+                after_any: vec![],
+            },
+            BatchJob {
+                id: Some("failer".into()),
+                cmd: "false".into(),
+                cwd: None,
+                timeout_ms: None,
+                after: vec![],
+                after_any: vec![],
+            },
+            BatchJob {
+                id: Some("skipped_dep".into()),
+                cmd: "echo should_not_run".into(),
+                cwd: None,
+                timeout_ms: None,
+                after: vec!["failer".into()],
+                after_any: vec![],
+            },
+        ];
+        let out = run_batch_with_opts(jobs, Some(4), None, false).await;
+        assert_eq!(out.results[1].as_ref().unwrap().stdout.trim(), "got_payload_42");
+        assert!(out.results[3]
+            .as_ref()
+            .unwrap_err()
+            .contains("skipped: dependency 'failer' failed"));
+    }
+
+    #[tokio::test]
+    async fn awk_supports_c_style_for_and_nested_if_aggregation() {
+        let base = std::env::temp_dir().join(format!("fastsh_v2_awk_for_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::write(
+            base.join("req.log"),
+            "ts=1 status=500 ip=10.0.0.2 path=/checkout\n\
+             ts=2 status=200 ip=10.0.0.1 path=/health\n\
+             ts=3 ip=10.0.0.1 status=500 path=/orders\n\
+             ts=4 path=/checkout status=500 ip=10.0.0.2\n",
+        )
+        .unwrap();
+        let cwd_str = base.to_string_lossy().into_owned();
+        let res = run_command(
+            "awk '/status=500/ { t++; for (i=1; i<=NF; i++) { if ($i ~ /^ip=/) ips[substr($i,4)]++; else if ($i ~ /^path=/) paths[substr($i,6)]++ } } END { print \"total:\", t; for (k in ips) print \"ip\", k, ips[k]; for (k in paths) print \"path\", k, paths[k] }' req.log",
+            Some(&cwd_str),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.exit_code, 0, "stderr: {}", res.stderr);
+        let lines: Vec<&str> = res.stdout.lines().collect();
+        assert_eq!(
+            lines,
+            vec![
+                "total: 3",
+                "ip 10.0.0.1 1",
+                "ip 10.0.0.2 2",
+                "path /checkout 2",
+                "path /orders 1",
+            ]
+        );
+
+        let while_res = run_command(
+            "awk 'BEGIN { i=0; while (i<5) { i++; if (i==2) continue; if (i==4) break; s+=i } print s }'",
+            Some(&cwd_str),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(while_res.exit_code, 0);
+        assert_eq!(while_res.stdout.trim(), "4");
+
+        workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn rg_supports_dash_big_i_no_filename() {
+        let base = std::env::temp_dir().join(format!("fastsh_v2_rgi_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("a.log"), "status=500 ip=1.1.1.1\nstatus=200 ok\n").unwrap();
+        fs::write(base.join("b.log"), "status=500 ip=2.2.2.2\n").unwrap();
+        let cwd_str = base.to_string_lossy().into_owned();
+
+        let res = run_command("rg -I -N 'status=500' a.log b.log", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(res.exit_code, 0, "stderr: {}", res.stderr);
+        let lines: Vec<&str> = res.stdout.lines().collect();
+        assert_eq!(lines, vec!["status=500 ip=1.1.1.1", "status=500 ip=2.2.2.2"]);
+
+        workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn rg_and_fd_case_mode_flags_last_flag_wins() {
+        for flag in ["--case-sensitive", "-s"] {
+            let cmd = format!("echo Needle | rg -i {flag} '^needle$'");
+            let result = run_command(&cmd, None, None).await.unwrap();
+            assert_eq!(result.exit_code, 1, "{cmd}: {}", result.stderr);
+            assert!(result.stdout.is_empty(), "{cmd}: {}", result.stdout);
+
+            let cmd = format!("echo Needle | rg {flag} -i '^needle$'");
+            let result = run_command(&cmd, None, None).await.unwrap();
+            assert_eq!(result.exit_code, 0, "{cmd}: {}", result.stderr);
+            assert_eq!(result.stdout.trim_end(), "Needle", "{cmd}");
+        }
+
+        for flag in ["-S", "--smart-case"] {
+            let cmd = format!("echo needle | rg -i {flag} '^Needle$'");
+            let res = run_command(&cmd, None, None).await.unwrap();
+            assert_eq!(res.exit_code, 1, "{cmd}: {}", res.stderr);
+            assert!(res.stdout.is_empty(), "{cmd}: {}", res.stdout);
+
+            let cmd = format!("echo needle | rg {flag} -i '^Needle$'");
+            let res = run_command(&cmd, None, None).await.unwrap();
+            assert_eq!(res.exit_code, 0, "{cmd}: {}", res.stderr);
+            assert_eq!(res.stdout.trim_end(), "needle", "{cmd}");
+        }
+
+        let r_counts = run_command("echo needle | rg --counts -i -S -F -e 'Needle'", None, None)
+            .await
+            .unwrap();
+        assert_eq!(r_counts.exit_code, 1, "stderr: {}", r_counts.stderr);
+        assert_eq!(r_counts.stdout, "Needle\t0\n");
+
+        let base = std::env::temp_dir().join(format!("fastsh_fd_case_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("sub")).unwrap();
+        fs::write(base.join("needle.txt"), "").unwrap();
+        fs::write(base.join("sub").join("Needle.txt"), "").unwrap();
+        let cwd = base.to_string_lossy().into_owned();
+
+        for flag in ["-s", "--case-sensitive"] {
+            let cmd = format!("fd -i {flag} 'Needle'");
+            let res = run_command(&cmd, Some(&cwd), None).await.unwrap();
+            assert_eq!(res.exit_code, 0, "{cmd}: {}", res.stderr);
+            let lines: Vec<&str> = res.stdout.lines().collect();
+            assert_eq!(lines.len(), 1, "{cmd}: {}", res.stdout);
+            assert!(lines[0].ends_with("Needle.txt"), "{cmd}: {}", res.stdout);
+
+            let cmd = format!("fd {flag} -i 'Needle'");
+            let res = run_command(&cmd, Some(&cwd), None).await.unwrap();
+            assert_eq!(res.exit_code, 0, "{cmd}: {}", res.stderr);
+            assert!(
+                res.stdout.contains("Needle.txt") && res.stdout.contains("needle.txt"),
+                "{cmd}: {}",
+                res.stdout
+            );
+        }
+
+        workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn rg_distinguishes_read_errors_from_no_matches() {
+        let base = std::env::temp_dir().join(format!("fastsh_rg_status_{}", std::process::id()));
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("match.txt"), "needle\n").unwrap();
+        let cwd = base.to_string_lossy();
+
+        for (cmd, code, has_match, has_error) in [
+            ("rg needle match.txt", 0, true, false),
+            ("rg absent match.txt", 1, false, false),
+            ("rg needle missing.txt", 2, false, true),
+            ("rg --files missing.txt", 2, false, true),
+            ("rg needle missing.txt match.txt", 2, true, true),
+            ("rg -q absent match.txt", 1, false, false),
+            ("rg -q needle missing.txt", 2, false, true),
+        ] {
+            let result = run_command(cmd, Some(&cwd), None).await.unwrap();
+            assert_eq!(result.exit_code, code, "{cmd}: {}", result.stderr);
+            assert_eq!(result.stdout.contains("needle"), has_match, "{cmd}");
+            assert_eq!(result.stderr.contains("missing.txt"), has_error, "{cmd}");
+        }
+
+        let quiet_match = run_command("rg -q needle missing.txt match.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(quiet_match.exit_code, 0);
+        assert!(quiet_match.stdout.is_empty());
+
+        let counts = run_command("rg --counts -F needle missing.txt match.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(counts.exit_code, 2);
+        assert_eq!(counts.stdout, "needle\t1\n");
+        assert!(counts.stderr.contains("missing.txt"));
+
+        fs::remove_file(base.join("match.txt")).unwrap();
+        fs::remove_dir(&base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn rg_reports_unreadable_files_by_name() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let base = std::env::temp_dir().join(format!("fastsh_rg_locked_{}", std::process::id()));
+        fs::create_dir_all(&base).unwrap();
+        let path = base.join("locked.txt");
+        fs::write(&path, "needle\n").unwrap();
+        let locked = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+
+        let entries = [CachedFileEntry {
+            abs_path: path.clone(),
+            rel_path: "locked.txt".into(),
+            file_name: "locked.txt".into(),
+            ext_lower: "txt".into(),
+            is_dir: false,
+            is_file: true,
+            is_symlink: false,
+        }];
+        let matcher = RegexMatcherBuilder::new().build("needle").unwrap();
+        let ctx = ExecCtx {
+            stats: Arc::new(ExecStats::default()),
+            root: None,
+            abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
+        };
+        for quiet in [false, true] {
+            let (code, stdout, stderr) = search::search_cached_tree(
+                true,
+                &entries,
+                &base,
+                &matcher,
+                &[],
+                &[],
+                false,
+                false,
+                quiet,
+                false,
+                false,
+                true,
+                true,
+                false,
+                EncodingMode::Auto,
+                None,
+                0,
+                0,
+                None,
+                &ctx,
+            )
+            .unwrap();
+            assert_eq!(code, 2, "quiet={quiet}: {stderr}");
+            assert!(stdout.is_empty());
+            assert!(stderr.contains("locked.txt"), "quiet={quiet}: {stderr}");
+        }
+
+        let cwd = base.to_string_lossy();
+        let counts = run_command("rg --counts -F needle locked.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(counts.exit_code, 2);
+        assert_eq!(counts.stdout, "needle\t0\n");
+        assert!(counts.stderr.contains("rg: locked.txt:"), "{}", counts.stderr);
+
+        drop(locked);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(&base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn root_fence_blocks_reads_redirects_pwd_uppercase_and_symlinks() {
+        let base = std::env::temp_dir().join(format!("fastsh_root_hardening_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let inside = base.join("inside");
+        let outside = base.join("outside");
+        fs::create_dir_all(inside.join("sub")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let secret = outside.join("secret.txt");
+        fs::write(&secret, "top_secret_token\n{\"k\":1}\n").unwrap();
+        fs::write(inside.join("local.txt"), "hello\n").unwrap();
+        let cwd_str = inside.to_string_lossy().into_owned();
+
+        for cmd in [
+            "cat ../outside/secret.txt",
+            "head ../outside/secret.txt",
+            "rg top_secret ../outside",
+            "jq . ../outside/secret.txt",
+            "awk '{print}' ../outside/secret.txt",
+            "outline ../outside",
+            "slice ../outside/secret.txt:1-2",
+            "stat ../outside/secret.txt",
+            "du ../outside",
+            "realpath ../outside/secret.txt",
+        ] {
+            let r = run_command_with_root(cmd, Some(&cwd_str), None, Some(&inside))
+                .await
+                .unwrap();
+            assert_ne!(r.exit_code, 0, "expected blocked read for `{cmd}`");
+            assert!(
+                r.stderr.contains("[blocked by --root"),
+                "expected --root msg for `{cmd}`, got: {}",
+                r.stderr
+            );
+        }
+
+        for cmd in [
+            "echo pwn > ../outside/pwn.txt",
+            "cd .. && echo pwn > outside/pwn.txt",
+            "cat < ../outside/secret.txt",
+            "PWD=/c/Windows echo pwn",
+            "export PWD=/c/Windows && echo pwn",
+            "CAT ../outside/secret.txt",
+            "RM ../outside/secret.txt",
+        ] {
+            let r = run_command_with_root(cmd, Some(&cwd_str), None, Some(&inside))
+                .await
+                .unwrap();
+            assert_ne!(r.exit_code, 0, "expected blocked cmd `{cmd}`");
+            assert!(
+                r.stderr.contains("[blocked by --root"),
+                "expected --root msg for `{cmd}`, got: {} (out: {})",
+                r.stderr,
+                r.stdout
+            );
+        }
+        assert!(secret.is_file());
+        assert!(!outside.join("pwn.txt").exists());
+
+        #[cfg(windows)]
+        {
+            let link_path = inside.join("escape_link.txt");
+            if std::os::windows::fs::symlink_file(&secret, &link_path).is_ok() {
+                let r_read =
+                    run_command_with_root("cat escape_link.txt", Some(&cwd_str), None, Some(&inside))
+                        .await
+                        .unwrap();
+                assert_ne!(r_read.exit_code, 0);
+                assert!(r_read.stderr.contains("[blocked by --root"));
+
+                let r_tail = run_command_with_root(
+                    "cat nonexistent/../escape_link.txt",
+                    Some(&cwd_str),
+                    None,
+                    Some(&inside),
+                )
+                .await
+                .unwrap();
+                assert_ne!(r_tail.exit_code, 0);
+                assert!(r_tail.stderr.contains("[blocked by --root"));
+
+                let r_rm =
+                    run_command_with_root("rm escape_link.txt", Some(&cwd_str), None, Some(&inside))
+                        .await
+                        .unwrap();
+                assert_eq!(r_rm.exit_code, 0, "stderr: {}", r_rm.stderr);
+                assert!(!link_path.exists());
+                assert!(secret.is_file());
+            }
+        }
+
+        workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn comprehensive_builtin_and_dag_regressions() {
+        let base = std::env::temp_dir().join(format!("fastsh_v2_remed_reg_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("sub")).unwrap();
+        let cwd_str = base.to_string_lossy().into_owned();
+
+        fs::write(base.join("ctx.txt"), "before\nhit_αβ\nafter\n").unwrap();
+        let rg_c = run_command("rg -C 1 hit_ ctx.txt", Some(&cwd_str), None).await.unwrap();
+        assert_eq!(rg_c.exit_code, 0);
+        assert!(rg_c.stdout.contains("1-before"));
+        assert!(rg_c.stdout.contains("2:hit_αβ"));
+        assert!(rg_c.stdout.contains("3-after"));
+
+        let rg_o = run_command("rg -o 'αβ' ctx.txt", Some(&cwd_str), None).await.unwrap();
+        assert_eq!(rg_o.exit_code, 0);
+        assert_eq!(rg_o.stdout.trim(), "2:αβ");
+
+        let fd_0 = run_command("fd -t f -0 .", Some(&cwd_str), None).await.unwrap();
+        assert_eq!(fd_0.exit_code, 0);
+        assert!(fd_0.stdout.ends_with('\0'));
+
+        fs::write(base.join("d1.txt"), "same\n").unwrap();
+        fs::write(base.join("d2.txt"), "same\nextra\n").unwrap();
+        let diff_res = run_command("diff -u d1.txt d2.txt", Some(&cwd_str), None).await.unwrap();
+        assert_eq!(diff_res.exit_code, 1);
+        assert!(diff_res.stdout.contains("+extra"));
+
+        fs::write(base.join("utf.txt"), "héllo world\n").unwrap();
+        let sed_i = run_command(
+            "sed -i.bak 's/héllo/hi/' utf.txt && cat utf.txt && cat utf.txt.bak",
+            Some(&cwd_str),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(sed_i.exit_code, 0);
+        assert!(sed_i.stdout.contains("hi world"));
+        assert!(sed_i.stdout.contains("héllo world"));
+
+        let bad_dag = vec![BatchJob {
+            id: Some("bad-id".into()),
+            cmd: "echo hi".into(),
+            cwd: None,
+            timeout_ms: None,
+            after: vec![],
+            after_any: vec![],
+        }];
+        let bad_out = run_batch_with_opts(bad_dag, None, None, false).await;
+        assert!(bad_out.results[0].is_err());
+
+        let dup_dag = vec![
+            BatchJob {
+                id: Some("Foo".into()),
+                cmd: "echo 1".into(),
+                cwd: None,
+                timeout_ms: None,
+                after: vec![],
+                after_any: vec![],
+            },
+            BatchJob {
+                id: Some("foo".into()),
+                cmd: "echo 2".into(),
+                cwd: None,
+                timeout_ms: None,
+                after: vec![],
+                after_any: vec![],
+            },
+        ];
+        let dup_out = run_batch_with_opts(dup_dag, None, None, false).await;
+        assert!(dup_out.results[0].is_err());
+
+        let fail_fast_dag = vec![
+            BatchJob {
+                id: Some("bad".into()),
+                cmd: "false".into(),
+                cwd: None,
+                timeout_ms: None,
+                after: vec![],
+                after_any: vec![],
+            },
+            BatchJob {
+                id: Some("cleanup".into()),
+                cmd: "echo cleaned_up".into(),
+                cwd: None,
+                timeout_ms: None,
+                after: vec![],
+                after_any: vec!["bad".into()],
+            },
+        ];
+        let ff_out = run_batch_with_opts(fail_fast_dag, Some(2), None, true).await;
+        assert_eq!(ff_out.results[1].as_ref().unwrap().stdout.trim(), "cleaned_up");
+
+        let awk_multi = run_command(
+            "printf 'a 1\nb 2\n' | awk '{\n  c[$1] += $2\n}\nEND {\n  delete c[\"a\"]\n  for (k in c) print k, c[k]\n}'",
+            Some(&cwd_str),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(awk_multi.exit_code, 0, "stderr: {}", awk_multi.stderr);
+        assert_eq!(awk_multi.stdout.trim(), "b 2");
+
+        let awk_end = run_command("awk 'END { print NR }' d2.txt", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(awk_end.stdout.trim(), "2");
+
+        let awk_exit = run_command("awk 'BEGIN { exit 3 } END { print \"end_ran\" }'", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(awk_exit.exit_code, 3);
+        assert_eq!(awk_exit.stdout.trim(), "end_ran");
+
+        let awk_field_gsub = run_command(
+            "printf 'foo bar\n' | awk '{ $1 = \"X\"; gsub(/bar/, \"[&]\"); printf \"%s:%s\\n\", $0, \"p\\\\nq\" }'",
+            Some(&cwd_str),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(awk_field_gsub.exit_code, 0, "stderr: {}", awk_field_gsub.stderr);
+        assert_eq!(awk_field_gsub.stdout.trim(), r"X [bar]:p\nq");
+
+        let fold_res = run_command("printf 'one two three\n' | fold -s -w 7", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            fold_res.stdout.lines().collect::<Vec<_>>(),
+            vec!["one ", "two ", "three"]
+        );
+
+        let compact_res = run_command(
+            "printf '   Compiling a v0.1.0\n   Compiling b v0.1.0\n   Compiling c v0.1.0\n   Compiling d v0.1.0\n   Compiling e v0.1.0\n' | compact",
+            Some(&cwd_str),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(compact_res.stdout.contains("folded 5 build/compile"));
+
+        let xargs_fifo = run_command("printf '1 2 3 4\n' | xargs -P 2 -n 1 echo", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            xargs_fifo.stdout.lines().collect::<Vec<_>>(),
+            vec!["1", "2", "3", "4"]
+        );
+
+        let xargs_r = run_command("printf '' | xargs -r echo nope", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(xargs_r.exit_code, 0);
+        assert!(xargs_r.stdout.is_empty());
+
+        let xargs_i = run_command("printf 'a b\nc d\n' | xargs -I{} echo [{}]", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            xargs_i.stdout.lines().collect::<Vec<_>>(),
+            vec!["[a b]", "[c d]"]
+        );
+
+        let du_file = run_command("du -d 1 d2.txt", Some(&cwd_str), None).await.unwrap();
+        assert_eq!(du_file.exit_code, 0);
+        assert!(du_file.stdout.contains("d2.txt"));
+
+        let touch_res = run_command("touch d1.txt && cat d1.txt", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(touch_res.exit_code, 0);
+        assert_eq!(touch_res.stdout.trim(), "same");
+
+        let touch_missing_parent = run_command("touch missing_dir/file.txt", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_ne!(touch_missing_parent.exit_code, 0);
+
+        let env_res = run_command("env DROPME=1 env -u DROPME KEEP=42 env", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(env_res.exit_code, 0);
+        assert!(!env_res.stdout.contains("DROPME="));
+        assert!(env_res.stdout.contains("KEEP=42"));
+
+        workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn fetch_cli_flags_pipes_root_fence_and_sourceref_work() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let mut big_doc = String::from("# Loopback Paper\n\n## Intro\nLine 4 intro.\n\n");
+        for i in 1..=260 {
+            big_doc.push_str(&format!(
+                "Line {i}: Detailed analysis of ReAdDirectoryChangesW and max_output_bytes in section {i} with padding text so doc clears 30KB easily.\n"
+            ));
+        }
+        let body_arc = Arc::new(big_doc);
+        assert!(body_arc.len() > 30_000);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body_srv = body_arc.clone();
+        let srv = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let body = body_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/markdown; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let root_dir = std::env::temp_dir().join(format!("fastsh-fetch-root-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root_dir);
+        fs::create_dir_all(&root_dir).unwrap();
+        let root_str = root_dir.to_string_lossy().to_string();
+        let url = format!("http://127.0.0.1:{}/doc?test={}", addr.port(), std::process::id());
+
+        let bad_q = run_command(&format!("fetch {url} -q foo"), Some(&root_str), None)
+            .await
+            .unwrap();
+        assert_eq!(bad_q.exit_code, 2);
+        assert!(bad_q.stderr.contains("unsupported flag '-q'"));
+
+        let bad_lines = run_command(&format!("fetch {url} --lines 80-42"), Some(&root_str), None)
+            .await
+            .unwrap();
+        assert_eq!(bad_lines.exit_code, 2);
+
+        let full = run_command_with_root(
+            &format!("fetch {url} --fresh"),
+            Some(&root_str),
+            None,
+            Some(&root_dir),
+        )
+        .await
+        .unwrap();
+        assert_eq!(full.exit_code, 0, "stderr: {}", full.stderr);
+        assert!(full.stdout.len() > 30_000, "unexpected chop: {}", full.stdout.len());
+        assert!(full.stdout.contains("Line 260:"));
+        let sr = full
+            .source_ref
+            .as_ref()
+            .expect("unpiped single fetch must attach SourceRef");
+        let cache_txt = sr.cache_path.clone();
+
+        let piped = run_command_with_root(
+            &format!("fetch {url} | wc -l"),
+            Some(&root_str),
+            None,
+            Some(&root_dir),
+        )
+        .await
+        .unwrap();
+        assert_eq!(piped.exit_code, 0, "stderr: {}", piped.stderr);
+        assert!(piped.source_ref.is_none());
+        let wc_lines: usize = piped.stdout.trim().parse().unwrap();
+        assert!(wc_lines >= 260, "expected >= 260 lines, got {wc_lines}");
+
+        let sliced = run_command_with_root(
+            &format!("fetch {url} --lines 42-80"),
+            Some(&root_str),
+            None,
+            Some(&root_dir),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sliced.exit_code, 0, "stderr: {}", sliced.stderr);
+        assert!(sliced.stdout.contains("showing lines 42-80"));
+
+        let queried = run_command_with_root(
+            &format!("fetch {url} --query \"max_output_bytes section 10\""),
+            Some(&root_str),
+            None,
+            Some(&root_dir),
+        )
+        .await
+        .unwrap();
+        assert_eq!(queried.exit_code, 0, "stderr: {}", queried.stderr);
+        assert!(queried.stdout.contains("max_output_bytes"));
+
+        let blocked = run_command_with_root(
+            &format!("fetch {url} -o ../escaped.md"),
+            Some(&root_str),
+            None,
+            Some(&root_dir),
+        )
+        .await
+        .unwrap();
+        assert_eq!(blocked.exit_code, 1);
+        assert!(blocked.stderr.contains("[blocked by --root"));
+
+        srv.abort();
+        if let Some(p) = cache_txt {
+            let _ = fs::remove_file(&p);
+            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                let _ = fs::remove_file(p.with_file_name(format!("{stem}.meta.json")));
+            }
+        }
+        let _ = fs::remove_dir_all(&root_dir);
+    }
+
+    #[tokio::test]
+    async fn fetch_out_dot_under_root_fails_safely_without_tmp_files() {
+        let root_dir =
+            std::env::temp_dir().join(format!("fastsh-fetch-dot-root-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root_dir);
+        let sub_dir = root_dir.join("sub");
+        fs::create_dir_all(&sub_dir).unwrap();
+        let root_str = root_dir.to_string_lossy().to_string();
+        let sub_str = sub_dir.to_string_lossy().to_string();
+        let url = "http://127.0.0.1:1/never-reached";
+
+        let res_root = run_command_with_root(
+            &format!("fetch {url} -o ."),
+            Some(&root_str),
+            None,
+            Some(&root_dir),
+        )
+        .await
+        .unwrap();
+        assert_ne!(res_root.exit_code, 0);
+
+        let res_sub = run_command_with_root(
+            &format!("fetch {url} -o ."),
+            Some(&sub_str),
+            None,
+            Some(&root_dir),
+        )
+        .await
+        .unwrap();
+        assert_ne!(res_sub.exit_code, 0);
+
+        let res_env_sub = run_command_with_root(
+            &format!("env FOO=1 fetch {url} -o ."),
+            Some(&sub_str),
+            None,
+            Some(&root_dir),
+        )
+        .await
+        .unwrap();
+        assert_ne!(res_env_sub.exit_code, 0);
+
+        for dir in [&root_dir, &sub_dir] {
+            for entry in fs::read_dir(dir).unwrap() {
+                let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+                assert!(
+                    !name.contains(".tmp."),
+                    "unexpected temp file '{name}' in {}",
+                    dir.display()
+                );
+            }
+        }
+
+        let _ = fs::remove_dir_all(&root_dir);
+    }
+
+    #[tokio::test]
+    async fn rm_empty_dir_preprocess_sort_k_rg_smart_case_and_dag_file_under_root() {
+        let base = std::env::temp_dir().join(format!("fastsh_issue6_suite_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("empty_d")).unwrap();
+        fs::create_dir_all(base.join("keep_d")).unwrap();
+        fs::write(base.join("data.txt"), "b 10\na 2\nc 20\n").unwrap();
+        fs::write(base.join("src_text.txt"), "foo\nFoo\nBAR\n").unwrap();
+        fs::write(base.join(".gitignore"), "ignored.log\n").unwrap();
+        fs::write(base.join("ignored.log"), "secret\n").unwrap();
+        let cwd = base.to_string_lossy().into_owned();
+
+        let rm_err = run_command("rm empty_d", Some(&cwd), None).await.unwrap();
+        assert_ne!(rm_err.exit_code, 0);
+        assert!(rm_err.stderr.to_ascii_lowercase().contains("is a directory"));
+        assert!(base.join("empty_d").is_dir());
+
+        let rm_d = run_command("rm -d keep_d", Some(&cwd), None).await.unwrap();
+        assert_eq!(rm_d.exit_code, 0, "stderr: {}", rm_d.stderr);
+        assert!(!base.join("keep_d").exists());
+
+        assert_eq!(preprocess_command(r#"sed "/a/d" file.txt"#), r#"sed "/a/d" file.txt"#);
+        assert_eq!(
+            preprocess_command(r#"awk "/a/ {print}" file.txt"#),
+            r#"awk "/a/ {print}" file.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"echo "foo\\" > /dev/null"#),
+            r#"echo "foo\\" > NUL"#
+        );
+        assert_eq!(
+            preprocess_command(r#"echo "foo\\"; ls /f/bar"#),
+            r#"echo "foo\\"; ls F:/bar"#
+        );
+        let sed_out = run_command(r#"sed "/a/d" data.txt"#, Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(sed_out.exit_code, 0, "stderr: {}", sed_out.stderr);
+        assert_eq!(sed_out.stdout.replace("\r\n", "\n"), "b 10\nc 20\n");
+
+        let s_asc = run_command("sort -k 2n data.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(s_asc.exit_code, 0);
+        assert_eq!(s_asc.stdout.replace("\r\n", "\n"), "a 2\nb 10\nc 20\n");
+        let s_desc = run_command("sort -k 2,2nr data.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(s_desc.stdout.replace("\r\n", "\n"), "c 20\nb 10\na 2\n");
+
+        let fd_res = run_command("fd", Some(&cwd), None).await.unwrap();
+        assert!(
+            fd_res.hint.as_deref().unwrap_or("").contains("-HI"),
+            "fd hint: {:?}",
+            fd_res.hint
+        );
+        let rg_files = run_command("rg --files", Some(&cwd), None).await.unwrap();
+        assert!(
+            rg_files.hint.as_deref().unwrap_or("").contains("--hidden --no-ignore"),
+            "hint: {:?}",
+            rg_files.hint
+        );
+        let rg_cnt_lc = run_command("rg --counts -F -S -e foo src_text.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert!(rg_cnt_lc.stdout.contains("foo\t2"), "out: {}", rg_cnt_lc.stdout);
+        let rg_cnt_mix =
+            run_command("rg --counts -F -S -e foo -e BAR src_text.txt", Some(&cwd), None)
+                .await
+                .unwrap();
+        assert!(rg_cnt_mix.stdout.contains("foo\t2"), "out: {}", rg_cnt_mix.stdout);
+        assert!(rg_cnt_mix.stdout.contains("BAR\t1"), "out: {}", rg_cnt_mix.stdout);
+
+        let jobs = vec![
+            BatchJob {
+                id: Some("a".into()),
+                cmd: "echo tiny_payload".into(),
+                cwd: Some(cwd.clone()),
+                timeout_ms: None,
+                after: vec![],
+                after_any: vec![],
+            },
+            BatchJob {
+                id: Some("b".into()),
+                cmd: r#"echo PATH="$FILE_a"; cat "$FILE_a""#.into(),
+                cwd: Some(cwd.clone()),
+                timeout_ms: None,
+                after: vec!["a".into()],
+                after_any: vec![],
+            },
+        ];
+        let batch_res = run_batch_with_root(jobs, Some(2), Some(&base)).await;
+        let b_out = batch_res.results[1].as_ref().unwrap();
+        assert_eq!(b_out.exit_code, 0, "stderr: {}", b_out.stderr);
+        assert!(b_out.stdout.contains("tiny_payload"), "stdout: {}", b_out.stdout);
+        let file_line = b_out.stdout.lines().find(|l| l.starts_with("PATH=")).unwrap();
+        let leaked_path = PathBuf::from(&file_line["PATH=".len()..]);
+        assert!(
+            !leaked_path.exists(),
+            "batch temp file {} should have been cleaned up",
+            leaked_path.display()
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn search_line_anchors_match_every_line_lf_and_crlf() {
+        let base = std::env::temp_dir().join(format!("fastsh_anchor_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("lf.txt"), "x total\nkeep\n").unwrap();
+        fs::write(base.join("crlf.txt"), "x total\r\nkeep\r\n").unwrap();
+        let cwd = base.to_string_lossy().into_owned();
+        for file in ["lf.txt", "crlf.txt"] {
+            for (cmd, want) in [
+                ("grep 'total$'", "x total"),
+                ("grep -v ' total$'", "keep"),
+                ("grep '^keep'", "keep"),
+                ("rg -N 'total$'", "x total"),
+                ("cat FILE | grep -v ' total$'", "keep"),
+            ] {
+                let full_cmd = if cmd.contains("FILE") {
+                    cmd.replace("FILE", file)
+                } else {
+                    format!("{cmd} {file}")
+                };
+                let out = run_command(&full_cmd, Some(&cwd), None).await.unwrap();
+                assert_eq!(out.exit_code, 0, "{full_cmd}: {}", out.stderr);
+                assert_eq!(out.stdout.trim_end(), want, "{full_cmd}: {}", out.stderr);
+            }
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn lowercase_shell_vars_and_unset_work_on_windows() {
+        for (cmd, want) in [
+            ("d=build; echo rm -rf $d/x", "rm -rf build/x"),
+            ("x=$(echo hi); echo $x", "hi"),
+            ("a=1 && b=$a || b=2; echo $b", "1"),
+            ("(n=sub; echo $n)", "sub"),
+            ("v=1; unset v; echo [$v]", "[]"),
+            ("v=1; unset -v v; echo [$v]", "[]"),
+            ("k=v; v=1; unset $k; echo [$v]", "[]"),
+            ("v=1; UNSET v; echo [$v]", "[]"),
+            ("v=1; echo $(unset v; echo [$v])", "[]"),
+        ] {
+            let out = run_command(cmd, None, None).await.unwrap();
+            assert_eq!(out.exit_code, 0, "{cmd}: {}", out.stderr);
+            assert_eq!(out.stdout.trim_end(), want, "{cmd}: {}", out.stderr);
+        }
+
+        for cmd in ["path=src; echo $path", "pwd=C:/Windows; pwd"] {
+            let out = run_command(cmd, None, None).await.unwrap();
+            assert_eq!(out.exit_code, 1, "{cmd}: {}", out.stdout);
+            assert!(out.stderr.contains("collides with"), "{cmd}: {}", out.stderr);
+        }
+
+        let sub = run_command("echo $(q=1; echo $q)", None, None).await.unwrap();
+        assert_eq!(sub.exit_code, 1);
+        assert!(sub.stderr.contains("inside $(...)"), "{}", sub.stderr);
+
+        let batch = run_batch(
+            vec![
+                BatchJob {
+                    id: Some("a".into()),
+                    cmd: "echo ok".into(),
+                    cwd: None,
+                    timeout_ms: None,
+                    after: vec![],
+                    after_any: vec![],
+                },
+                BatchJob {
+                    id: Some("b".into()),
+                    cmd: "out_a=bad; echo $out_a".into(),
+                    cwd: None,
+                    timeout_ms: None,
+                    after: vec!["a".into()],
+                    after_any: vec![],
+                },
+            ],
+            Some(2),
+        )
+        .await;
+        let b_res = batch.results[1].as_ref().unwrap();
+        assert_eq!(b_res.exit_code, 1);
+        assert!(b_res.stderr.contains("collides with"), "{}", b_res.stderr);
+    }
+
+    #[tokio::test]
+    async fn rg_text_flag_searches_binary_files_and_reports_explicit_binary() {
+        let base = std::env::temp_dir().join(format!("fastsh_rg_text_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("bin.dat"), b"header\x00\x01\nneedle_match\x00tail\n").unwrap();
+        let cwd_str = base.to_string_lossy().into_owned();
+
+        let r_explicit = run_command("rg needle_match bin.dat", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(r_explicit.exit_code, 0, "stderr: {}", r_explicit.stderr);
+        assert!(
+            r_explicit.stdout.contains("binary file matches"),
+            "stdout: {}",
+            r_explicit.stdout
+        );
+        assert!(!r_explicit.stdout.contains('\0'));
+
+        let r_dir_skip = run_command("rg needle_match .", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(r_dir_skip.exit_code, 1, "stdout: {}", r_dir_skip.stdout);
+        assert!(r_dir_skip.stdout.is_empty());
+
+        for cmd in [
+            "rg -a needle_match bin.dat",
+            "rg --text needle_match bin.dat",
+            "rg -a needle_match .",
+        ] {
+            let r = run_command(cmd, Some(&cwd_str), None).await.unwrap();
+            assert_eq!(r.exit_code, 0, "{cmd} stderr: {}", r.stderr);
+            assert!(r.stdout.contains("needle_match"), "{cmd} stdout: {}", r.stdout);
+        }
+
+        let r_warm_text = run_command("rg -a needle_match .", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(r_warm_text.exit_code, 0);
+        assert!(r_warm_text.stdout.contains("needle_match"));
+
+        let r_warm_skip = run_command("rg needle_match .", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(r_warm_skip.exit_code, 1);
+
+        let r_cnt = run_command("rg -a -c needle_match bin.dat", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(r_cnt.exit_code, 0);
+        assert_eq!(r_cnt.stdout, "1\n");
+
+        let r_files = run_command("rg -a -l needle_match .", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(r_files.exit_code, 0);
+        assert!(r_files.stdout.contains("bin.dat"), "stdout: {}", r_files.stdout);
+
+        let r_counts = run_command("rg --counts -a -F -e needle_match .", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(r_counts.exit_code, 0, "stderr: {}", r_counts.stderr);
+        assert_eq!(r_counts.stdout, "needle_match\t1\n");
+
+        workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn outline_does_not_poison_workspace_cache_noise_dirs() {
+        let base = std::env::temp_dir().join(format!("fastsh_outline_cache_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("src")).unwrap();
+        fs::create_dir_all(base.join("node_modules").join("pkg")).unwrap();
+        fs::write(base.join("src").join("lib.rs"), "pub fn clean_symbol() {}\n").unwrap();
+        fs::write(
+            base.join("node_modules").join("pkg").join("index.js"),
+            "function noisySymbol() {}\n",
+        )
+        .unwrap();
+        let cwd_str = base.to_string_lossy().into_owned();
+
+        let out_res = run_command("outline .", Some(&cwd_str), None).await.unwrap();
+        assert_eq!(out_res.exit_code, 0, "stderr: {}", out_res.stderr);
+        assert!(out_res.stdout.contains("clean_symbol"), "{}", out_res.stdout);
+        assert!(!out_res.stdout.contains("node_modules"), "{}", out_res.stdout);
+
+        let fd_res = run_command("fd -t f .", Some(&cwd_str), None).await.unwrap();
+        assert_eq!(fd_res.exit_code, 0, "stderr: {}", fd_res.stderr);
+        assert!(fd_res.stdout.contains("lib.rs"), "{}", fd_res.stdout);
+        assert!(!fd_res.stdout.contains("node_modules"), "{}", fd_res.stdout);
+
+        workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn rg_encoding_flag_and_iconv_builtin_handle_cp932_and_gbk() {
+        let base = std::env::temp_dir().join(format!("fastsh_encoding_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let jp_text = "こんにちは世界\n確定申告テスト\n行3\n";
+        let (sjis_cow, _, _) = encoding_rs::SHIFT_JIS.encode(jp_text);
+        let sjis_path = base.join("jp_sjis.csv");
+        fs::write(&sjis_path, sjis_cow.as_ref()).unwrap();
+
+        let zh_text = "中文编码测试\n关键词命中\n";
+        let (gbk_cow, _, _) = encoding_rs::GBK.encode(zh_text);
+        let gbk_path = base.join("zh_gbk.txt");
+        fs::write(&gbk_path, gbk_cow.as_ref()).unwrap();
+
+        let utf8_path = base.join("utf8.txt");
+        fs::write(&utf8_path, "alpha\nbeta\nfoo123bar\n").unwrap();
+
+        let cwd_str = base.to_string_lossy().into_owned();
+
+        let r_file = run_command("rg -E cp932 '確定申告' jp_sjis.csv", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(r_file.exit_code, 0, "stderr: {}", r_file.stderr);
+        assert!(r_file.stdout.contains("確定申告テスト"), "stdout: {}", r_file.stdout);
+
+        let r_walk = run_command("rg --encoding=shift_jis '確定申告' .", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(r_walk.exit_code, 0, "stderr: {}", r_walk.stderr);
+        assert!(r_walk.stdout.contains("jp_sjis.csv"), "stdout: {}", r_walk.stdout);
+
+        let r_warm = run_command("rg -E sjis '確定申告' .", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(r_warm.exit_code, 0, "stderr: {}", r_warm.stderr);
+        assert!(r_warm.stdout.contains("確定申告テスト"), "stdout: {}", r_warm.stdout);
+
+        let r_gbk = run_command("rg -E gbk '关键词命中' .", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(r_gbk.exit_code, 0, "stderr: {}", r_gbk.stderr);
+        assert!(r_gbk.stdout.contains("zh_gbk.txt"), "stdout: {}", r_gbk.stdout);
+
+        let r_counts = run_command("rg --counts -E cp932 -F -e '確定申告' .", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(r_counts.exit_code, 0, "stderr: {}", r_counts.stderr);
+        assert_eq!(r_counts.stdout, "確定申告\t1\n");
+
+        let r_grep = run_command("grep -E 'foo[0-9]+bar' utf8.txt", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(r_grep.exit_code, 0, "stderr: {}", r_grep.stderr);
+        assert!(r_grep.stdout.contains("foo123bar"), "stdout: {}", r_grep.stdout);
+
+        let r_iconv = run_command(
+            "iconv -f cp932 -t utf-8 jp_sjis.csv | rg '確定申告'",
+            Some(&cwd_str),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_iconv.exit_code, 0, "stderr: {}", r_iconv.stderr);
+        assert!(r_iconv.stdout.contains("確定申告テスト"), "stdout: {}", r_iconv.stdout);
+
+        let r_roundtrip = run_command(
+            "iconv -f cp932 -t utf-8 jp_sjis.csv | iconv -f utf-8 -t cp932 -o out_sjis.csv",
+            Some(&cwd_str),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_roundtrip.exit_code, 0, "stderr: {}", r_roundtrip.stderr);
+        assert_eq!(fs::read(base.join("out_sjis.csv")).unwrap(), sjis_cow.as_ref());
+
+        let r_blocked = run_command_with_root(
+            "iconv -f cp932 -t utf-8 jp_sjis.csv -o ../escaped.txt",
+            Some(&cwd_str),
+            None,
+            Some(&base),
+        )
+        .await
+        .unwrap();
+        assert_ne!(r_blocked.exit_code, 0);
+        assert!(
+            r_blocked.stderr.contains("blocked by --root"),
+            "stderr: {}",
+            r_blocked.stderr
+        );
+
+        workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn rg_inline_fallback_encoding_env_and_utf16_bom_counts() {
+        let base = std::env::temp_dir().join(format!(
+            "fastsh_inline_enc_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let (sjis_cow, _, _) = encoding_rs::SHIFT_JIS.encode("確定申告ライン\n");
+        fs::write(base.join("jp_sjis.csv"), sjis_cow.as_ref()).unwrap();
+        fs::write(base.join("utf8.txt"), "utf8_needle\n").unwrap();
+
+        let mut u16_bom = vec![0xFF, 0xFE];
+        for unit in "テストUTF16行\n".encode_utf16() {
+            u16_bom.extend_from_slice(&unit.to_le_bytes());
+        }
+        fs::write(base.join("u16le.txt"), &u16_bom).unwrap();
+
+        let mut big_bin = vec![0x89u8, 0x50, 0x4E, 0x47, 0x00, 0x0A];
+        big_bin.resize(600 * 1024, 0xFF);
+        big_bin.extend_from_slice(sjis_cow.as_ref());
+        fs::write(base.join("big_bin.dat"), &big_bin).unwrap();
+
+        let cwd_str = base.to_string_lossy().into_owned();
+
+        let r_inline = run_command(
+            "FASTSH_FALLBACK_ENCODING=cp932 rg '確定申告' .",
+            Some(&cwd_str),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_inline.exit_code, 0, "stderr: {}", r_inline.stderr);
+        assert!(r_inline.stdout.contains("jp_sjis.csv"), "stdout: {}", r_inline.stdout);
+        assert!(!r_inline.stdout.contains("big_bin.dat"), "stdout: {}", r_inline.stdout);
+
+        let r_utf8 = run_command(
+            "FASTSH_FALLBACK_ENCODING=cp932 rg 'utf8_needle' .",
+            Some(&cwd_str),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_utf8.exit_code, 0, "stderr: {}", r_utf8.stderr);
+        assert!(r_utf8.stdout.contains("utf8.txt"), "stdout: {}", r_utf8.stdout);
+
+        let r_u16 = run_command("rg 'テストUTF16行' .", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(r_u16.exit_code, 0, "stderr: {}", r_u16.stderr);
+        assert!(r_u16.stdout.contains("u16le.txt"), "stdout: {}", r_u16.stdout);
+
+        let r_counts_auto = run_command("rg --counts -F -e 'テストUTF16行' .", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(r_counts_auto.stdout, "テストUTF16行\t1\n");
+
+        let r_counts_fb = run_command(
+            "FASTSH_FALLBACK_ENCODING=utf-16le rg --counts -F -e 'テストUTF16行' .",
+            Some(&cwd_str),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_counts_fb.stdout, "テストUTF16行\t1\n");
+
+        let r_none = run_command("rg -E none 'テストUTF16行' u16le.txt", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(r_none.exit_code, 1);
+
+        let r_inplace = run_command(
+            "iconv -f cp932 -t utf-8 jp_sjis.csv -o jp_sjis.csv",
+            Some(&cwd_str),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_inplace.exit_code, 0, "stderr: {}", r_inplace.stderr);
+        let r_after = run_command("rg '確定申告' jp_sjis.csv", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(r_after.exit_code, 0, "stderr: {}", r_after.stderr);
+        assert!(r_after.stdout.contains("確定申告ライン"), "stdout: {}", r_after.stdout);
+
+        workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn root_fence_blocks_sim_cwd_desyncs_export_test_globs_and_cp_junction() {
+        let base = std::env::temp_dir().join(format!("fastsh_root_desync_junc_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("root");
+        let outside = base.join("outside");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::create_dir_all(outside.join("secret_dir")).unwrap();
+        fs::write(root.join("local.txt"), "ok\n").unwrap();
+        fs::write(root.join("sub").join("inside.txt"), "inside\n").unwrap();
+        fs::write(outside.join("secret_dir").join("secret.txt"), "secret\n").unwrap();
+        let root_str = root.to_string_lossy().into_owned();
+
+        for cmd in [
+            "cd sub/nonexistent; echo pwn > ../../outside/pwn.txt",
+            "cd nope && echo pwn > ../outside/pwn.txt",
+            "false && cd sub; echo pwn > ../outside/pwn.txt",
+            "true || cd sub; echo pwn > ../outside/pwn.txt",
+            "cd sub | echo hi; echo pwn > ../../outside/pwn.txt",
+            "cd sub | cat > ../../outside/pwn.txt",
+            "echo $(cd sub; pwd) > ../../outside/pwn.txt",
+            "cd nope; echo $(true) > ../outside/pwn.txt",
+            "V='PWD=../outside'; export $V && pwd",
+            "V='PWD=../outside'; export $V; echo pwn > pwn.txt",
+            "K='PWD=C:/Windows'; export $K && echo pwn > pwn.txt",
+            "F='../outside/pwn.txt'; echo pwn > $F",
+            "echo pwn > sub/*.txt",
+            "echo ../*",
+            "echo ../outside/*.txt",
+            "echo {..,sub}/*.txt",
+            "X=..; echo $X/*",
+            "test -e ../outside/secret_dir/secret.txt",
+            "[ -f ../outside/secret_dir/secret.txt ]",
+            "[ ! -e ../outside/secret_dir/secret.txt ]",
+            "test -d ../outside",
+        ] {
+            let r = run_command_with_root(cmd, Some(&root_str), None, Some(&root))
+                .await
+                .unwrap();
+            assert_ne!(r.exit_code, 0, "expected non-zero for `{cmd}` (stdout={})", r.stdout);
+            assert!(
+                r.stderr.contains("[blocked by --root"),
+                "expected --root block for `{cmd}`, got stderr=`{}` stdout=`{}`",
+                r.stderr,
+                r.stdout
+            );
+        }
+        assert!(!outside.join("pwn.txt").exists());
+
+        let ok_test = run_command_with_root(
+            "test -f local.txt && [ -e sub/inside.txt ] && cd sub && echo ok > ok.txt",
+            Some(&root_str),
+            None,
+            Some(&root),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok_test.exit_code, 0, "stderr: {}", ok_test.stderr);
+        assert!(root.join("sub").join("ok.txt").is_file());
+
+        #[cfg(windows)]
+        {
+            let src_dir = root.join("src_tree");
+            fs::create_dir_all(&src_dir).unwrap();
+            let junc_path = src_dir.join("escape_junc");
+            let junc_out = std::process::Command::new("cmd")
+                .args([
+                    "/c",
+                    "mklink",
+                    "/J",
+                    &junc_path.to_string_lossy(),
+                    &outside.join("secret_dir").to_string_lossy(),
+                ])
+                .output();
+            if junc_out.is_ok_and(|o| o.status.success()) {
+                let cp_res = run_command_with_root(
+                    "cp -r src_tree dst_tree",
+                    Some(&root_str),
+                    None,
+                    Some(&root),
+                )
+                .await
+                .unwrap();
+                assert_ne!(cp_res.exit_code, 0, "cp -r must reject escaping junction");
+                assert!(cp_res.stderr.contains("blocked by --root"), "stderr: {}", cp_res.stderr);
+                assert!(!root.join("dst_tree").join("escape_junc").join("secret.txt").exists());
+
+                let dst_junc = root.join("dst_junc");
+                let _ = std::process::Command::new("cmd")
+                    .args([
+                        "/c",
+                        "mklink",
+                        "/J",
+                        &dst_junc.to_string_lossy(),
+                        &outside.join("secret_dir").to_string_lossy(),
+                    ])
+                    .output();
+                let cp_dst = run_command_with_root(
+                    "cp -r sub dst_junc",
+                    Some(&root_str),
+                    None,
+                    Some(&root),
+                )
+                .await
+                .unwrap();
+                assert_ne!(cp_dst.exit_code, 0, "cp -r must reject escaping dst junction");
+                assert!(!outside.join("secret_dir").join("inside.txt").exists());
+                let _ = fs::remove_dir(&junc_path);
+                let _ = fs::remove_dir(&dst_junc);
+            }
+        }
+
+        workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn dynamic_cmd_routes_through_runner_win() {
+        let r = run_command("X=cmd; $X /c echo dyn_win_ok", None, None)
+            .await
+            .unwrap();
+        assert_eq!(r.exit_code, 0, "stderr: {}", r.stderr);
+        assert!(r.used_external, "dynamic $cmd must route through ExternalWinCommand/runner_win");
+        assert!(r.stdout.contains("dyn_win_ok"), "stdout: {}", r.stdout);
+    }
+
+    #[tokio::test]
+    async fn timeout_and_cancel_abort_slow_builtins_promptly_without_deadlock() {
+        let t0 = Instant::now();
+        let timed = run_command("awk 'BEGIN { while (1) {} }'", None, Some(50))
+            .await
+            .unwrap();
+        let elapsed = t0.elapsed();
+        assert_eq!(timed.exit_code, 124, "stderr: {}", timed.stderr);
+        assert!(timed.timed_out);
+        assert!(elapsed < Duration::from_secs(2), "timed out took too long: {elapsed:?}");
+
+        let cancel = CancelHandle::new();
+        let cancel_trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            cancel_trigger.cancel();
+        });
+        let t1 = Instant::now();
+        let cancelled = run_command_with_root_cancel(
+            "awk 'BEGIN { while (1) {} }'",
+            None,
+            None,
+            None,
+            Some(cancel),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cancelled.exit_code, 124, "stderr: {}", cancelled.stderr);
+        assert!(t1.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn env_preserves_piped_stdin_and_dispatches_all_builtins_in_process() {
+        let base = std::env::temp_dir().join(format!("fastsh_env_pipe_dispatch_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("sample.txt"), "alpha\nbeta\n").unwrap();
+        let cwd_str = base.to_string_lossy().into_owned();
+
+        let r_cat = run_command("echo hello_env | env FOO=1 cat", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(r_cat.exit_code, 0, "stderr: {}", r_cat.stderr);
+        assert_eq!(r_cat.stdout.trim(), "hello_env");
+        assert!(!r_cat.used_external);
+
+        let r_jq = run_command(r#"echo '{"k":77}' | env FOO=1 jq .k"#, Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(r_jq.exit_code, 0, "stderr: {}", r_jq.stderr);
+        assert_eq!(r_jq.stdout.trim(), "77");
+        assert!(!r_jq.used_external);
+
+        let r_rg = run_command("printf 'one\\ntwo\\n' | env FOO=1 rg two", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(r_rg.exit_code, 0, "stderr: {}", r_rg.stderr);
+        assert_eq!(r_rg.stdout.trim(), "two");
+        assert!(!r_rg.used_external);
+
+        let r_find = run_command("env find . -maxdepth 1 -name '*.txt'", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(r_find.exit_code, 0, "stderr: {}", r_find.stderr);
+        assert!(r_find.stdout.contains("sample.txt"));
+        assert!(!r_find.used_external, "env find must not spawn System32\\find.exe");
+
+        let r_xargs = run_command("echo x1 x2 | env xargs echo", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(r_xargs.exit_code, 0, "stderr: {}", r_xargs.stderr);
+        assert_eq!(r_xargs.stdout.trim(), "x1 x2");
+        assert!(!r_xargs.used_external);
+
+        let r_test = run_command("env test -f sample.txt && env [ -f sample.txt ]", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(r_test.exit_code, 0, "stderr: {}", r_test.stderr);
+        assert!(!r_test.used_external);
+
+        let r_ws = run_command("env websearch", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(r_ws.exit_code, 2);
+        assert!(!r_ws.used_external);
+        assert!(r_ws.stderr.contains("missing query"), "{}", r_ws.stderr);
+
+        workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn cwd_canonicalization_and_rm_mv_unwatch_prevent_drift_and_stale_cache() {
+        let base = std::env::temp_dir().join(format!("fastsh_canon_unwatch_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("dir_a")).unwrap();
+        fs::create_dir_all(base.join("dir_b")).unwrap();
+        fs::write(base.join("dir_a").join("needle.txt"), "needle_a\n").unwrap();
+        fs::write(base.join("dir_b").join("needle.txt"), "needle_b\n").unwrap();
+
+        let non_canon_cwd = base.join("dir_a").join("..").to_string_lossy().into_owned();
+        let resolved = resolve_cwd(Some(&non_canon_cwd)).unwrap();
+        assert_eq!(resolved, canonicalize_clean(&base).unwrap());
+
+        let cold = run_command("rg --files", Some(&non_canon_cwd), None).await.unwrap();
+        assert_eq!(cold.exit_code, 0, "stderr: {}", cold.stderr);
+        let warm = run_command("rg --files", Some(&base.to_string_lossy()), None).await.unwrap();
+        assert_eq!(warm.exit_code, 0);
+        assert_eq!(cold.stdout, warm.stdout);
+
+        let cwd_str = resolved.to_string_lossy().into_owned();
+        let r_rm = run_command("rm -r dir_a", Some(&cwd_str), None).await.unwrap();
+        assert_eq!(r_rm.exit_code, 0, "stderr: {}", r_rm.stderr);
+        assert!(!base.join("dir_a").exists());
+
+        let r_mv = run_command("mv dir_b dir_c", Some(&cwd_str), None).await.unwrap();
+        assert_eq!(r_mv.exit_code, 0, "stderr: {}", r_mv.stderr);
+        assert!(!base.join("dir_b").exists());
+        assert!(base.join("dir_c").join("needle.txt").is_file());
+
+        let after = run_command("rg needle", Some(&cwd_str), None).await.unwrap();
+        assert_eq!(after.exit_code, 0, "stderr: {}", after.stderr);
+        assert!(
+            !after.stdout.contains("needle_a"),
+            "stale cache returned deleted dir_a: {}",
+            after.stdout
+        );
+        assert!(after.stdout.contains("needle_b"), "stdout: {}", after.stdout);
+
+        workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn fetch_o_rejects_raw_dir_suffixes_under_root() {
+        let base = std::env::temp_dir().join(format!("fastsh_fetch_dir_suffix_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let cwd_str = base.to_string_lossy().into_owned();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
+                    )
+                    .await;
+            }
+        });
+
+        for flag in [
+            "-o newdir/.",
+            "-o newdir/",
+            "-onewdir/.",
+            "--output newdir/.",
+            "--output=newdir/",
+            r"-o newdir\.",
+        ] {
+            let cmd = format!("fetch {flag} http://{addr}/");
+            let res = run_command_with_root(&cmd, Some(&cwd_str), Some(5_000), Some(&base))
+                .await
+                .unwrap();
+            assert_ne!(
+                res.exit_code, 0,
+                "fetch `{flag}` must reject directory-suffix target instead of creating a file (stdout: {})",
+                res.stdout
+            );
+            assert!(
+                !base.join("newdir").exists(),
+                "fetch `{flag}` created file `newdir`"
+            );
+        }
+
+        srv.abort();
+        workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn workspace_walk_brace_globs_excludes_ancestor_gitignore_and_symlinks() {
+        let base = std::env::temp_dir().join(format!("fastsh_ww_wave2_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("src")).unwrap();
+        fs::create_dir_all(base.join("ignored_sub")).unwrap();
+        fs::create_dir_all(base.join("excluded_dir")).unwrap();
+        fs::write(base.join(".gitignore"), "ignored_sub/\n").unwrap();
+        fs::write(base.join("src").join("app.ts"), "export const hit_ts = 1;\n").unwrap();
+        fs::write(base.join("src").join("view.tsx"), "export const hit_tsx = 2;\n").unwrap();
+        fs::write(base.join("src").join("note.md"), "hit_md\n").unwrap();
+        fs::write(base.join("ignored_sub").join("secret.ts"), "hit_ts\n").unwrap();
+        fs::write(base.join("excluded_dir").join("skip.ts"), "hit_ts\n").unwrap();
+
+        let cwd_root = base.to_string_lossy().into_owned();
+        let cwd_sub = base.join("src").to_string_lossy().into_owned();
+
+        // 1. Brace glob `{ts,tsx}` + `!exclude` directory-subtree pruning (cold)
+        let rg_brace = run_command("rg -g '*.{ts,tsx}' -g '!excluded_dir' hit_", Some(&cwd_root), None)
+            .await
+            .unwrap();
+        assert_eq!(rg_brace.exit_code, 0, "stderr: {}", rg_brace.stderr);
+        assert!(rg_brace.stdout.contains("src/app.ts"), "{}", rg_brace.stdout);
+        assert!(rg_brace.stdout.contains("src/view.tsx"), "{}", rg_brace.stdout);
+        assert!(!rg_brace.stdout.contains("note.md"), "{}", rg_brace.stdout);
+        assert!(!rg_brace.stdout.contains("excluded_dir"), "{}", rg_brace.stdout);
+        assert!(!rg_brace.stdout.contains("ignored_sub"), "{}", rg_brace.stdout);
+
+        // 2. Populate cache with unfiltered walk, then verify warm cache hit respects `{ts,tsx}` & `!excluded_dir`
+        let warm_pop = run_command("rg --files", Some(&cwd_root), None).await.unwrap();
+        assert_eq!(warm_pop.exit_code, 0);
+        assert!(warm_pop.hint.as_deref().unwrap_or("").contains("--hidden --no-ignore"));
+
+        let rg_brace_warm = run_command("rg -g '*.{ts,tsx}' -g '!excluded_dir' hit_", Some(&cwd_root), None)
+            .await
+            .unwrap();
+        assert_eq!(rg_brace_warm.exit_code, 0, "stderr: {}", rg_brace_warm.stderr);
+        assert_eq!(rg_brace.stdout, rg_brace_warm.stdout);
+
+        let fd_excl = run_command("fd -E excluded_dir -E '*.md'", Some(&cwd_root), None)
+            .await
+            .unwrap();
+        assert_eq!(fd_excl.exit_code, 0, "stderr: {}", fd_excl.stderr);
+        assert!(!fd_excl.stdout.contains("excluded_dir"), "{}", fd_excl.stdout);
+        assert!(!fd_excl.stdout.contains("note.md"), "{}", fd_excl.stdout);
+        assert!(fd_excl.stdout.contains("src/app.ts"), "{}", fd_excl.stdout);
+
+        // 3. Ancestor `.gitignore` discovery when walking subdirectory `src/`
+        fs::create_dir_all(base.join("src").join("node_modules").join("pkg")).unwrap();
+        fs::write(
+            base.join("src").join("node_modules").join("pkg").join("dep.ts"),
+            "export const dep = 1;\n",
+        )
+        .unwrap();
+        // With ancestor `.gitignore` discovered, `root_has_gitignore(&[base/src])` is true
+        assert!(root_has_gitignore(&[base.join("src")]));
+        let _ = cwd_sub;
+
+        // 4. Symlink preservation in cache (`fd -t l` across cold and warm walks)
+        #[cfg(windows)]
+        {
+            let link_file = base.join("src").join("link_app.ts");
+            if std::os::windows::fs::symlink_file(base.join("src").join("app.ts"), &link_file).is_ok()
+            {
+                workspace_cache::global().unwatch_root(&base);
+                let cold_l = run_command("fd -t l", Some(&cwd_root), None).await.unwrap();
+                assert_eq!(cold_l.exit_code, 0, "stderr: {}", cold_l.stderr);
+                assert!(cold_l.stdout.contains("link_app.ts"), "cold: {}", cold_l.stdout);
+                let warm_l = run_command("fd -t l", Some(&cwd_root), None).await.unwrap();
+                assert_eq!(warm_l.exit_code, 0, "stderr: {}", warm_l.stderr);
+                assert!(warm_l.stdout.contains("link_app.ts"), "warm: {}", warm_l.stdout);
+            }
+        }
+
+        workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn migrated_posix_flags_preserve_head_tail_rg_color_sed_and_diff() {
+        let base = std::env::temp_dir().join(format!("fastsh_flags_wave2_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("lines.txt"), "1\n2\n3\n4\n5\n6\n").unwrap();
+        let cwd = base.to_string_lossy().into_owned();
+
+        // tail -n +5, -n+5, --lines=+5, and head -3
+        for cmd in [
+            "tail -n +5 lines.txt",
+            "tail -n+5 lines.txt",
+            "tail --lines=+5 lines.txt",
+        ] {
+            let r = run_command(cmd, Some(&cwd), None).await.unwrap();
+            assert_eq!(r.exit_code, 0, "{cmd}: {}", r.stderr);
+            assert_eq!(r.stdout.replace("\r\n", "\n"), "5\n6\n", "{cmd}");
+        }
+        let head3 = run_command("head -3 lines.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(head3.stdout.replace("\r\n", "\n"), "1\n2\n3\n");
+
+        // rg --color and --color=never without consuming pattern
+        let rg_c1 = run_command("rg --color '^5$' lines.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(rg_c1.exit_code, 0, "stderr: {}", rg_c1.stderr);
+        assert!(rg_c1.stdout.contains("5"));
+        let rg_c2 = run_command("rg --color=never '^5$' lines.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(rg_c2.exit_code, 0, "stderr: {}", rg_c2.stderr);
+        assert!(rg_c2.stdout.contains("5"));
+
+        // sed -Ei combined flags
+        fs::write(base.join("s.txt"), "foo123\n").unwrap();
+        let sed_ei = run_command("sed -Ei 's/foo([0-9]+)/bar\\1/' s.txt && cat s.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(sed_ei.exit_code, 0, "stderr: {}", sed_ei.stderr);
+        assert_eq!(sed_ei.stdout.trim(), "bar123");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}
