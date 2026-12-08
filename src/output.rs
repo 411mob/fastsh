@@ -135,6 +135,10 @@ pub(crate) fn is_passing_test_line(trimmed: &str) -> bool {
     !is_critical_signal_line(trimmed)
         && ((trimmed.starts_with("test ") && trimmed.ends_with("... ok"))
             || trimmed.starts_with("PASS ")
+            || trimmed.starts_with("PASSED ")
+            || trimmed.ends_with(" PASSED")
+            || trimmed.starts_with("--- PASS")
+            || (trimmed.starts_with("ok  ") && trimmed.contains('\t'))
             || trimmed.starts_with("✓ "))
 }
 
@@ -816,6 +820,22 @@ mod tests {
         assert!(folded.contains("folded 10 build/compile"));
         assert!(folded.contains("error[E0308]: mismatched types"));
         assert!(folded.contains("folded 8 passing test lines"));
+    }
+
+    #[test]
+    fn fold_compact_pytest_passes_but_keeps_all_failures() {
+        let mut lines = Vec::new();
+        for i in 0..400 {
+            lines.push(format!("PASSED tests/test_mod{}.py::test_case_{i}", i % 40));
+        }
+        lines.push("FAILED tests/test_mod0.py::test_case_0 - AssertionError: expected 200, got 500".to_string());
+        for i in 400..800 {
+            lines.push(format!("PASSED tests/test_mod{}.py::test_case_{i}", i % 40));
+        }
+        let folded = fold_compact(&lines.join("\n"));
+        assert!(folded.contains("folded 400 passing test lines"), "{folded}");
+        assert!(folded.contains("FAILED tests/test_mod0.py::test_case_0"), "{folded}");
+        assert!(folded.len() < 800, "pytest log should fold to a few lines, got {}", folded.len());
     }
 
     #[test]
