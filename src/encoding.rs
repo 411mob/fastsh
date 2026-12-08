@@ -13,6 +13,7 @@ use futures::future::LocalBoxFuture;
 use futures::FutureExt;
 use grep_searcher::Encoding as GrepEncoding;
 
+use crate::args::{FlagSpec, ParseOptions, PosixArgParser};
 use crate::atomic_fs::SafeAtomicFile;
 use crate::shell::{arg_strings, ExecCtx, PathAccess};
 
@@ -905,6 +906,14 @@ impl ShellCommand for IconvCommand {
     }
 }
 
+const ICONV_SPECS: &[FlagSpec] = &[
+    FlagSpec::str("from_code", Some('f'), Some("from-code")),
+    FlagSpec::str("to_code", Some('t'), Some("to-code")),
+    FlagSpec::str("output", Some('o'), Some("output")),
+    FlagSpec::flag("discard", Some('c'), None),
+    FlagSpec::flag("list", Some('l'), Some("list")),
+];
+
 pub(crate) fn run_iconv_sync(
     args: &[String],
     cwd: &Path,
@@ -913,67 +922,19 @@ pub(crate) fn run_iconv_sync(
     stdout: &mut ShellPipeWriter,
     stderr: &mut ShellPipeWriter,
 ) -> i32 {
-    let mut from_label = String::from("utf-8");
-    let mut to_label = String::from("utf-8");
-    let mut discard_unmappable = false;
-    let mut list_mode = false;
-    let mut output_path: Option<String> = None;
-    let mut files: Vec<String> = Vec::new();
-    let mut after_dashdash = false;
-
-    let mut i = 0;
-    while i < args.len() {
-        let a = &args[i];
-        if !after_dashdash && a == "--" {
-            after_dashdash = true;
-            i += 1;
-            continue;
+    let parsed = match PosixArgParser::parse("iconv", ICONV_SPECS, args, ParseOptions::default()) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = stderr.write_line(&e);
+            return 2;
         }
-        if !after_dashdash && a.starts_with('-') && a.len() > 1 {
-            match a.as_str() {
-                "-f" | "--from-code" => {
-                    i += 1;
-                    let Some(v) = args.get(i) else {
-                        let _ = stderr.write_line("iconv: -f requires an encoding name");
-                        return 2;
-                    };
-                    from_label = v.clone();
-                }
-                "-t" | "--to-code" => {
-                    i += 1;
-                    let Some(v) = args.get(i) else {
-                        let _ = stderr.write_line("iconv: -t requires an encoding name");
-                        return 2;
-                    };
-                    to_label = v.clone();
-                }
-                "-o" | "--output" => {
-                    i += 1;
-                    let Some(v) = args.get(i) else {
-                        let _ = stderr.write_line("iconv: -o requires a file path");
-                        return 2;
-                    };
-                    output_path = Some(v.clone());
-                }
-                "-c" => discard_unmappable = true,
-                "-l" | "--list" => list_mode = true,
-                s if s.starts_with("--from-code=") => from_label = s[12..].to_string(),
-                s if s.starts_with("--to-code=") => to_label = s[10..].to_string(),
-                s if s.starts_with("--output=") => output_path = Some(s[9..].to_string()),
-                s if s.starts_with("-f") && s.len() > 2 => from_label = s[2..].to_string(),
-                s if s.starts_with("-t") && s.len() > 2 => to_label = s[2..].to_string(),
-                s if s.starts_with("-o") && s.len() > 2 => output_path = Some(s[2..].to_string()),
-                other => {
-                    let _ = stderr.write_line(&format!("iconv: unsupported flag '{other}'"));
-                    return 2;
-                }
-            }
-            i += 1;
-            continue;
-        }
-        files.push(a.clone());
-        i += 1;
-    }
+    };
+    let from_label = parsed.last_str("from_code").unwrap_or("utf-8").to_string();
+    let to_label = parsed.last_str("to_code").unwrap_or("utf-8").to_string();
+    let discard_unmappable = parsed.has("discard");
+    let list_mode = parsed.has("list");
+    let output_path: Option<String> = parsed.last_str("output").map(str::to_string);
+    let files: Vec<String> = parsed.into_positionals();
 
     if list_mode {
         let supported = "utf-8\nutf-16le\nutf-16be\nshift_jis (cp932, ms932, sjis)\neuc-jp\ngbk (cp936, gb2312)\ngb18030\nbig5 (cp950)\neuc-kr (cp949)\nwindows-1252 (cp1252, latin1 via WHATWG)\n";
@@ -1574,6 +1535,36 @@ mod tests {
         .unwrap();
         assert_eq!(r_cnt_lf.stdout, "^$\t1\n");
         assert_eq!(r_cnt_crlf.stdout, "^$\t1\n");
+
+        // 7. PosixArgParser flag clusters and --from-code=/--to-code=/--output=/--list
+        let r_cf = crate::shell::run_command_with_root(
+            "iconv -cf utf-8 -t cp932 --output=cf_out.sjis emoji.txt",
+            Some(&cwd_str),
+            Some(5000),
+            Some(&base),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_cf.exit_code, 0, "stderr: {}", r_cf.stderr);
+        let back_cf = convert_bytes(
+            &std::fs::read(base.join("cf_out.sjis")).unwrap(),
+            encoding_rs::SHIFT_JIS,
+            UTF_8,
+            false,
+        )
+        .unwrap();
+        assert_eq!(String::from_utf8(back_cf).unwrap(), "日本語OK\n");
+
+        let r_list = crate::shell::run_command("iconv --list", Some(&cwd_str), Some(5000))
+            .await
+            .unwrap();
+        assert_eq!(r_list.exit_code, 0);
+        assert!(r_list.stdout.contains("shift_jis"));
+
+        let r_bad = crate::shell::run_command("iconv --unknown-flag", Some(&cwd_str), Some(5000))
+            .await
+            .unwrap();
+        assert_eq!(r_bad.exit_code, 2);
 
         crate::workspace_cache::global().unwatch_root(&base);
         let _ = std::fs::remove_dir_all(&base);
