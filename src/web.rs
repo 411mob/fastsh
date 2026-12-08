@@ -2186,20 +2186,11 @@ pub fn apply_max_chars(text: String, max_chars: usize) -> String {
         .map(|rel| search_start + rel)
         .unwrap_or(cut_byte);
     let shown_chars = text[..snap].chars().count();
-    let head = text[..snap].trim_end();
-    let mut ft = digest::FenceTracker::default();
-    for line in head.lines() {
-        ft.feed_line(line);
-    }
-    if let Some(close) = ft.closing_fence() {
-        format!(
-            "{head}\n{close}\n\n[truncated at {shown_chars} / {total_chars} chars — pass --max-chars 0 for full output]"
-        )
-    } else {
-        format!(
-            "{head}\n\n[truncated at {shown_chars} / {total_chars} chars — pass --max-chars 0 for full output]"
-        )
-    }
+    let head_raw = text[..snap].trim_end();
+    let head_safe = output::fit_utf8_fence_safe(head_raw, usize::MAX, output::CutMode::Head);
+    format!(
+        "{head_safe}\n\n[truncated at {shown_chars} / {total_chars} chars — pass --max-chars 0 for full output]"
+    )
 }
 
 fn ensure_trailing_newline(mut s: String) -> String {
@@ -3417,5 +3408,15 @@ mod tests {
         let sliced = format_fetched_body("L1\nL2\nL3\nL4\n".into(), &opts);
         assert!(!sliced.contains("--lines 0"), "contradictory --lines 0 hint:\n{sliced}");
         assert!(sliced.contains("omit --lines"), "expected omit --lines hint:\n{sliced}");
+
+        let utf8_fenced = "αβγδε\n```rust\nlet 变量 = \"测试\";\nlet more = 42;\n```\n";
+        let char_cut = apply_max_chars(utf8_fenced.to_string(), 22);
+        assert!(char_cut.contains("αβγδε"));
+        assert!(char_cut.contains("truncated at"));
+        let fences = char_cut
+            .lines()
+            .filter(|l| l.trim_start().starts_with("```"))
+            .count();
+        assert_eq!(fences % 2, 0, "unbalanced fence in utf8 char cut:\n{char_cut}");
     }
 }
