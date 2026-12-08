@@ -1189,12 +1189,14 @@
 
   const BUILTIN_LANGS = new Set(["en", "ja", "zh"]);
   const SUPPORTED_LANGS = new Set(["en", "ja", "zh"]);
+  const RESERVED_LANG_CODES = new Set(["__proto__", "constructor", "prototype", "tostring", "valueof", "hasownproperty"]);
+  const SINGLE_UNIT_KEYS = new Set(["unit.turn", "unit.cmd", "unit.command", "unit.batch", "unit.run", "unit.web"]);
   const LANG_LOCALES = Object.assign(Object.create(null), {
     en: "en-US",
     ja: "ja-JP",
     zh: "zh-CN"
   });
-  const I18N = {
+  const I18N = Object.assign(Object.create(null), {
     en: {
       "live.polling": "Polling every 1.5s",
       "live.active": "Live · polling every 1.5s",
@@ -1309,8 +1311,10 @@
       "share.hostPrefix": "Host: {host}",
       "share.allHosts": "All active hosts",
       "share.timeSub1": "Est. · {turns} + {builtin} built-in",
+      "share.timeSub2": "{spawnMs}ms/spawn · {turnS}s/turn",
       "share.moneySub1": "Est. · ~{tok} input tok · {preset}",
       "share.moneySub2": "${rate}/M input tokens",
+      "share.moneySub2Turns": "${rate}/M · {turnKTok}K tok/turn",
       "share.turnsSub1": "{cmds} in {batches}",
       "share.footerHosts": "Hosts: {hosts}",
       "share.footerDefault": "Local Windows MCP shell + web telemetry",
@@ -1453,8 +1457,10 @@
       "share.hostPrefix": "ホスト: {host}",
       "share.allHosts": "全アクティブホスト",
       "share.timeSub1": "推定 · {turns} + ビルトイン {builtin} 件",
+      "share.timeSub2": "{spawnMs}ms/起動 · {turnS}秒/ターン",
       "share.moneySub1": "推定 · 約 {tok} 入力 tok · {preset}",
       "share.moneySub2": "${rate}/M 入力トークン",
+      "share.moneySub2Turns": "${rate}/M · {turnKTok}K tok/ターン",
       "share.turnsSub1": "{cmds} / {batches}",
       "share.footerHosts": "ホスト: {hosts}",
       "share.footerDefault": "ローカル Windows MCP シェル + Web テレメトリ",
@@ -1470,18 +1476,12 @@
       "toast.stopFail": "停止失敗: {msg}",
       "toast.pngCopied": "PNG をクリップボードにコピーしました",
       "toast.pngBlocked": "PNG コピーがブロックされました — PNG 保存をご利用ください",
-      "unit.turn.one": "{n} ターン",
-      "unit.turn.many": "{n} ターン",
-      "unit.cmd.one": "{n} 件",
-      "unit.cmd.many": "{n} 件",
-      "unit.command.one": "{n} コマンド",
-      "unit.command.many": "{n} コマンド",
-      "unit.batch.one": "{n} バッチ",
-      "unit.batch.many": "{n} バッチ",
-      "unit.run.one": "{n} 回",
-      "unit.run.many": "{n} 回",
-      "unit.web.one": "Web 取得 {n} 件",
-      "unit.web.many": "Web 取得 {n} 件"
+      "unit.turn": "{n} ターン",
+      "unit.cmd": "{n} 件",
+      "unit.command": "{n} コマンド",
+      "unit.batch": "{n} バッチ",
+      "unit.run": "{n} 回",
+      "unit.web": "Web 取得 {n} 件"
     },
     zh: {
       "live.polling": "每 1.5 秒轮询",
@@ -1597,8 +1597,10 @@
       "share.hostPrefix": "主机: {host}",
       "share.allHosts": "所有活跃主机",
       "share.timeSub1": "估算 · {turns} + {builtin} 次内置",
+      "share.timeSub2": "{spawnMs}ms/启动 · {turnS}秒/轮",
       "share.moneySub1": "估算 · 约 {tok} 输入 tok · {preset}",
       "share.moneySub2": "${rate}/M 输入 tokens",
+      "share.moneySub2Turns": "${rate}/M · {turnKTok}K tok/轮",
       "share.turnsSub1": "{cmds} / {batches}",
       "share.footerHosts": "主机: {hosts}",
       "share.footerDefault": "本地 Windows MCP Shell + 网页统计",
@@ -1614,20 +1616,14 @@
       "toast.stopFail": "停止失败: {msg}",
       "toast.pngCopied": "PNG 已复制到剪贴板",
       "toast.pngBlocked": "复制 PNG 被阻止 — 请使用下载 PNG",
-      "unit.turn.one": "{n} 轮",
-      "unit.turn.many": "{n} 轮",
-      "unit.cmd.one": "{n} 条",
-      "unit.cmd.many": "{n} 条",
-      "unit.command.one": "{n} 条命令",
-      "unit.command.many": "{n} 条命令",
-      "unit.batch.one": "{n} 个批次",
-      "unit.batch.many": "{n} 个批次",
-      "unit.run.one": "{n} 次",
-      "unit.run.many": "{n} 次",
-      "unit.web.one": "{n} 次网页抓取",
-      "unit.web.many": "{n} 次网页抓取"
+      "unit.turn": "{n} 轮",
+      "unit.cmd": "{n} 条",
+      "unit.command": "{n} 条命令",
+      "unit.batch": "{n} 个批次",
+      "unit.run": "{n} 次",
+      "unit.web": "{n} 次网页抓取"
     }
-  };
+  });
 
   function sanitizeLocaleTag(tag, fallback) {
     if (typeof tag === "string" && tag.trim()) {
@@ -1646,14 +1642,14 @@
     for (const pack of packs) {
       if (!pack || typeof pack !== "object") continue;
       const code = typeof pack.code === "string" ? pack.code.trim().toLowerCase() : "";
-      if (!/^[a-z][a-z0-9_-]{1,15}$/.test(code)) continue;
+      if (!/^[a-z][a-z0-9_-]{1,15}$/.test(code) || RESERVED_LANG_CODES.has(code)) continue;
       const src = pack.strings;
       if (!src || typeof src !== "object" || Array.isArray(src)) continue;
 
       const clean = Object.create(null);
       let count = 0;
       for (const k of Object.keys(src)) {
-        if (!Object.prototype.hasOwnProperty.call(I18N.en, k)) continue;
+        if (!Object.prototype.hasOwnProperty.call(I18N.en, k) && !SINGLE_UNIT_KEYS.has(k)) continue;
         const v = src[k];
         if (typeof v === "string" && v.length <= 1024) {
           clean[k] = v;
@@ -1727,7 +1723,16 @@
   function fmtUnit(unitKey, n) {
     const num = Math.round(Number(n) || 0);
     const suffix = num === 1 ? "one" : "many";
-    return tr(`unit.${unitKey}.${suffix}`, { n: fmtInt(num) });
+    const dict = I18N[st.lang] || I18N.en;
+    const pluralKey = `unit.${unitKey}.${suffix}`;
+    if (Object.prototype.hasOwnProperty.call(dict, pluralKey)) {
+      return tr(pluralKey, { n: fmtInt(num) });
+    }
+    const singleKey = `unit.${unitKey}`;
+    if (Object.prototype.hasOwnProperty.call(dict, singleKey)) {
+      return tr(singleKey, { n: fmtInt(num) });
+    }
+    return tr(pluralKey, { n: fmtInt(num) });
   }
 
   function applyStaticI18n() {
@@ -1757,6 +1762,7 @@
     if (st.snap) {
       renderAll();
       if ($("estPopover").classList.contains("open")) renderPopoverInputs();
+      if ($("shareModal").classList.contains("open")) drawShareCard();
     }
   }
 
@@ -2749,7 +2755,7 @@
         val: fmtDurationSec(est.timeSec),
         color: "#F2F2F0",
         sub1: tr("share.timeSub1", { turns: fmtUnit("turn", t.turns_avoided), builtin: fmtInt(t.builtin_jobs) }),
-        sub2: `${Math.round(st.spawnMs)}ms/spawn · ${st.turnS}s/turn`
+        sub2: tr("share.timeSub2", { spawnMs: Math.round(st.spawnMs), turnS: st.turnS })
       },
       {
         x: 636, y: 144,
@@ -2758,7 +2764,7 @@
         color: "#F2F2F0",
         sub1: tr("share.moneySub1", { tok: fmtTok(est.tokens), preset: activePresetLabel() }),
         sub2: st.turnKTok > 0
-          ? `$${est.rate.toFixed(2)}/M · ${st.turnKTok}K tok/turn`
+          ? tr("share.moneySub2Turns", { rate: est.rate.toFixed(2), turnKTok: st.turnKTok })
           : tr("share.moneySub2", { rate: est.rate.toFixed(2) })
       },
       {

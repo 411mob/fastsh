@@ -25,6 +25,7 @@ const MAX_BODY_BYTES: usize = 64 * 1024;
 const MAX_CONCURRENT_CONNS: usize = 32;
 const MAX_LOCALE_FILES: usize = 32;
 const MAX_LOCALE_SCAN_ENTRIES: usize = 128;
+const MAX_LOCALE_DIR_ENTRIES: usize = 512;
 const MAX_LOCALE_FILE_BYTES: u64 = 128 * 1024;
 const MAX_LOCALE_NAME_CHARS: usize = 40;
 const MAX_LOCALE_TAG_CHARS: usize = 32;
@@ -119,9 +120,17 @@ fn is_valid_lang_code(stem: &str) -> bool {
     if !bytes[0].is_ascii_alphabetic() {
         return false;
     }
-    bytes
+    if !bytes
         .iter()
         .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+    {
+        return false;
+    }
+    let low = stem.to_ascii_lowercase();
+    !matches!(
+        low.as_str(),
+        "__proto__" | "constructor" | "prototype" | "tostring" | "valueof" | "hasownproperty"
+    )
 }
 
 fn is_reparse_point(meta: &fs::Metadata) -> bool {
@@ -147,7 +156,7 @@ fn load_custom_locales_from_dir(dir: &Path) -> Vec<CustomLocalePack> {
     };
 
     let mut entries: Vec<(String, PathBuf)> = Vec::new();
-    for entry in read_dir.flatten() {
+    for entry in read_dir.take(MAX_LOCALE_DIR_ENTRIES).flatten() {
         let path = entry.path();
         let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
             continue;
@@ -195,7 +204,8 @@ fn load_custom_locales_from_dir(dir: &Path) -> Vec<CustomLocalePack> {
         if raw.len() as u64 > MAX_LOCALE_FILE_BYTES {
             continue;
         }
-        let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+        let json_bytes = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw);
+        let Ok(val) = serde_json::from_slice::<serde_json::Value>(json_bytes) else {
             continue;
         };
         let Some(obj) = val.as_object() else {
@@ -1129,7 +1139,7 @@ mod tests {
     #[test]
     fn ui_html_exposes_language_selector_and_english_fallback_i18n() {
         assert!(UI_HTML_TEMPLATE.contains("id=\"langSel\""));
-        assert!(UI_HTML_TEMPLATE.contains("const I18N = {"));
+        assert!(UI_HTML_TEMPLATE.contains("const I18N = Object.assign(Object.create(null), {"));
         assert!(UI_HTML_TEMPLATE.contains("function tr(key, vars)"));
         assert!(UI_HTML_TEMPLATE.contains("I18N.en"));
         assert!(UI_HTML_TEMPLATE.contains("fastsh_lang"));
@@ -1154,7 +1164,15 @@ mod tests {
             r#"{"name":"繁體中文","locale":"zh-TW","strings":{"hdr.share":"分享"}}"#,
         )
         .unwrap();
-        // Invalid filename stem, malformed JSON, flat JSON, and oversized file are skipped
+        // UTF-8 BOM-prefixed JSON (common from Notepad / PowerShell 5.1) loads cleanly
+        fs::write(
+            dir.join("de.json"),
+            "\u{FEFF}{\"name\":\"Deutsch\",\"locale\":\"de-DE\",\"strings\":{\"hdr.share\":\"Teilen\"}}",
+        )
+        .unwrap();
+        // Reserved JS keys and invalid filename stems, malformed JSON, flat JSON, and oversized file are skipped
+        fs::write(dir.join("constructor.json"), r#"{"name":"Bad","strings":{"hdr.share":"x"}}"#).unwrap();
+        fs::write(dir.join("prototype.json"), r#"{"name":"Bad","strings":{"hdr.share":"x"}}"#).unwrap();
         fs::write(dir.join("a.json"), r#"{"name":"Short","strings":{"hdr.share":"x"}}"#).unwrap();
         fs::write(dir.join("bad name.json"), r#"{"name":"Bad","strings":{"hdr.share":"x"}}"#).unwrap();
         fs::write(dir.join("broken.json"), "{not valid json").unwrap();
@@ -1163,13 +1181,15 @@ mod tests {
         fs::write(dir.join("huge.json"), huge).unwrap();
 
         let packs = load_custom_locales_from_dir(&dir);
-        assert_eq!(packs.len(), 2);
-        assert_eq!(packs[0].code, "ko");
-        assert_eq!(packs[0].name, "한국어");
-        assert_eq!(packs[0].locale.as_deref(), Some("ko-KR"));
-        assert!(!packs[0].strings.contains_key("__proto__"));
-        assert!(!packs[0].strings.contains_key("bad_num"));
-        assert_eq!(packs[1].code, "zh-tw");
+        assert_eq!(packs.len(), 3);
+        assert_eq!(packs[0].code, "de");
+        assert_eq!(packs[0].strings.get("hdr.share").map(String::as_str), Some("Teilen"));
+        assert_eq!(packs[1].code, "ko");
+        assert_eq!(packs[1].name, "한국어");
+        assert_eq!(packs[1].locale.as_deref(), Some("ko-KR"));
+        assert!(!packs[1].strings.contains_key("__proto__"));
+        assert!(!packs[1].strings.contains_key("bad_num"));
+        assert_eq!(packs[2].code, "zh-tw");
 
         let rendered = render_ui_html("tok123", &dir);
         assert!(!rendered.contains("__FASTSH_CUSTOM_LOCALES__"));
