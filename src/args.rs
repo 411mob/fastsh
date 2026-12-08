@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArgType {
     /// Boolean / countable switch (`-a`, `--raw`).
@@ -127,13 +125,6 @@ pub struct ParsedArgs {
 impl ParsedArgs {
     pub fn has(&self, id: &str) -> bool {
         self.occurrences.iter().any(|(occ_id, _)| *occ_id == id)
-    }
-
-    pub fn count(&self, id: &str) -> usize {
-        self.occurrences
-            .iter()
-            .filter(|(occ_id, _)| *occ_id == id)
-            .count()
     }
 
     pub fn last_str(&self, id: &str) -> Option<&str> {
@@ -679,7 +670,12 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(p.count("ignore_env"), 1);
+        assert_eq!(
+            p.occurrences()
+                .filter(|(id, _)| *id == "ignore_env")
+                .count(),
+            1
+        );
         assert_eq!(p.positionals(), &["FOO=1", "rg", "-i", "pat"]);
 
         // Bare "-" stops parsing when stop_at_first_positional is true

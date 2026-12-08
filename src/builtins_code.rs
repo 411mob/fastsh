@@ -11,10 +11,8 @@ use grep_regex::RegexMatcherBuilder;
 use serde_json::{Map, Number, Value};
 
 use crate::args::{FlagSpec, ParseOptions, PosixArgParser};
-use crate::shell::{
-    arg_strings, canonicalize_clean, check_path_within_root_access, format_path_display, ExecCtx,
-    PathAccess,
-};
+use crate::shell::search::{WalkConfig, WorkspaceWalk};
+use crate::shell::{arg_strings, canonicalize_clean, format_path_display, ExecCtx, PathAccess};
 use crate::workspace_cache;
 
 const MAX_JQ_DEPTH: usize = 128;
@@ -1674,6 +1672,7 @@ pub(crate) fn run_outline_sync(
     }
 
     let mut files = Vec::new();
+    let mut skipped_ignored = 0usize;
     for t in &targets {
         if ctx.stats.abort_flag.load(Ordering::Relaxed) {
             return (124, String::new(), String::new());
@@ -1686,47 +1685,35 @@ pub(crate) fn run_outline_sync(
             files.push((full, false));
         } else if full.is_dir() {
             let walk_root = canonicalize_clean(&full).unwrap_or_else(|_| full.clone());
-            let cache = workspace_cache::global();
-            if let Some(tree) = cache.get_tree(&walk_root, false, false, None) {
-                for e in tree.entries.iter().filter(|e| e.is_file && ctx.root.as_ref().is_none_or(|r| check_path_within_root_access(r, &e.abs_path, PathAccess::Read).is_ok())) {
-                    if ctx.stats.abort_flag.load(Ordering::Relaxed) {
-                        return (124, String::new(), String::new());
-                    }
-                    files.push((e.abs_path.clone(), true));
-                }
-            } else {
-                let ticket = if ctx.root.is_none() {
-                    cache.begin_watched_walk(&walk_root)
-                } else {
-                    None
-                };
-                let mut tree_entries = Vec::new();
-                let mut walk_failed = false;
-                let roots = [walk_root.clone()];
-                let apply_default_noise = !crate::shell::root_has_gitignore(&roots);
-                for entry in crate::shell::build_walk(&roots, true, false, false, None, apply_default_noise, 4).build() {
-                    if ctx.stats.abort_flag.load(Ordering::Relaxed) {
-                        return (124, String::new(), String::new());
-                    }
-                    let Ok(e) = entry else {
-                        walk_failed = true;
-                        continue;
-                    };
-                    let (ft, depth) = (e.file_type(), e.depth());
-                    let (is_f, is_d, is_l) = (ft.is_some_and(|t| t.is_file()), ft.is_some_and(|t| t.is_dir()), ft.is_some_and(|t| t.is_symlink()));
-                    let p = e.into_path();
-                    if ctx.root.as_ref().is_none_or(|r| check_path_within_root_access(r, &p, PathAccess::Read).is_ok()) {
-                        if is_f { files.push((p.clone(), ticket.is_some())); }
-                        if ticket.is_some() && (is_f || (is_d && depth > 0)) {
-                            tree_entries.push(workspace_cache::CachedFileEntry { abs_path: p.clone(), rel_path: format_path_display(&walk_root, &p), file_name: p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string(),
-                                ext_lower: if is_f { p.extension().and_then(|x| x.to_str()).map(|x| x.to_ascii_lowercase()).unwrap_or_default() } else { String::new() }, is_dir: is_d, is_file: is_f, is_symlink: is_l });
-                        }
-                    }
-                }
-                if !walk_failed && ticket.is_some() { cache.put_tree(&walk_root, false, false, None, tree_entries, 0, ticket); }
+            let roots = [walk_root];
+            let walk_cfg = WalkConfig {
+                roots: &roots,
+                cwd,
+                standard_filters: true,
+                hidden: false,
+                no_ignore: false,
+                max_depth: None,
+                globs: &[],
+                types: &[],
+            };
+            let outcome = match WorkspaceWalk::collect_files(&walk_cfg, ctx, true, false) {
+                Ok(o) => o,
+                Err(msg) => return (1, String::new(), format!("outline: {msg}\n")),
+            };
+            if outcome.aborted {
+                return (124, String::new(), String::new());
+            }
+            skipped_ignored += outcome.skipped_ignored;
+            for f in outcome.files {
+                files.push((f.abs_path, f.watched));
             }
         } else {
             return (1, String::new(), format!("outline: {t}: not found\n"));
+        }
+    }
+    if skipped_ignored > 0 {
+        if let Ok(mut h) = ctx.stats.hint.lock() {
+            *h = Some(format!("{skipped_ignored} hidden/ignored skipped"));
         }
     }
     files.sort();
@@ -2156,6 +2143,83 @@ mod tests {
         }
 
         crate::workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn outline_uses_workspace_walk_gitignore_hint_and_root_fence() {
+        let base = std::env::temp_dir().join(format!("fastsh_outline_walk_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        let outside = base.join("outside");
+        fs::create_dir_all(repo.join("src").join("ignored_sub")).unwrap();
+        fs::create_dir_all(repo.join("ignored_dir")).unwrap();
+        fs::create_dir_all(repo.join(".hidden_dir")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        fs::write(repo.join(".gitignore"), "ignored_dir/\nignored_sub/\n").unwrap();
+        fs::write(repo.join("src").join("lib.rs"), "pub fn visible_api() {}\n").unwrap();
+        fs::write(
+            repo.join("src").join("ignored_sub").join("skip.rs"),
+            "pub fn ignored_sub_api() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("ignored_dir").join("skip.rs"),
+            "pub fn ignored_dir_api() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join(".hidden_dir").join("secret.rs"),
+            "pub fn hidden_api() {}\n",
+        )
+        .unwrap();
+        fs::write(outside.join("secret.rs"), "pub fn outside_secret() {}\n").unwrap();
+
+        #[cfg(windows)]
+        let _ = std::os::windows::fs::symlink_file(
+            outside.join("secret.rs"),
+            repo.join("src").join("escape.rs"),
+        );
+
+        let repo_str = repo.to_string_lossy().into_owned();
+        let cold = crate::shell::run_command_with_root("outline .", Some(&repo_str), None, Some(&repo))
+            .await
+            .unwrap();
+        assert_eq!(cold.exit_code, 0, "stderr: {}", cold.stderr);
+        assert!(cold.stdout.contains("visible_api"), "cold: {}", cold.stdout);
+        assert!(!cold.stdout.contains("ignored_dir_api"), "cold: {}", cold.stdout);
+        assert!(!cold.stdout.contains("ignored_sub_api"), "cold: {}", cold.stdout);
+        assert!(!cold.stdout.contains("hidden_api"), "cold: {}", cold.stdout);
+        assert!(!cold.stdout.contains("outside_secret"), "cold: {}", cold.stdout);
+        assert!(
+            cold.hint.as_deref().unwrap_or("").contains("hidden/ignored skipped"),
+            "hint: {:?}",
+            cold.hint
+        );
+
+        let warm = crate::shell::run_command_with_root("outline .", Some(&repo_str), None, Some(&repo))
+            .await
+            .unwrap();
+        assert_eq!(warm.exit_code, 0, "stderr: {}", warm.stderr);
+        assert_eq!(warm.stdout, cold.stdout);
+        assert!(
+            warm.hint.as_deref().unwrap_or("").contains("hidden/ignored skipped"),
+            "warm hint: {:?}",
+            warm.hint
+        );
+
+        // Ancestor `.gitignore` discovery when walking subdirectory `src/`
+        let sub_str = repo.join("src").to_string_lossy().into_owned();
+        let sub = crate::shell::run_command("outline .", Some(&sub_str), None)
+            .await
+            .unwrap();
+        assert_eq!(sub.exit_code, 0, "stderr: {}", sub.stderr);
+        assert!(sub.stdout.contains("visible_api"), "sub: {}", sub.stdout);
+        assert!(!sub.stdout.contains("ignored_sub_api"), "sub: {}", sub.stdout);
+
+        crate::workspace_cache::global().unwatch_root(&repo);
+        crate::workspace_cache::global().unwatch_root(&repo.join("src"));
         let _ = fs::remove_dir_all(&base);
     }
 }

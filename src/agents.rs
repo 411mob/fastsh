@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JsonServerShape {
     /// `{ "command": "<exe>", "args": [...] }`
@@ -14,7 +12,6 @@ pub enum JsonServerShape {
 pub enum HomeBase {
     UserProfile,
     AppData,
-    LocalAppData,
     XdgConfig,
     HermesHome,
     PiAgentHome,

@@ -64,7 +64,7 @@ pub(super) fn is_default_noise_dir(name: &str) -> bool {
 }
 
 /// Checks whether any root or its ancestor directories contain `.git`, `.gitignore`, or `.ignore`.
-pub(crate) fn root_has_gitignore(roots: &[PathBuf]) -> bool {
+pub(super) fn root_has_gitignore(roots: &[PathBuf]) -> bool {
     roots.iter().any(|r| {
         r.ancestors().any(|anc| {
             anc.join(".gitignore").is_file() || anc.join(".git").exists() || anc.join(".ignore").is_file()
@@ -82,7 +82,7 @@ fn emit_skipped_hint(stats: &ExecStats, skipped: usize, flag_hint: &str) {
     }
 }
 
-pub(crate) fn build_walk(
+fn build_walk(
     roots: &[PathBuf],
     standard_filters: bool,
     hidden: bool,
@@ -157,7 +157,6 @@ fn matches_types(ext_lower: &str, types: &[String]) -> bool {
 // Unified `WorkspaceWalk`
 // ============================================================================
 
-#[allow(dead_code)]
 pub(crate) struct WalkConfig<'a> {
     pub roots: &'a [PathBuf],
     pub cwd: &'a Path,
@@ -169,7 +168,6 @@ pub(crate) struct WalkConfig<'a> {
     pub types: &'a [String],
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub(crate) struct WalkedFile {
     pub abs_path: PathBuf,
@@ -182,7 +180,6 @@ pub(crate) struct WalkedFile {
     pub watched: bool,
 }
 
-#[allow(dead_code)]
 pub(crate) struct WalkOutcome {
     pub files: Vec<WalkedFile>,
     pub skipped_ignored: usize,

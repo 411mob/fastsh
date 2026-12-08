@@ -106,7 +106,6 @@ impl HomePaths {
         match base {
             HomeBase::UserProfile => &self.user_profile,
             HomeBase::AppData => &self.appdata,
-            HomeBase::LocalAppData => &self.local_appdata,
             HomeBase::XdgConfig => &self.xdg_config,
             HomeBase::HermesHome => &self.hermes_home,
             HomeBase::PiAgentHome => &self.pi_agent_home,

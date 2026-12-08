@@ -26,7 +26,6 @@ pub(crate) use fs_ops::{
     arg_strings, format_path_display, read_text_inputs, stdin_is_connected,
 };
 pub use preprocess::preprocess_command;
-pub(crate) use search::{build_walk, root_has_gitignore};
 
 /// Cancellation handle wired to MCP `RequestContext.ct` or batch cancellation.
 #[derive(Clone, Default)]
@@ -68,7 +67,6 @@ pub struct SourceRef {
     pub kind: String,
     pub query: Option<String>,
     pub keep_links: bool,
-    #[allow(dead_code)]
     pub filtered: bool,
 }
 
@@ -2116,7 +2114,7 @@ mod tests {
         )
         .unwrap();
         // With ancestor `.gitignore` discovered, `root_has_gitignore(&[base/src])` is true
-        assert!(root_has_gitignore(&[base.join("src")]));
+        assert!(search::root_has_gitignore(&[base.join("src")]));
         let _ = cwd_sub;
 
         // 4. Symlink preservation in cache (`fd -t l` across cold and warm walks)
