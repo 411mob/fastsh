@@ -19,6 +19,7 @@ use crate::workspace_cache;
 const MAX_SESSION_BUF_BYTES: usize = 1024 * 1024;
 const EOF_DRAIN_GRACE_MS: u64 = 100;
 const MAX_SESSIONS: usize = 32;
+const REGEX_SCAN_OVERLAP_BYTES: usize = 2048;
 
 fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -39,12 +40,13 @@ enum WaitForSpec {
 }
 
 enum SessionLaunch {
-    Direct(PathBuf, Vec<OsString>),
+    Direct(PathBuf, Vec<OsString>, HashMap<OsString, OsString>),
     CmdRaw(String),
 }
 
 struct SessionOutputState {
     buf: VecDeque<u8>,
+    base_offset: u64,
     exited: bool,
     exit_code: Option<i32>,
     stdout_eof: bool,
@@ -57,18 +59,115 @@ impl SessionOutputState {
         self.exited && self.stdout_eof && self.stderr_eof
     }
 
-    fn push_bytes(&mut self, data: &[u8]) {
-        if !data.is_empty() {
-            self.generation = self.generation.wrapping_add(1);
-        }
-        for &b in data {
-            if self.buf.len() >= MAX_SESSION_BUF_BYTES {
-                self.buf.pop_front();
+    fn end_offset(&self) -> u64 {
+        self.base_offset.saturating_add(self.buf.len() as u64)
+    }
+
+    fn trim_front_utf8_continuations(&mut self) -> usize {
+        let mut popped = 0usize;
+        while popped < 3 {
+            match self.buf.front() {
+                Some(&b) if (b & 0b1100_0000) == 0b1000_0000 => {
+                    self.buf.pop_front();
+                    popped += 1;
+                }
+                _ => break,
             }
-            self.buf.push_back(b);
+        }
+        popped
+    }
+
+    fn push_bytes(&mut self, data: &[u8]) {
+        self.push_bytes_with_cap(data, MAX_SESSION_BUF_BYTES);
+    }
+
+    fn push_bytes_with_cap(&mut self, data: &[u8], cap: usize) {
+        if data.is_empty() || cap == 0 {
+            return;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        if data.len() >= cap {
+            let drop_old = self.buf.len();
+            let skip_new = data.len() - cap;
+            self.buf.clear();
+            self.buf.extend(&data[skip_new..]);
+            let extra = self.trim_front_utf8_continuations();
+            self.base_offset = self
+                .base_offset
+                .saturating_add((drop_old + skip_new + extra) as u64);
+            return;
+        }
+        let total = self.buf.len() + data.len();
+        if total > cap {
+            let drop_n = total - cap;
+            self.buf.drain(..drop_n);
+            self.buf.extend(data);
+            let extra = self.trim_front_utf8_continuations();
+            self.base_offset = self.base_offset.saturating_add((drop_n + extra) as u64);
+        } else {
+            self.buf.extend(data);
         }
     }
 
+    /// Extracts an incremental window starting up to `REGEX_SCAN_OVERLAP_BYTES` before `cursor`,
+    /// aligned to a UTF-8 char boundary and (when a newline exists in the overlap) to line start.
+    /// Returns `(text, prev_byte_or_nl, end_offset, generation)`.
+    fn snapshot_window_from(&self, cursor: u64) -> (String, u8, u64, u64) {
+        let end = self.end_offset();
+        if self.buf.is_empty() || cursor >= end {
+            return (String::new(), b'\n', end, self.generation);
+        }
+        let raw_from = cursor
+            .saturating_sub(REGEX_SCAN_OVERLAP_BYTES as u64)
+            .max(self.base_offset);
+        let mut start_idx = (raw_from - self.base_offset) as usize;
+        let cursor_idx = (cursor.max(self.base_offset) - self.base_offset)
+            .min(self.buf.len() as u64) as usize;
+
+        // Skip up to 3 leading UTF-8 continuation bytes so we start on a char boundary.
+        let mut skipped = 0usize;
+        while start_idx < self.buf.len() && skipped < 3 {
+            if (self.buf[start_idx] & 0b1100_0000) == 0b1000_0000 {
+                start_idx += 1;
+                skipped += 1;
+            } else {
+                break;
+            }
+        }
+
+        // Align to a newline inside [start_idx .. cursor_idx] so multi-line `^` anchors stay exact
+        // and no ANSI CSI sequence is split across the window start.
+        if start_idx > 0 && self.buf[start_idx - 1] != b'\n' {
+            if let Some(rel_nl) = (start_idx..cursor_idx).position(|idx| self.buf[idx] == b'\n') {
+                start_idx += rel_nl + 1;
+            }
+        }
+
+        let at_line_start = start_idx == 0 || self.buf[start_idx - 1] == b'\n';
+        let prev_byte = if !at_line_start {
+            let b = self.buf[start_idx - 1];
+            if b.is_ascii() && b != 0x1b { b } else { b'x' }
+        } else {
+            b'\n'
+        };
+
+        let mut bytes = Vec::with_capacity(self.buf.len() - start_idx);
+        let (a, b) = self.buf.as_slices();
+        if start_idx < a.len() {
+            bytes.extend_from_slice(&a[start_idx..]);
+            bytes.extend_from_slice(b);
+        } else {
+            bytes.extend_from_slice(&b[start_idx - a.len()..]);
+        }
+        (
+            String::from_utf8_lossy(&bytes).into_owned(),
+            prev_byte,
+            end,
+            self.generation,
+        )
+    }
+
+    #[cfg(test)]
     fn snapshot_string(&self) -> String {
         if self.buf.is_empty() {
             return String::new();
@@ -84,7 +183,9 @@ impl SessionOutputState {
         if self.buf.is_empty() {
             return String::new();
         }
+        let len = self.buf.len();
         let bytes: Vec<u8> = self.buf.drain(..).collect();
+        self.base_offset = self.base_offset.saturating_add(len as u64);
         String::from_utf8_lossy(&bytes).into_owned()
     }
 }
@@ -292,8 +393,8 @@ impl SessionManager {
         let launch = resolve_session_command(cmd, &resolved_cwd, &env)?;
 
         let mut child = match launch {
-            SessionLaunch::Direct(program, args) => {
-                ManagedChild::spawn(&program, &args, &resolved_cwd, &env)?
+            SessionLaunch::Direct(program, args, launch_env) => {
+                ManagedChild::spawn(&program, &args, &resolved_cwd, &launch_env)?
             }
             SessionLaunch::CmdRaw(raw_cmd) => {
                 ManagedChild::spawn_cmd_raw(&raw_cmd, &resolved_cwd, &env)?
@@ -308,6 +409,7 @@ impl SessionManager {
         let shared = Arc::new((
             Mutex::new(SessionOutputState {
                 buf: VecDeque::with_capacity(4096),
+                base_offset: 0,
                 exited: false,
                 exit_code: None,
                 stdout_eof: false,
@@ -442,11 +544,13 @@ impl SessionManager {
         };
 
         let ms = t0.elapsed().as_millis();
-        let status = match (exited, exit_code, wait_for.is_some() && !matched) {
-            (true, Some(code), _) => format!("exited {code}"),
-            (_, _, true) => format!("pid {pid} · wait_for timed out"),
-            _ => format!("pid {pid}"),
-        };
+        let status = format_session_status(
+            &id,
+            Some(pid),
+            exited,
+            exit_code,
+            wait_for.is_some() && !matched,
+        );
         let header = format!("session {id} started (pid {pid})\n");
         let footer = format!("[{ms}ms · session {id} · {status}]");
         let max_bytes = output::configured_max_output_bytes(output::DEFAULT_RUN_MAX_OUTPUT_BYTES);
@@ -503,11 +607,13 @@ impl SessionManager {
         };
 
         let ms = t0.elapsed().as_millis();
-        let status = match (exited, exit_code, wait_for.is_some() && !matched) {
-            (true, Some(code), _) => format!("exited {code}"),
-            (_, _, true) => "running · wait_for timed out".to_string(),
-            _ => "running".to_string(),
-        };
+        let status = format_session_status(
+            id,
+            None,
+            exited,
+            exit_code,
+            wait_for.is_some() && !matched,
+        );
         let footer = format!("[{ms}ms · session {id} · {status}]");
         let max_bytes = output::configured_max_output_bytes(output::DEFAULT_RUN_MAX_OUTPUT_BYTES);
         let clean = if max_bytes == 0 {
@@ -580,11 +686,13 @@ impl SessionManager {
         };
 
         let ms = t0.elapsed().as_millis();
-        let status = match (exited, exit_code, wait_for.is_some() && !matched) {
-            (true, Some(code), _) => format!("exited {code}"),
-            (_, _, true) => "running · wait_for timed out".to_string(),
-            _ => "running".to_string(),
-        };
+        let status = format_session_status(
+            id,
+            None,
+            exited,
+            exit_code,
+            wait_for.is_some() && !matched,
+        );
         let footer = format!("[{ms}ms · session {id} · {status}]");
         let max_bytes = output::configured_max_output_bytes(output::DEFAULT_RUN_MAX_OUTPUT_BYTES);
         let clean = if max_bytes == 0 {
@@ -645,6 +753,26 @@ impl SessionManager {
         }
         out.push_str(&footer);
         Ok(out)
+    }
+}
+
+fn format_session_status(
+    id: &str,
+    pid: Option<u32>,
+    exited: bool,
+    exit_code: Option<i32>,
+    wait_for_timed_out: bool,
+) -> String {
+    match (exited, exit_code, wait_for_timed_out, pid) {
+        (true, code, _, _) => format!("exited {}", code.unwrap_or(1)),
+        (false, _, true, Some(p)) => format!(
+            "pid {p} · wait_for timed out — session still running; call session(action=\"kill\", id=\"{id}\") to stop"
+        ),
+        (false, _, true, None) => format!(
+            "running · wait_for timed out — session still running; call session(action=\"kill\", id=\"{id}\") to stop"
+        ),
+        (false, _, false, Some(p)) => format!("pid {p}"),
+        (false, _, false, None) => "running".to_string(),
     }
 }
 
@@ -789,21 +917,42 @@ fn wait_for_session_condition(
         WaitForSpec::Regex(matcher) => {
             let matched;
             let mut guard = lock_unpoisoned(lock);
+            let mut scan_cursor = guard.base_offset;
+            let mut last_gen: Option<u64> = None;
             loop {
-                let snap = guard.snapshot_string();
-                let snap_gen = guard.generation;
-                drop(guard);
-
-                let cleaned = output::strip_ansi(&snap);
-                if matcher.is_match(cleaned.as_bytes()).unwrap_or(false) {
-                    matched = true;
-                    guard = lock_unpoisoned(lock);
-                    break;
-                }
-
-                guard = lock_unpoisoned(lock);
-                if guard.generation != snap_gen {
-                    continue;
+                let current_gen = guard.generation;
+                if last_gen != Some(current_gen) {
+                    let (snap, prev_byte, end_offset, snap_gen) =
+                        guard.snapshot_window_from(scan_cursor);
+                    last_gen = Some(snap_gen);
+                    if !snap.is_empty() {
+                        drop(guard);
+                        let cleaned = output::strip_ansi(&snap);
+                        let is_hit = if prev_byte == b'\n' {
+                            matcher.is_match(cleaned.as_bytes()).unwrap_or(false)
+                        } else {
+                            let mut guarded = Vec::with_capacity(cleaned.len() + 1);
+                            guarded.push(prev_byte);
+                            guarded.extend_from_slice(cleaned.as_bytes());
+                            matcher
+                                .find_at(&guarded, 1)
+                                .ok()
+                                .flatten()
+                                .is_some()
+                        };
+                        if is_hit {
+                            matched = true;
+                            guard = lock_unpoisoned(lock);
+                            break;
+                        }
+                        scan_cursor = end_offset;
+                        guard = lock_unpoisoned(lock);
+                        if guard.generation != snap_gen {
+                            continue;
+                        }
+                    } else {
+                        scan_cursor = end_offset;
+                    }
                 }
                 if guard.is_fully_finished() {
                     matched = false;
@@ -835,6 +984,67 @@ impl Drop for SessionManager {
     }
 }
 
+fn get_env_case_insensitive(env: &HashMap<OsString, OsString>, key: &str) -> Option<String> {
+    env.iter()
+        .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(key))
+        .map(|(_, v)| v.to_string_lossy().into_owned())
+}
+
+fn set_env_case_insensitive(env: &mut HashMap<OsString, OsString>, key: &str, val: &str) {
+    let existing: Vec<OsString> = env
+        .keys()
+        .filter(|k| k.to_string_lossy().eq_ignore_ascii_case(key))
+        .cloned()
+        .collect();
+    for k in existing {
+        env.remove(&k);
+    }
+    env.insert(OsString::from(key), OsString::from(val));
+}
+
+fn eval_session_word(word: &Word, env: &HashMap<OsString, OsString>) -> Option<String> {
+    let mut s = String::new();
+    for part in word.parts() {
+        match part {
+            WordPart::Text(t) => s.push_str(t),
+            WordPart::Quoted(inner) => {
+                for p in inner {
+                    match p {
+                        WordPart::Text(t) => s.push_str(t),
+                        WordPart::Variable(name) => {
+                            if let Some(val) = get_env_case_insensitive(env, name) {
+                                s.push_str(&val);
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            WordPart::Variable(name) => {
+                if let Some(val) = get_env_case_insensitive(env, name) {
+                    s.push_str(&val);
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(s)
+}
+
+fn try_session_args(words: &[Word], env: &HashMap<OsString, OsString>) -> Option<Vec<String>> {
+    let mut out = Vec::with_capacity(words.len());
+    for w in words {
+        out.push(eval_session_word(w, env)?);
+    }
+    Some(out)
+}
+
+fn is_valid_env_key(key: &str) -> bool {
+    !key.is_empty()
+        && !key.bytes().next().is_some_and(|b| b.is_ascii_digit())
+        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 fn resolve_session_command(
     cmd: &str,
     cwd: &Path,
@@ -843,27 +1053,94 @@ fn resolve_session_command(
     let normalized = shell::preprocess_command(cmd);
     if let Ok(list) = parser::parse(&normalized) {
         if list.items.len() == 1 && !list.items[0].is_async {
-            if let Sequence::Pipeline(p) = &list.items[0].sequence {
-                if !p.negated {
-                    if let PipelineInner::Command(c) = &p.inner {
-                        if c.redirect.is_none() {
-                            if let CommandInner::Simple(s) = &c.inner {
-                                if s.env_vars.is_empty() && !s.args.is_empty() {
-                                    if let Some(parts) = try_literal_args(&s.args) {
-                                        let prog = runner_win::resolve_executable(
-                                            OsStr::new(&parts[0]),
-                                            cwd,
-                                            env,
-                                        )?;
-                                        let args: Vec<OsString> =
-                                            parts.into_iter().skip(1).map(OsString::from).collect();
-                                        return Ok(SessionLaunch::Direct(prog, args));
+            match &list.items[0].sequence {
+                Sequence::ShellVar(_) => {
+                    return Err(
+                        "session command has environment assignments without an executable"
+                            .to_string(),
+                    );
+                }
+                Sequence::Pipeline(p) => {
+                    if !p.negated {
+                        if let PipelineInner::Command(c) = &p.inner {
+                            if c.redirect.is_none() {
+                                if let CommandInner::Simple(s) = &c.inner {
+                                    if s.args.is_empty() {
+                                        if !s.env_vars.is_empty() {
+                                            return Err(
+                                                "session command has environment assignments without an executable"
+                                                    .to_string(),
+                                            );
+                                        }
+                                    } else {
+                                        let mut eff_env = env.clone();
+                                        let mut env_eval_ok = true;
+                                        for ev in &s.env_vars {
+                                            if let Some(val) = eval_session_word(&ev.value, &eff_env) {
+                                                set_env_case_insensitive(&mut eff_env, &ev.name, &val);
+                                            } else {
+                                                env_eval_ok = false;
+                                                break;
+                                            }
+                                        }
+                                        if env_eval_ok {
+                                            if let Some(mut parts) = try_session_args(&s.args, &eff_env) {
+                                                if parts[0].eq_ignore_ascii_case("env")
+                                                    && parts.len() > 1
+                                                    && parts[1]
+                                                        .split_once('=')
+                                                        .is_some_and(|(k, _)| is_valid_env_key(k))
+                                                {
+                                                    let mut idx = 1usize;
+                                                    while idx < parts.len() {
+                                                        if let Some((k, v)) = parts[idx].split_once('=')
+                                                        {
+                                                            if is_valid_env_key(k) {
+                                                                set_env_case_insensitive(
+                                                                    &mut eff_env,
+                                                                    k,
+                                                                    v,
+                                                                );
+                                                                idx += 1;
+                                                                continue;
+                                                            }
+                                                        }
+                                                        break;
+                                                    }
+                                                    if idx >= parts.len() {
+                                                        return Err(
+                                                            "session command has environment assignments without an executable"
+                                                                .to_string(),
+                                                        );
+                                                    }
+                                                    parts.drain(..idx);
+                                                }
+                                                let prog = runner_win::resolve_executable(
+                                                    OsStr::new(&parts[0]),
+                                                    cwd,
+                                                    &eff_env,
+                                                )?;
+                                                let args: Vec<OsString> = parts
+                                                    .into_iter()
+                                                    .skip(1)
+                                                    .map(OsString::from)
+                                                    .collect();
+                                                return Ok(SessionLaunch::Direct(prog, args, eff_env));
+                                            }
+                                        }
+                                        if !s.env_vars.is_empty() {
+                                            return Err(
+                                                "session command with env assignments contains unsupported shell expansion"
+                                                    .to_string(),
+                                            );
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 }
+                Sequence::BooleanList(_) => {}
             }
         }
     }
@@ -871,33 +1148,50 @@ fn resolve_session_command(
     Ok(SessionLaunch::CmdRaw(cmd.to_string()))
 }
 
-fn try_literal_args(words: &[Word]) -> Option<Vec<String>> {
-    let mut out = Vec::with_capacity(words.len());
-    for w in words {
-        let mut s = String::new();
-        for part in w.parts() {
-            match part {
-                WordPart::Text(t) => {
-                    if t.contains('*') || t.contains('?') || t.contains('[') {
-                        return None;
-                    }
-                    s.push_str(t);
-                }
-                WordPart::Quoted(inner) => {
-                    for p in inner {
-                        if let WordPart::Text(t) = p {
-                            s.push_str(t);
-                        } else {
-                            return None;
-                        }
-                    }
-                }
-                _ => return None,
+struct DoctorTempFixture {
+    path: PathBuf,
+}
+
+impl DoctorTempFixture {
+    fn create() -> Option<Self> {
+        static DOCTOR_SEQ: AtomicU64 = AtomicU64::new(1);
+        let pid = std::process::id();
+        let seq = DOCTOR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("fastsh_doctor_{pid}_{seq}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("src");
+        std::fs::create_dir_all(&sub).ok()?;
+        std::fs::write(
+            sub.join("main.rs"),
+            "fn main() {\n    println!(\"fastsh doctor probe\");\n}\n",
+        )
+        .ok()?;
+        std::fs::write(
+            sub.join("lib.rs"),
+            "pub const NAME: &str = \"fastsh\";\npub fn check() -> bool { true }\n",
+        )
+        .ok()?;
+        std::fs::write(
+            dir.join("README.md"),
+            "# fastsh fixture\nDisposable probe directory for fastsh doctor.\n",
+        )
+        .ok()?;
+        Some(Self { path: dir })
+    }
+}
+
+impl Drop for DoctorTempFixture {
+    fn drop(&mut self) {
+        workspace_cache::global().unwatch_root(&self.path);
+        workspace_cache::global().invalidate_tree(&self.path);
+        if let Ok(canon) = shell::canonicalize_clean(&self.path) {
+            if canon != self.path {
+                workspace_cache::global().unwatch_root(&canon);
+                workspace_cache::global().invalidate_tree(&canon);
             }
         }
-        out.push(s);
+        let _ = std::fs::remove_dir_all(&self.path);
     }
-    Some(out)
 }
 
 /// Runs a ~1-second latency profiler + Windows 11 Dev Drive & tool check.
@@ -931,25 +1225,34 @@ pub async fn run_doctor() -> String {
         }
     }
 
+    // Isolate all filesystem probes inside a tiny disposable temp fixture so `fastsh doctor`
+    // never triggers repo-wide `rg` or `ls` walks on arbitrary `cwd`.
+    let fixture = DoctorTempFixture::create();
+    let probe_cwd: Option<String> = fixture
+        .as_ref()
+        .map(|f| f.path.to_string_lossy().into_owned())
+        .or_else(|| Some(std::env::temp_dir().to_string_lossy().into_owned()));
+    let probe_cwd_ref = probe_cwd.as_deref();
+
     // Warmup
-    let _ = shell::run_command("echo ok", None, None).await;
+    let _ = shell::run_command("echo ok", probe_cwd_ref, None).await;
 
     // 1. Built-in latency (5 runs)
     let mut builtin_samples = Vec::with_capacity(5);
     for _ in 0..5 {
         let t = Instant::now();
-        let _ = shell::run_command("echo ok", None, None).await;
+        let _ = shell::run_command("echo ok", probe_cwd_ref, None).await;
         builtin_samples.push(t.elapsed().as_secs_f64() * 1000.0);
     }
     builtin_samples.sort_by(|a, b| a.total_cmp(b));
     let builtin_med = builtin_samples[2];
 
-    // 2. Built-in 12x parallel burst
+    // 2. Built-in 12x parallel burst (against tiny disposable fixture)
     let jobs: Vec<BatchJob> = (0..12)
         .map(|_| BatchJob {
             id: None,
             cmd: "ls . | wc -l".to_string(),
-            cwd: None,
+            cwd: probe_cwd.clone(),
             timeout_ms: None,
             after: Vec::new(),
             after_any: Vec::new(),
@@ -957,8 +1260,8 @@ pub async fn run_doctor() -> String {
         .collect();
     let burst_out = shell::run_batch(jobs, None).await;
 
-    // 2b. Piped rg self-check & 6x parallel rg (cold vs warm cache)
-    let pipe_rg = shell::run_command("echo fastsh_ok | rg fastsh_ok", None, None).await;
+    // 2b. Piped rg self-check & 6x parallel rg (cold vs warm cache on tiny disposable fixture)
+    let pipe_rg = shell::run_command("echo fastsh_ok | rg fastsh_ok", probe_cwd_ref, None).await;
     let pipe_ok = pipe_rg
         .map(|o| o.exit_code == 0 && o.stdout.trim() == "fastsh_ok")
         .unwrap_or(false);
@@ -966,7 +1269,7 @@ pub async fn run_doctor() -> String {
         .map(|_| BatchJob {
             id: None,
             cmd: "rg -c \"fastsh\" .".to_string(),
-            cwd: None,
+            cwd: probe_cwd.clone(),
             timeout_ms: Some(5000),
             after: Vec::new(),
             after_any: Vec::new(),
@@ -979,7 +1282,7 @@ pub async fn run_doctor() -> String {
     let mut ext_samples = Vec::with_capacity(5);
     for _ in 0..5 {
         let t = Instant::now();
-        let _ = shell::run_command("cmd /c exit 0", None, None).await;
+        let _ = shell::run_command("cmd /c exit 0", probe_cwd_ref, None).await;
         ext_samples.push(t.elapsed().as_secs_f64() * 1000.0);
     }
     ext_samples.sort_by(|a, b| a.total_cmp(b));
@@ -989,7 +1292,7 @@ pub async fn run_doctor() -> String {
     let ps_t = Instant::now();
     let ps_res = shell::run_command(
         "powershell -NoProfile -NonInteractive -Command exit 0",
-        None,
+        probe_cwd_ref,
         Some(5000),
     )
     .await;
@@ -1003,6 +1306,8 @@ pub async fn run_doctor() -> String {
     };
 
     let (tc, ec, lb, hits, misses) = workspace_cache::global().stats_summary();
+    drop(fixture);
+
     report.push_str("\nLatency check:\n");
     report.push_str(&format!("  built-in (echo ok, median of 5): {builtin_med:.2} ms\n"));
     report.push_str(&format!(
@@ -1030,7 +1335,7 @@ pub async fn run_doctor() -> String {
     ));
 
     report.push_str("\nTools on PATH:\n");
-    for tool in ["git", "python", "node", "cargo", "rojo"] {
+    for tool in ["git", "python", "node", "cargo"] {
         match which::which(tool) {
             Ok(p) => report.push_str(&format!("  {tool:<7} -> {}\n", p.display())),
             Err(_) => report.push_str(&format!("  {tool:<7} -> not found\n")),
@@ -1262,5 +1567,337 @@ mod tests {
 
         let killed = mgr.kill(&id).unwrap();
         assert!(killed.contains("killed"), "got: {killed:?}");
+    }
+
+    #[test]
+    fn wait_for_timeout_footer_reminds_caller_session_still_running_on_start_read_write() {
+        let mgr = SessionManager::new();
+        let started = mgr
+            .start_with_root_opts(
+                "cmd /c ping -n 5 127.0.0.1 >nul",
+                None,
+                None,
+                Some("NEVER_MATCHES"),
+                Some(80),
+            )
+            .unwrap();
+        let id = started.split_whitespace().nth(1).unwrap().to_string();
+        assert!(started.contains("wait_for timed out"), "got: {started:?}");
+        assert!(started.contains("session still running"), "got: {started:?}");
+        assert!(
+            started.contains(&format!("session(action=\"kill\", id=\"{id}\")")),
+            "got: {started:?}"
+        );
+
+        let read_out = mgr
+            .read_opts(&id, None, Some("NEVER_MATCHES"), Some(80))
+            .unwrap();
+        assert!(read_out.contains("wait_for timed out"), "got: {read_out:?}");
+        assert!(read_out.contains("session still running"), "got: {read_out:?}");
+        assert!(
+            read_out.contains(&format!("session(action=\"kill\", id=\"{id}\")")),
+            "got: {read_out:?}"
+        );
+        mgr.kill(&id).unwrap();
+
+        let repl = mgr
+            .start_with_root_opts("cmd /q", None, None, None, Some(150))
+            .unwrap();
+        let repl_id = repl.split_whitespace().nth(1).unwrap().to_string();
+        let write_out = mgr
+            .write_opts(
+                &repl_id,
+                "rem quiet\r\n",
+                None,
+                Some("NEVER_MATCHES"),
+                Some(80),
+            )
+            .unwrap();
+        assert!(write_out.contains("wait_for timed out"), "got: {write_out:?}");
+        assert!(write_out.contains("session still running"), "got: {write_out:?}");
+        assert!(
+            write_out.contains(&format!("session(action=\"kill\", id=\"{repl_id}\")")),
+            "got: {write_out:?}"
+        );
+        mgr.kill(&repl_id).unwrap();
+
+        // Exited process must report `exited <code>`, never `session still running`.
+        let exited = mgr
+            .start_with_root_opts("cmd /c exit 2", None, None, Some("NEVER_MATCHES"), Some(5000))
+            .unwrap();
+        assert!(exited.contains("exited 2"), "got: {exited:?}");
+        assert!(!exited.contains("session still running"), "got: {exited:?}");
+    }
+
+    #[test]
+    fn session_routes_env_vars_and_question_bracket_args_without_raw_cmd() {
+        let base = std::env::temp_dir().join(format!(
+            "fastsh_session_route_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let npm_shim = base.join("npm.cmd");
+        std::fs::write(&npm_shim, "@echo off\r\necho PORT=%PORT% ARGS=%*\r\n").unwrap();
+
+        let mut env = runner_win::cached_process_env();
+        let orig_path = env
+            .iter()
+            .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case("PATH"))
+            .map(|(_, v)| v.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let new_path = format!("{};{orig_path}", base.display());
+        set_env_case_insensitive(&mut env, "PATH", &new_path);
+        set_env_case_insensitive(&mut env, "port", "9999");
+
+        match resolve_session_command("PORT=3000 npm run dev", &base, &env).unwrap() {
+            SessionLaunch::Direct(prog, args, launch_env) => {
+                assert!(
+                    prog.file_name()
+                        .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("npm.cmd")),
+                    "unexpected prog: {}",
+                    prog.display()
+                );
+                assert_eq!(
+                    args,
+                    vec![OsString::from("run"), OsString::from("dev")]
+                );
+                assert_eq!(
+                    get_env_case_insensitive(&launch_env, "PORT").as_deref(),
+                    Some("3000")
+                );
+            }
+            SessionLaunch::CmdRaw(raw) => {
+                panic!("PORT=3000 npm run dev must NOT fall back to CmdRaw: {raw}");
+            }
+        }
+
+        match resolve_session_command("env PORT=4567 HOST=127.0.0.1 npm run dev", &base, &env)
+            .unwrap()
+        {
+            SessionLaunch::Direct(prog, args, launch_env) => {
+                assert!(prog.ends_with("npm.cmd"));
+                assert_eq!(
+                    args,
+                    vec![OsString::from("run"), OsString::from("dev")]
+                );
+                assert_eq!(
+                    get_env_case_insensitive(&launch_env, "PORT").as_deref(),
+                    Some("4567")
+                );
+                assert_eq!(
+                    get_env_case_insensitive(&launch_env, "HOST").as_deref(),
+                    Some("127.0.0.1")
+                );
+            }
+            SessionLaunch::CmdRaw(raw) => {
+                panic!("env prefix must route via Direct: {raw}");
+            }
+        }
+
+        match resolve_session_command(
+            "cmd /c echo http://127.0.0.1:3000/q?a=1 item[0]",
+            &base,
+            &env,
+        )
+        .unwrap()
+        {
+            SessionLaunch::Direct(_, args, _) => {
+                assert_eq!(
+                    args,
+                    vec![
+                        OsString::from("/c"),
+                        OsString::from("echo"),
+                        OsString::from("http://127.0.0.1:3000/q?a=1"),
+                        OsString::from("item[0]"),
+                    ]
+                );
+            }
+            SessionLaunch::CmdRaw(raw) => {
+                panic!("?/[ args must NOT fall back to CmdRaw: {raw}");
+            }
+        }
+
+        assert!(
+            resolve_session_command("PORT=3000", &base, &env).is_err(),
+            "bare env assignment without command must error"
+        );
+
+        let mgr = SessionManager::new();
+        let started = mgr
+            .start_with_root_opts(
+                "PORT=3456 cmd /c \"echo PORT=%PORT% & ping -n 2 127.0.0.1 >nul\"",
+                None,
+                None,
+                Some("PORT=3456"),
+                Some(3000),
+            )
+            .unwrap();
+        assert!(started.contains("PORT=3456"), "got: {started:?}");
+        let id = started.split_whitespace().nth(1).unwrap().to_string();
+        let _ = mgr.kill(&id);
+
+        let qb = mgr
+            .start_with_root_opts(
+                "cmd /c echo query?x=1 arr[0]",
+                None,
+                None,
+                Some(r"query\?x=1 arr\[0\]"),
+                Some(3000),
+            )
+            .unwrap();
+        assert!(qb.contains("query?x=1 arr[0]"), "got: {qb:?}");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ring_buffer_overflow_never_splits_multibyte_utf8_chars() {
+        let mut st = SessionOutputState {
+            buf: VecDeque::new(),
+            base_offset: 0,
+            exited: false,
+            exit_code: None,
+            stdout_eof: false,
+            stderr_eof: false,
+            generation: 0,
+        };
+
+        // Mix 2-byte (`é`), 3-byte (`漢`), 4-byte (`🚀`), and ASCII across tiny ring cap.
+        let chunks = ["aé漢", "🚀bc", "漢字é", "🚀xy"];
+        for chunk in chunks {
+            st.push_bytes_with_cap(chunk.as_bytes(), 10);
+            let snap = st.snapshot_string();
+            assert!(
+                !snap.contains('\u{FFFD}'),
+                "ring overflow split UTF-8 char: {snap:?}"
+            );
+            let raw: Vec<u8> = st.buf.iter().copied().collect();
+            assert!(
+                std::str::from_utf8(&raw).is_ok(),
+                "ring buffer is not valid UTF-8: {raw:?}"
+            );
+        }
+
+        // Single push larger than ring cap.
+        let big = "漢🚀é".repeat(10);
+        st.push_bytes_with_cap(big.as_bytes(), 16);
+        let drained = st.drain_string();
+        assert!(
+            !drained.contains('\u{FFFD}'),
+            "oversized push split UTF-8 char: {drained:?}"
+        );
+        assert!(st.buf.is_empty());
+
+        // Split multi-byte char across two non-overflowing pushes stays intact.
+        let han = "漢".as_bytes();
+        st.push_bytes_with_cap(&han[..2], 64);
+        st.push_bytes_with_cap(&han[2..], 64);
+        assert_eq!(st.drain_string(), "漢");
+    }
+
+    #[test]
+    fn incremental_regex_scan_cursor_handles_large_chunks_splits_ansi_and_anchors() {
+        let mut st = SessionOutputState {
+            buf: VecDeque::new(),
+            base_offset: 0,
+            exited: false,
+            exit_code: None,
+            stdout_eof: false,
+            stderr_eof: false,
+            generation: 0,
+        };
+
+        // 1. Push 256 KB of noise in 1 KB chunks; incremental window stays bounded O(1) per chunk.
+        let line = format!("{}\n", "noisy_log_line_0123456789abcdef".repeat(32));
+        let mut cursor = 0u64;
+        for _ in 0..256 {
+            st.push_bytes(line.as_bytes());
+            let (win, prev_byte, end, _) = st.snapshot_window_from(cursor);
+            assert_eq!(prev_byte, b'\n');
+            assert!(
+                win.len() <= REGEX_SCAN_OVERLAP_BYTES + line.len() + 256,
+                "window unexpectedly grew to {} bytes (O(N^2) regression)",
+                win.len()
+            );
+            cursor = end;
+        }
+        st.push_bytes(b"READY_TOKEN\n");
+        let (win, prev_byte, _, _) = st.snapshot_window_from(cursor);
+        assert_eq!(prev_byte, b'\n');
+        assert!(win.contains("READY_TOKEN"));
+
+        // 2. Live wait_for_session_condition with split token, split ANSI, and ^-anchor.
+        let shared = Arc::new((
+            Mutex::new(SessionOutputState {
+                buf: VecDeque::new(),
+                base_offset: 0,
+                exited: false,
+                exit_code: None,
+                stdout_eof: false,
+                stderr_eof: false,
+                generation: 0,
+            }),
+            Condvar::new(),
+        ));
+        let sh_bg = shared.clone();
+        let writer = thread::spawn(move || {
+            let push = |bytes: &[u8]| {
+                let (lock, cvar) = &*sh_bg;
+                let mut g = lock_unpoisoned(lock);
+                g.push_bytes(bytes);
+                cvar.notify_all();
+            };
+            // Long >4 KB line containing "ANCHORED" mid-line must NOT match `^ANCHORED$`.
+            let long_prefix = "x".repeat(5000);
+            push(long_prefix.as_bytes());
+            thread::sleep(Duration::from_millis(15));
+            push(b"ANCHORED\n");
+            thread::sleep(Duration::from_millis(15));
+            // Split ANSI + token across chunks on its own line.
+            push(b"\x1b[32");
+            thread::sleep(Duration::from_millis(15));
+            push(b"mANC");
+            thread::sleep(Duration::from_millis(15));
+            push(b"HORED\x1b[0m\n");
+        });
+
+        let spec = parse_wait_for("^ANCHORED$").unwrap();
+        let (out, _, _, matched) = wait_for_session_condition(&shared, &spec, 2000);
+        writer.join().unwrap();
+        assert!(matched, "expected ^ANCHORED$ to match on its own line");
+        assert!(out.contains("x".repeat(100).as_str()));
+    }
+
+    #[tokio::test]
+    async fn doctor_is_isolated_from_cwd_and_excludes_domain_tools() {
+        let report = run_doctor().await;
+        assert!(report.contains("fastsh doctor"), "got: {report}");
+        assert!(
+            report.contains("piped `| rg` self-test:") && report.contains("PASS"),
+            "missing piped | rg PASS marker: {report}"
+        );
+        assert!(
+            !report.to_ascii_lowercase().contains("rojo"),
+            "domain-specific tool should be removed from doctor: {report}"
+        );
+        let leftover: Vec<_> = std::fs::read_dir(std::env::temp_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(&format!("fastsh_doctor_{}_", std::process::id()))
+            })
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "doctor left behind temp fixture(s): {leftover:?}"
+        );
     }
 }
