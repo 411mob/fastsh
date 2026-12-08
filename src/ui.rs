@@ -1,9 +1,9 @@
 use std::collections::hash_map::RandomState;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 #[cfg(windows)]
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -23,6 +23,7 @@ const FAVICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 64 * 1024;
 const MAX_CONCURRENT_CONNS: usize = 32;
+const MAX_REJECTED_LINGER: usize = 16;
 const REQUEST_DEADLINE: Duration = Duration::from_secs(2);
 const AGENT_STATUS_TTL: Duration = Duration::from_secs(15);
 const MAX_LOCALE_FILES: usize = 32;
@@ -43,6 +44,8 @@ pub struct UiServerHandle {
     pub token: String,
     pub last_activity_ms: Arc<AtomicU64>,
     pub goodbye_ms: Arc<AtomicU64>,
+    #[cfg(test)]
+    active: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
 }
@@ -101,6 +104,7 @@ struct UiServerState {
     ledger_path: PathBuf,
     ledger_cache: Mutex<LedgerCache>,
     agent_cache: Mutex<Option<AgentStatusCache>>,
+    active: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     last_activity_ms: Arc<AtomicU64>,
     goodbye_ms: Arc<AtomicU64>,
@@ -492,10 +496,13 @@ pub fn start_ui_server_background(
         ledger_path,
         ledger_cache: Mutex::new(LedgerCache::default()),
         agent_cache: Mutex::new(None),
+        active: Arc::new(AtomicUsize::new(0)),
         stop: stop.clone(),
         last_activity_ms: last_activity_ms.clone(),
         goodbye_ms: goodbye_ms.clone(),
     });
+    #[cfg(test)]
+    let active = state.active.clone();
 
     let join = thread::spawn(move || {
         serve_loop(listener, state);
@@ -506,6 +513,8 @@ pub fn start_ui_server_background(
         token,
         last_activity_ms,
         goodbye_ms,
+        #[cfg(test)]
+        active,
         stop,
         join: Some(join),
     })
@@ -746,8 +755,19 @@ impl Drop for ActiveConnGuard {
     }
 }
 
+fn drain_nonblocking(stream: &mut TcpStream) {
+    let _ = stream.set_nonblocking(true);
+    let mut buf = [0u8; 1024];
+    for _ in 0..4 {
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+}
+
 fn serve_loop(listener: TcpListener, state: Arc<UiServerState>) {
-    let active = Arc::new(AtomicUsize::new(0));
+    let mut rejected_linger: VecDeque<TcpStream> = VecDeque::with_capacity(MAX_REJECTED_LINGER);
     for stream_res in listener.incoming() {
         if state.stop.load(Ordering::SeqCst) {
             break;
@@ -761,9 +781,9 @@ fn serve_loop(listener: TcpListener, state: Arc<UiServerState>) {
         let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
 
-        if active.load(Ordering::SeqCst) < MAX_CONCURRENT_CONNS {
-            active.fetch_add(1, Ordering::SeqCst);
-            let active_c = active.clone();
+        if state.active.load(Ordering::SeqCst) < MAX_CONCURRENT_CONNS {
+            state.active.fetch_add(1, Ordering::SeqCst);
+            let active_c = state.active.clone();
             let state_c = state.clone();
             thread::spawn(move || {
                 let _guard = ActiveConnGuard(active_c);
@@ -778,10 +798,21 @@ fn serve_loop(listener: TcpListener, state: Arc<UiServerState>) {
                 "application/json",
                 br#"{"error":"too many concurrent connections"}"#,
             );
+            let _ = stream.shutdown(Shutdown::Write);
+            drain_nonblocking(&mut stream);
+            if rejected_linger.len() >= MAX_REJECTED_LINGER {
+                if let Some(mut old) = rejected_linger.pop_front() {
+                    drain_nonblocking(&mut old);
+                }
+            }
+            rejected_linger.push_back(stream);
         }
         if state.stop.load(Ordering::SeqCst) {
             break;
         }
+    }
+    for mut s in rejected_linger {
+        drain_nonblocking(&mut s);
     }
 }
 
@@ -1613,8 +1644,18 @@ mod tests {
             let s = TcpStream::connect(srv.addr).unwrap();
             held.push(s);
         }
-        // Give accept loop a moment to spawn all 32 worker threads
-        thread::sleep(Duration::from_millis(80));
+        // Wait deterministically until the accept loop has admitted all 32 connections
+        let wait_start = Instant::now();
+        while srv.active.load(Ordering::SeqCst) < MAX_CONCURRENT_CONNS
+            && wait_start.elapsed() < Duration::from_millis(600)
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            srv.active.load(Ordering::SeqCst),
+            MAX_CONCURRENT_CONNS,
+            "server did not accept all {MAX_CONCURRENT_CONNS} connections in time"
+        );
 
         // 33rd connection must promptly receive 503 Service Unavailable
         let t0 = Instant::now();
