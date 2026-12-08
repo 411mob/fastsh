@@ -1184,9 +1184,16 @@
 <script>
 (() => {
   const TOKEN = "__FASTSH_CSRF_TOKEN__";
+  const CUSTOM_LOCALES = __FASTSH_CUSTOM_LOCALES__;
   const UI_FONT = '"Segoe UI", -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif';
 
-  const SUPPORTED_LANGS = ["en", "ja", "zh"];
+  const BUILTIN_LANGS = new Set(["en", "ja", "zh"]);
+  const SUPPORTED_LANGS = new Set(["en", "ja", "zh"]);
+  const LANG_LOCALES = Object.assign(Object.create(null), {
+    en: "en-US",
+    ja: "ja-JP",
+    zh: "zh-CN"
+  });
   const I18N = {
     en: {
       "live.polling": "Polling every 1.5s",
@@ -1622,10 +1629,77 @@
     }
   };
 
+  function sanitizeLocaleTag(tag, fallback) {
+    if (typeof tag === "string" && tag.trim()) {
+      const normalized = tag.trim().replace(/_/g, "-");
+      try {
+        const canon = Intl.getCanonicalLocales(normalized);
+        if (canon && canon.length > 0) return canon[0];
+      } catch (_) {}
+    }
+    return fallback;
+  }
+
+  function registerCustomLocales(packs) {
+    if (!Array.isArray(packs)) return;
+    const sel = $("langSel");
+    for (const pack of packs) {
+      if (!pack || typeof pack !== "object") continue;
+      const code = typeof pack.code === "string" ? pack.code.trim().toLowerCase() : "";
+      if (!/^[a-z][a-z0-9_-]{1,15}$/.test(code)) continue;
+      const src = pack.strings;
+      if (!src || typeof src !== "object" || Array.isArray(src)) continue;
+
+      const clean = Object.create(null);
+      let count = 0;
+      for (const k of Object.keys(src)) {
+        if (!Object.prototype.hasOwnProperty.call(I18N.en, k)) continue;
+        const v = src[k];
+        if (typeof v === "string" && v.length <= 1024) {
+          clean[k] = v;
+          count += 1;
+        }
+      }
+      if (count === 0) continue;
+
+      const isBuiltin = BUILTIN_LANGS.has(code);
+      if (isBuiltin && I18N[code]) {
+        const merged = Object.assign(Object.create(null), I18N[code]);
+        for (const k of Object.keys(clean)) merged[k] = clean[k];
+        I18N[code] = merged;
+      } else {
+        I18N[code] = clean;
+      }
+      SUPPORTED_LANGS.add(code);
+      const baseLoc = LANG_LOCALES[code] || "en-US";
+      LANG_LOCALES[code] = sanitizeLocaleTag(pack.locale || code, baseLoc);
+
+      const labelRaw = typeof pack.name === "string" && pack.name.trim()
+        ? pack.name.trim().slice(0, 40)
+        : code.toUpperCase();
+      if (sel) {
+        const existing = Array.from(sel.options).find(o => o.value === code);
+        if (existing) {
+          existing.textContent = isBuiltin ? `${existing.textContent.replace(/ \(custom\)$/, "")} (custom)` : labelRaw;
+        } else {
+          const opt = document.createElement("option");
+          opt.value = code;
+          opt.textContent = labelRaw;
+          sel.appendChild(opt);
+        }
+      }
+    }
+  }
+
   function normalizeLang(raw) {
     if (!raw) return null;
-    const base = String(raw).trim().toLowerCase().split(/[-_]/)[0];
-    return SUPPORTED_LANGS.includes(base) ? base : null;
+    const norm = String(raw).trim().toLowerCase().replace(/_/g, "-");
+    if (!norm) return null;
+    if (SUPPORTED_LANGS.has(norm)) return norm;
+    const alt = norm.replace(/-/g, "_");
+    if (SUPPORTED_LANGS.has(alt)) return alt;
+    const base = norm.split("-")[0];
+    return SUPPORTED_LANGS.has(base) ? base : null;
   }
 
   function detectDefaultLang() {
@@ -1636,9 +1710,7 @@
   }
 
   function activeLocale() {
-    if (st.lang === "ja") return "ja-JP";
-    if (st.lang === "zh") return "zh-CN";
-    return "en-US";
+    return LANG_LOCALES[st.lang] || "en-US";
   }
 
   function tr(key, vars) {
@@ -1676,7 +1748,7 @@
   function applyLang(lang, persist = true) {
     const norm = normalizeLang(lang) || "en";
     st.lang = norm;
-    document.documentElement.lang = norm;
+    document.documentElement.lang = norm.replace(/_/g, "-");
     const sel = $("langSel");
     if (sel) sel.value = norm;
     if (persist) lsSet("fastsh_lang", norm);
@@ -1805,7 +1877,8 @@
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   }
 
   function fmtBytes(n) {
@@ -1824,7 +1897,7 @@
   }
 
   function fmtInt(n) {
-    return Math.round(Number(n) || 0).toLocaleString();
+    return Math.round(Number(n) || 0).toLocaleString(activeLocale());
   }
 
   function fmtMs(ms) {
@@ -3046,6 +3119,7 @@
   }
 
   // Init
+  registerCustomLocales(CUSTOM_LOCALES);
   applyTheme(st.theme);
   applyLang(detectDefaultLang(), false);
   document.querySelectorAll(".win-btn").forEach(btn => {
