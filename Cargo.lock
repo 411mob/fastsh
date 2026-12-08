@@ -523,6 +523,7 @@ dependencies = [
  "anyhow",
  "clap",
  "deno_task_shell",
+ "encoding_rs",
  "futures",
  "glob",
  "grep-matcher",
