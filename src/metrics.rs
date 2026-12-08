@@ -3,8 +3,10 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
 use crate::install::AgentStatus;
@@ -16,9 +18,10 @@ const MAX_LEDGER_BYTES: u64 = 8 * 1024 * 1024;
 const ROTATE_KEEP_LINES: usize = 2_000;
 const HOST_SPILL_CUTOFF_BYTES: u64 = 10_000;
 const LOOP_WINDOW_MS: u64 = 5 * 60 * 1_000;
+const METRICS_QUEUE_CAPACITY: usize = 256;
+const METRICS_FLUSH_BATCH_LIMIT: usize = 64;
 
 static ROTATE_TICK: AtomicU64 = AtomicU64::new(0);
-static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MetricEvent {
@@ -340,22 +343,247 @@ pub fn record_event(event: &MetricEvent) {
     record_event_to_path(&metrics_path(), event);
 }
 
-pub fn record_event_to_path(path: &Path, event: &MetricEvent) {
-    let Ok(mut line) = serde_json::to_string(event) else {
+enum WriterCommand {
+    Record {
+        path: PathBuf,
+        event: Box<MetricEvent>,
+    },
+    #[cfg(test)]
+    Flush(std::sync::mpsc::SyncSender<()>),
+}
+
+struct WriterChannel {
+    tx: Option<tokio::sync::mpsc::Sender<WriterCommand>>,
+    closed: bool,
+}
+
+/// Bounded coalescing background writer that keeps metrics disk I/O and ledger rotation off Tokio workers.
+pub struct MetricsWriter {
+    channel: RwLock<WriterChannel>,
+    handle: Mutex<Option<thread::JoinHandle<()>>>,
+    capacity: usize,
+    dropped: AtomicU64,
+}
+
+impl Default for MetricsWriter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MetricsWriter {
+    pub fn new() -> Self {
+        Self::with_capacity(METRICS_QUEUE_CAPACITY)
+    }
+
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            channel: RwLock::new(WriterChannel {
+                tx: None,
+                closed: false,
+            }),
+            handle: Mutex::new(None),
+            capacity: capacity.max(1),
+            dropped: AtomicU64::new(0),
+        }
+    }
+
+    pub fn record(&self, event: MetricEvent) -> bool {
+        if !metrics_enabled() {
+            return false;
+        }
+        self.enqueue_to_path(metrics_path(), event)
+    }
+
+    #[allow(dead_code)]
+    pub fn dropped_count(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn enqueue_to_path(&self, path: PathBuf, event: MetricEvent) -> bool {
+        let cmd = WriterCommand::Record {
+            path,
+            event: Box::new(event),
+        };
+        {
+            let ch = self.channel.read();
+            if ch.closed {
+                return false;
+            }
+            if let Some(tx) = ch.tx.as_ref() {
+                if tx.try_send(cmd).is_ok() {
+                    return true;
+                }
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+        }
+
+        let mut ch = self.channel.write();
+        if ch.closed {
+            return false;
+        }
+        if ch.tx.is_none() {
+            let (tx, rx) = tokio::sync::mpsc::channel::<WriterCommand>(self.capacity);
+            let Ok(handle) = thread::Builder::new()
+                .name("fastsh-metrics".to_string())
+                .spawn(move || run_writer_loop(rx))
+            else {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                return false;
+            };
+            *self.handle.lock() = Some(handle);
+            ch.tx = Some(tx);
+        }
+        let Some(tx) = ch.tx.as_ref() else {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        };
+        if tx.try_send(cmd).is_ok() {
+            true
+        } else {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            false
+        }
+    }
+
+    #[cfg(test)]
+    fn flush(&self, timeout: std::time::Duration) -> bool {
+        let tx = {
+            let ch = self.channel.read();
+            if ch.closed {
+                return true;
+            }
+            ch.tx.clone()
+        };
+        let Some(tx) = tx else {
+            return true;
+        };
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        if tx.blocking_send(WriterCommand::Flush(ack_tx)).is_err() {
+            return false;
+        }
+        ack_rx.recv_timeout(timeout).is_ok()
+    }
+
+    pub fn shutdown(&self) {
+        let tx = {
+            let mut ch = self.channel.write();
+            ch.closed = true;
+            ch.tx.take()
+        };
+        let handle = self.handle.lock().take();
+        drop(tx);
+        if let Some(handle) = handle {
+            if handle.thread().id() != thread::current().id() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+impl Drop for MetricsWriter {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn crosses_rotate_boundary(prev: u64, count: u64) -> bool {
+    if count == 0 {
+        return false;
+    }
+    prev.is_multiple_of(64) || (prev / 64) != (prev.saturating_add(count).saturating_sub(1) / 64)
+}
+
+fn append_bytes_and_maybe_rotate(path: &Path, bytes: &[u8], count: u64) {
+    if bytes.is_empty() || count == 0 {
         return;
-    };
-    line.push('\n');
+    }
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             let _ = fs::create_dir_all(parent);
         }
     }
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
-        let _ = f.write_all(line.as_bytes());
+        let _ = f.write_all(bytes);
     }
-    if ROTATE_TICK.fetch_add(1, Ordering::Relaxed).is_multiple_of(64) {
+    let prev = ROTATE_TICK.fetch_add(count, Ordering::Relaxed);
+    if crosses_rotate_boundary(prev, count) {
         maybe_rotate_ledger(path);
     }
+}
+
+fn flush_pending_batch(pending_path: &mut Option<PathBuf>, buf: &mut Vec<u8>, count: &mut u64) {
+    if let Some(path) = pending_path.take() {
+        append_bytes_and_maybe_rotate(&path, buf, *count);
+    }
+    buf.clear();
+    *count = 0;
+}
+
+fn run_writer_loop(mut rx: tokio::sync::mpsc::Receiver<WriterCommand>) {
+    let mut pending_path: Option<PathBuf> = None;
+    let mut buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut count: u64 = 0;
+
+    while let Some(first) = rx.blocking_recv() {
+        let mut drained = 0usize;
+        let mut current = Some(first);
+        while let Some(cmd) = current.take() {
+            match cmd {
+                WriterCommand::Record { path, event } => {
+                    if let Ok(line) = serde_json::to_string(&event) {
+                        if pending_path.as_ref().is_some_and(|p| p != &path) {
+                            flush_pending_batch(&mut pending_path, &mut buf, &mut count);
+                        }
+                        if pending_path.is_none() {
+                            pending_path = Some(path);
+                        }
+                        buf.extend_from_slice(line.as_bytes());
+                        buf.push(b'\n');
+                        count += 1;
+                    }
+                }
+                #[cfg(test)]
+                WriterCommand::Flush(ack) => {
+                    flush_pending_batch(&mut pending_path, &mut buf, &mut count);
+                    let _ = ack.send(());
+                }
+            }
+            drained += 1;
+            if drained >= METRICS_FLUSH_BATCH_LIMIT {
+                break;
+            }
+            current = rx.try_recv().ok();
+        }
+        flush_pending_batch(&mut pending_path, &mut buf, &mut count);
+    }
+}
+
+pub fn record_event_to_path(path: &Path, event: &MetricEvent) {
+    let Ok(mut line) = serde_json::to_string(event) else {
+        return;
+    };
+    line.push('\n');
+    append_bytes_and_maybe_rotate(path, line.as_bytes(), 1);
+}
+
+fn trim_ascii_slice(mut s: &[u8]) -> &[u8] {
+    while let Some(&b) = s.first() {
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            s = &s[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&b) = s.last() {
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            s = &s[..s.len() - 1];
+        } else {
+            break;
+        }
+    }
+    s
 }
 
 fn maybe_rotate_ledger(path: &Path) {
@@ -365,31 +593,44 @@ fn maybe_rotate_ledger(path: &Path) {
     if meta.len() <= MAX_LEDGER_BYTES {
         return;
     }
-    let Ok(raw) = fs::read_to_string(path) else {
+    let Ok(raw) = fs::read(path) else {
         return;
     };
-    let valid_lines: Vec<&str> = raw
-        .lines()
-        .filter(|l| {
-            let t = l.trim();
-            !t.is_empty() && serde_json::from_str::<MetricEvent>(t).is_ok()
-        })
-        .collect();
-    if valid_lines.len() <= ROTATE_KEEP_LINES {
+    let mut end = raw.len();
+    let mut kept_rev: Vec<&[u8]> = Vec::with_capacity(ROTATE_KEEP_LINES);
+    let mut kept_bytes = 0usize;
+    let mut saw_earlier_valid = false;
+    while end > 0 {
+        let line_start = match memchr::memrchr(b'\n', &raw[..end]) {
+            Some(nl) => nl + 1,
+            None => 0,
+        };
+        let trimmed = trim_ascii_slice(&raw[line_start..end]);
+        end = line_start.saturating_sub(1);
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(line_str) = std::str::from_utf8(trimmed) {
+            if serde_json::from_str::<MetricEvent>(line_str).is_ok() {
+                if kept_rev.len() < ROTATE_KEEP_LINES {
+                    kept_bytes = kept_bytes.saturating_add(trimmed.len() + 1);
+                    kept_rev.push(trimmed);
+                } else {
+                    saw_earlier_valid = true;
+                    break;
+                }
+            }
+        }
+    }
+    if kept_rev.is_empty() || (!saw_earlier_valid && kept_bytes > MAX_LEDGER_BYTES as usize) {
         return;
     }
-    let start = valid_lines.len() - ROTATE_KEEP_LINES;
-    let mut trimmed = valid_lines[start..].join("\n");
-    trimmed.push('\n');
-
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = path.with_file_name(format!(
-        "metrics.jsonl.tmp.{}.{seq}",
-        std::process::id()
-    ));
-    if fs::write(&tmp_path, trimmed.as_bytes()).is_ok() && fs::rename(&tmp_path, path).is_err() {
-        let _ = fs::remove_file(&tmp_path);
+    let mut trimmed_out = Vec::with_capacity(kept_bytes);
+    for line in kept_rev.into_iter().rev() {
+        trimmed_out.extend_from_slice(line);
+        trimmed_out.push(b'\n');
     }
+    let _ = crate::atomic_fs::write_atomic_safe(path, &trimmed_out, None, false);
 }
 
 pub fn read_events_from_path(path: &Path) -> Vec<MetricEvent> {
@@ -2344,5 +2585,178 @@ mod tests {
 
         let idle_alert = snap.alerts.iter().find(|a| a.kind == "configured_idle").unwrap();
         assert_eq!(idle_alert.params.get("name").and_then(|v| v.as_str()), Some("Codex CLI"));
+    }
+
+    #[test]
+    fn metrics_writer_coalesces_and_persists_in_order_across_flush_and_shutdown() {
+        let tmp = std::env::temp_dir().join(format!(
+            "fastsh-metrics-writer-order-{}.jsonl",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&tmp);
+
+        let out = mk_run_out("ok\n", false, 0, 0, 0);
+        let fmt = FormattedOutput {
+            text: "ok\n".into(),
+            raw_bytes: 3,
+            sent_bytes: 3,
+            spilled: false,
+        };
+        let base_ev = build_run_event("antigravity", "run", "rg foo src/", Some(r"C:\r\demo"), &out, &fmt);
+
+        let writer = MetricsWriter::new();
+        for i in 0..10u64 {
+            let mut ev = base_ev.clone();
+            ev.ts = 1_700_000_000_000 + i;
+            assert!(writer.enqueue_to_path(tmp.clone(), ev));
+        }
+        assert!(writer.flush(std::time::Duration::from_secs(5)));
+        assert_eq!(writer.dropped_count(), 0);
+
+        let mid = read_events_from_path(&tmp);
+        assert_eq!(mid.len(), 10);
+        assert_eq!(mid[0].ts, 1_700_000_000_000);
+        assert_eq!(mid[9].ts, 1_700_000_000_009);
+
+        for i in 10..15u64 {
+            let mut ev = base_ev.clone();
+            ev.ts = 1_700_000_000_000 + i;
+            assert!(writer.enqueue_to_path(tmp.clone(), ev));
+        }
+        writer.shutdown();
+        assert_eq!(writer.dropped_count(), 0);
+        assert!(!writer.enqueue_to_path(tmp.clone(), base_ev));
+
+        let final_events = read_events_from_path(&tmp);
+        assert_eq!(final_events.len(), 15);
+        for (idx, ev) in final_events.iter().enumerate() {
+            assert_eq!(ev.ts, 1_700_000_000_000 + idx as u64);
+        }
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn metrics_writer_accounts_for_all_dropped_events_and_drops_cleanly_when_unused() {
+        drop(MetricsWriter::new());
+
+        let tmp = std::env::temp_dir().join(format!(
+            "fastsh-metrics-writer-bounded-{}.jsonl",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&tmp);
+
+        let out = mk_run_out("ok\n", false, 0, 0, 0);
+        let fmt = FormattedOutput {
+            text: "ok\n".into(),
+            raw_bytes: 3,
+            sent_bytes: 3,
+            spilled: false,
+        };
+        let base_ev = build_run_event("cli", "run", "echo ok", Some(r"C:\r\demo"), &out, &fmt);
+
+        let writer = MetricsWriter::with_capacity(1);
+        let mut accepted = 0usize;
+        for i in 0..64u64 {
+            let mut ev = base_ev.clone();
+            ev.ts = 1_700_000_000_000 + i;
+            if writer.enqueue_to_path(tmp.clone(), ev) {
+                accepted += 1;
+            }
+        }
+        writer.shutdown();
+
+        let written = read_events_from_path(&tmp);
+        assert_eq!(written.len(), accepted);
+        assert_eq!(written.len() + writer.dropped_count() as usize, 64);
+        assert!(accepted >= 1);
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[tokio::test]
+    async fn metrics_writer_rotates_large_ledger_via_reverse_tail_preserving_newest_events() {
+        let dir = std::env::temp_dir().join(format!("fastsh-metrics-rotate-dir-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let tmp = dir.join("metrics.jsonl");
+
+        let out = mk_run_out("ok\n", false, 0, 0, 0);
+        let fmt = FormattedOutput {
+            text: "ok\n".into(),
+            raw_bytes: 128,
+            sent_bytes: 64,
+            spilled: false,
+        };
+        let sample_ev = build_run_event(
+            "antigravity",
+            "run",
+            "rg -n foo src/",
+            Some(r"C:\r\fastsh"),
+            &out,
+            &fmt,
+        );
+        let sample_line = format!("{}\n", serde_json::to_string(&sample_ev).unwrap());
+        let target_lines = (MAX_LEDGER_BYTES as usize / sample_line.len()) + 50;
+        let mut seed = String::with_capacity(target_lines * sample_line.len() + 256);
+        for i in 0..target_lines {
+            let mut ev = sample_ev.clone();
+            ev.ts = 1_700_000_000_000 + i as u64;
+            seed.push_str(&serde_json::to_string(&ev).unwrap());
+            seed.push('\n');
+            if i % 500 == 0 {
+                seed.push_str("{corrupt_json_line\n\n");
+            }
+        }
+        fs::write(&tmp, seed.as_bytes()).unwrap();
+        assert!(fs::metadata(&tmp).unwrap().len() > MAX_LEDGER_BYTES);
+
+        let writer = std::sync::Arc::new(MetricsWriter::new());
+        let base_new_ts = 1_700_000_000_000 + target_lines as u64;
+        for i in 0..128u64 {
+            let mut ev = sample_ev.clone();
+            ev.ts = base_new_ts + i;
+            assert!(writer.enqueue_to_path(tmp.clone(), ev));
+        }
+
+        let writer_shutdown = writer.clone();
+        tokio::task::spawn_blocking(move || writer_shutdown.shutdown())
+            .await
+            .unwrap();
+
+        let final_len = fs::metadata(&tmp).unwrap().len();
+        let final_events = read_events_from_path(&tmp);
+        assert!(
+            final_len <= MAX_LEDGER_BYTES,
+            "expected rotated ledger <= {MAX_LEDGER_BYTES} B, got {final_len} B"
+        );
+        assert!(final_events.len() >= ROTATE_KEEP_LINES);
+        // Verify newest events were preserved in strict chronological order
+        let tail_start = final_events.len() - 64;
+        for idx in (tail_start + 1)..final_events.len() {
+            assert!(final_events[idx].ts >= final_events[idx - 1].ts);
+        }
+        assert_eq!(final_events.last().unwrap().ts, base_new_ts + 127);
+
+        // SafeAtomicFile leaves zero `.tmp.` files behind
+        let leftover_tmps = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .count();
+        assert_eq!(leftover_tmps, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotate_boundary_math_detects_every_64_event_crossing() {
+        assert!(!crosses_rotate_boundary(1, 0));
+        assert!(crosses_rotate_boundary(0, 1));
+        assert!(!crosses_rotate_boundary(1, 1));
+        assert!(!crosses_rotate_boundary(63, 1));
+        assert!(crosses_rotate_boundary(64, 1));
+        assert!(crosses_rotate_boundary(60, 10));
+        assert!(!crosses_rotate_boundary(1, 63));
+        assert!(crosses_rotate_boundary(1, 64));
+        assert!(crosses_rotate_boundary(64, 64));
     }
 }

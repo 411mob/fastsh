@@ -1,11 +1,11 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::fs;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -28,6 +28,45 @@ const MAX_CACHE_CONTENT_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_SINGLE_CACHED_FILE_BYTES: usize = 512 * 1024;
 const MAX_CACHED_TREE_ENTRIES: usize = 50_000;
 const MAX_WATCHED_ROOTS: usize = 8;
+const CACHE_SHARD_COUNT: usize = 16;
+const MAX_CLOCK_REF: u8 = 3;
+
+#[repr(align(64))]
+struct TreeCache {
+    map: RwLock<HashMap<TreeKey, Arc<TreeRecord>>>,
+    hits: AtomicU64,
+    misses: AtomicU64,
+}
+
+#[repr(align(64))]
+struct ContentShard {
+    lru: RwLock<ContentLru>,
+    hits: AtomicU64,
+    misses: AtomicU64,
+}
+
+struct WatchedRoot {
+    path: PathBuf,
+    lkey: String,
+    lkey_slash: String,
+    watcher: Arc<DirWatcher>,
+}
+
+fn watched_root(path: PathBuf, watcher: Arc<DirWatcher>) -> WatchedRoot {
+    let raw = lru_key(&path);
+    let lkey = raw.trim_end_matches('\\').to_string();
+    let lkey_slash = format!("{lkey}\\");
+    WatchedRoot {
+        path,
+        lkey,
+        lkey_slash,
+        watcher,
+    }
+}
+
+fn lkey_is_under(candidate_lkey: &str, root_clean: &str, root_slash: &str) -> bool {
+    !root_clean.is_empty() && (candidate_lkey == root_clean || candidate_lkey.starts_with(root_slash))
+}
 
 #[derive(Clone, Debug)]
 pub struct CachedFileEntry {
@@ -67,15 +106,15 @@ struct FileContentEntry {
     watcher_id: u64,
     content_epoch: u64,
     gen_num: u64,
-    referenced: AtomicBool,
+    ref_count: AtomicU8,
     bytes: Arc<Vec<u8>>,
 }
 
 type PeekedContentEntry = (u64, u64, u64, u128, Arc<Vec<u8>>);
 
 struct ContentLru {
-    map: BTreeMap<String, FileContentEntry>,
-    order: VecDeque<(String, u64)>,
+    map: HashMap<Arc<str>, FileContentEntry>,
+    order: VecDeque<(Arc<str>, u64)>,
     next_gen: u64,
     total_bytes: usize,
     max_bytes: usize,
@@ -85,7 +124,7 @@ struct ContentLru {
 impl ContentLru {
     fn new(max_bytes: usize) -> Self {
         Self {
-            map: BTreeMap::new(),
+            map: HashMap::new(),
             order: VecDeque::new(),
             next_gen: 0,
             total_bytes: 0,
@@ -93,11 +132,23 @@ impl ContentLru {
         }
     }
 
+    fn touch_entry(entry: &FileContentEntry) {
+        let cur = entry.ref_count.load(Ordering::Relaxed);
+        if cur < MAX_CLOCK_REF {
+            let _ = entry.ref_count.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        }
+    }
+
     fn compact_if_needed(&mut self) {
-        if self.order.len() > self.map.len().saturating_mul(2).saturating_add(1024) {
+        if self.order.len() > self.map.len().saturating_mul(2).saturating_add(128) {
             let map = &self.map;
             self.order
-                .retain(|(k, g)| map.get(k).map(|e| e.gen_num == *g).unwrap_or(false));
+                .retain(|(k, g)| map.get(k).is_some_and(|e| e.gen_num == *g));
         }
     }
 
@@ -113,15 +164,38 @@ impl ContentLru {
     ) {
         let blen = bytes.len();
         if blen > MAX_SINGLE_CACHED_FILE_BYTES || blen > self.max_bytes {
+            self.remove(&key);
             return;
         }
-        if let Some(old) = self.map.remove(&key) {
+        if let Some(existing) = self.map.get_mut(key.as_str()) {
+            let new_total = self
+                .total_bytes
+                .saturating_sub(existing.bytes.len())
+                .saturating_add(blen);
+            if new_total <= self.max_bytes {
+                existing.size = size;
+                existing.mtime_ns = mtime_ns;
+                existing.watcher_id = watcher_id;
+                existing.content_epoch = content_epoch;
+                let rc = existing.ref_count.get_mut();
+                *rc = (*rc).saturating_add(1).min(MAX_CLOCK_REF);
+                existing.bytes = bytes;
+                self.total_bytes = new_total;
+                return;
+            }
+        }
+        if let Some(old) = self.map.remove(key.as_str()) {
             self.total_bytes = self.total_bytes.saturating_sub(old.bytes.len());
         }
-        // Clock / Second-Chance LRU eviction: give referenced entries one second chance.
+        // Saturating CLOCK (usage count up to MAX_CLOCK_REF): resists multi-cache-size cold scans
+        // while allowing formerly hot entries to decay cleanly when idle.
         let mut spins = 0usize;
-        let max_spins = self.order.len().saturating_mul(2).saturating_add(4);
-        while self.total_bytes + blen > self.max_bytes {
+        let max_spins = self
+            .order
+            .len()
+            .saturating_mul(MAX_CLOCK_REF as usize + 1)
+            .saturating_add(4);
+        while self.total_bytes.saturating_add(blen) > self.max_bytes {
             if spins >= max_spins {
                 break;
             }
@@ -129,36 +203,52 @@ impl ContentLru {
             let Some((evict_key, evict_gen)) = self.order.pop_front() else {
                 break;
             };
-            let should_requeue = self
-                .map
-                .get(&evict_key)
-                .filter(|e| e.gen_num == evict_gen)
-                .map(|e| e.referenced.swap(false, Ordering::Relaxed));
-            match should_requeue {
-                Some(true) => {
+            enum Decision {
+                Stale,
+                Decay,
+                Evict,
+            }
+            let decision = match self.map.get_mut(&evict_key) {
+                Some(e) if e.gen_num == evict_gen => {
+                    let rc = e.ref_count.get_mut();
+                    if *rc > 0 {
+                        *rc -= 1;
+                        Decision::Decay
+                    } else {
+                        Decision::Evict
+                    }
+                }
+                _ => Decision::Stale,
+            };
+            match decision {
+                Decision::Decay => {
                     self.order.push_back((evict_key, evict_gen));
                 }
-                Some(false) => {
+                Decision::Evict => {
                     if let Some(removed) = self.map.remove(&evict_key) {
                         self.total_bytes = self.total_bytes.saturating_sub(removed.bytes.len());
                     }
                 }
-                None => {}
+                Decision::Stale => {}
             }
+        }
+        if self.total_bytes.saturating_add(blen) > self.max_bytes {
+            return;
         }
         self.next_gen = self.next_gen.wrapping_add(1);
         let gen_num = self.next_gen;
-        self.total_bytes += blen;
-        self.order.push_back((key.clone(), gen_num));
+        let key_arc: Arc<str> = Arc::from(key);
+        self.total_bytes = self.total_bytes.saturating_add(blen);
+        self.order.push_back((key_arc.clone(), gen_num));
         self.map.insert(
-            key,
+            key_arc,
             FileContentEntry {
                 size,
                 mtime_ns,
                 watcher_id,
                 content_epoch,
                 gen_num,
-                referenced: AtomicBool::new(false),
+                ref_count: AtomicU8::new(0),
                 bytes,
             },
         );
@@ -168,7 +258,7 @@ impl ContentLru {
     fn get_if_matching(&self, key: &str, size: u64, mtime_ns: u128) -> Option<Arc<Vec<u8>>> {
         let hit = self.map.get(key)?;
         if hit.size == size && hit.mtime_ns == mtime_ns {
-            hit.referenced.store(true, Ordering::Relaxed);
+            Self::touch_entry(hit);
             Some(hit.bytes.clone())
         } else {
             None
@@ -181,7 +271,7 @@ impl ContentLru {
         if hit.watcher_id == 0 {
             return None;
         }
-        hit.referenced.store(true, Ordering::Relaxed);
+        Self::touch_entry(hit);
         Some(hit.bytes.clone())
     }
 
@@ -196,7 +286,7 @@ impl ContentLru {
         }
         let hit = self.map.get(key)?;
         if hit.watcher_id == watcher_id && hit.content_epoch == content_epoch {
-            hit.referenced.store(true, Ordering::Relaxed);
+            Self::touch_entry(hit);
             Some(hit.bytes.clone())
         } else {
             None
@@ -214,72 +304,87 @@ impl ContentLru {
         ))
     }
 
+    fn contains_key(&self, key: &str) -> bool {
+        self.map.contains_key(key)
+    }
+
     fn mark_referenced(&self, key: &str) {
         if let Some(hit) = self.map.get(key) {
-            hit.referenced.store(true, Ordering::Relaxed);
+            Self::touch_entry(hit);
         }
     }
 
     fn remove(&mut self, key: &str) {
         if let Some(removed) = self.map.remove(key) {
             self.total_bytes = self.total_bytes.saturating_sub(removed.bytes.len());
+            self.compact_if_needed();
         }
-        self.compact_if_needed();
     }
 
     fn remove_under(&mut self, prefix: &str) {
+        if self.map.is_empty() {
+            return;
+        }
         let clean = prefix.trim_end_matches('\\');
         if clean.is_empty() {
             return;
         }
         let slash_prefix = format!("{clean}\\");
-        let mut to_remove = Vec::new();
-        if self.map.contains_key(clean) {
-            to_remove.push(clean.to_string());
-        }
-        for (k, _) in self.map.range(slash_prefix.clone()..) {
-            if !k.starts_with(&slash_prefix) {
-                break;
+        let mut removed_bytes = 0usize;
+        let mut removed_any = false;
+        self.map.retain(|k, entry| {
+            let matches = k.as_ref() == clean || k.starts_with(&slash_prefix);
+            if matches {
+                removed_bytes = removed_bytes.saturating_add(entry.bytes.len());
+                removed_any = true;
             }
-            to_remove.push(k.clone());
+            !matches
+        });
+        if removed_any {
+            self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
+            self.compact_if_needed();
         }
-        for k in to_remove {
-            if let Some(removed) = self.map.remove(&k) {
-                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes.len());
-            }
-        }
-        self.compact_if_needed();
     }
 
-    fn apply_invalidation_batch(&mut self, files: &[String], prefixes: &[String]) {
-        for f in files {
-            if let Some(removed) = self.map.remove(f.as_str()) {
+    fn apply_invalidation_batch(&mut self, files: &[&str], prefixes: &[String]) {
+        let mut removed_any = false;
+        for &f in files {
+            if let Some(removed) = self.map.remove(f) {
                 self.total_bytes = self.total_bytes.saturating_sub(removed.bytes.len());
+                removed_any = true;
             }
         }
-        for p in prefixes {
-            let clean = p.trim_end_matches('\\');
-            if clean.is_empty() {
-                continue;
-            }
-            let slash_prefix = format!("{clean}\\");
-            let mut to_remove = Vec::new();
-            if self.map.contains_key(clean) {
-                to_remove.push(clean.to_string());
-            }
-            for (k, _) in self.map.range(slash_prefix.clone()..) {
-                if !k.starts_with(&slash_prefix) {
-                    break;
-                }
-                to_remove.push(k.clone());
-            }
-            for k in to_remove {
-                if let Some(removed) = self.map.remove(&k) {
-                    self.total_bytes = self.total_bytes.saturating_sub(removed.bytes.len());
-                }
+        if !prefixes.is_empty() && !self.map.is_empty() {
+            let norm_prefixes: Vec<(&str, String)> = prefixes
+                .iter()
+                .filter_map(|p| {
+                    let clean = p.trim_end_matches('\\');
+                    if clean.is_empty() {
+                        None
+                    } else {
+                        Some((clean, format!("{clean}\\")))
+                    }
+                })
+                .collect();
+            if !norm_prefixes.is_empty() {
+                let mut removed_bytes = 0usize;
+                self.map.retain(|k, entry| {
+                    let key = k.as_ref();
+                    let matches = norm_prefixes
+                        .iter()
+                        .any(|(clean, slash)| key == *clean || key.starts_with(slash));
+                    if matches {
+                        removed_bytes = removed_bytes.saturating_add(entry.bytes.len());
+                        removed_any = true;
+                    }
+                    !matches
+                });
+                self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
             }
         }
-        self.compact_if_needed();
+        if removed_any {
+            self.compact_if_needed();
+        }
     }
 
     fn clear(&mut self) {
@@ -328,11 +433,9 @@ impl Drop for DirWatcher {
 
 pub struct WorkspaceCache {
     enabled: AtomicBool,
-    trees: Mutex<HashMap<TreeKey, Arc<TreeRecord>>>,
-    watchers: Mutex<VecDeque<(PathBuf, Arc<DirWatcher>)>>,
-    contents: RwLock<ContentLru>,
-    hits: AtomicU64,
-    misses: AtomicU64,
+    trees: TreeCache,
+    watchers: RwLock<VecDeque<WatchedRoot>>,
+    contents: [ContentShard; CACHE_SHARD_COUNT],
 }
 
 static WORKSPACE_CACHE: OnceLock<WorkspaceCache> = OnceLock::new();
@@ -343,15 +446,24 @@ pub fn global() -> &'static WorkspaceCache {
             .ok()
             .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
             .unwrap_or(false);
-        WorkspaceCache {
-            enabled: AtomicBool::new(!disabled),
-            trees: Mutex::new(HashMap::new()),
-            watchers: Mutex::new(VecDeque::new()),
-            contents: RwLock::new(ContentLru::new(MAX_CACHE_CONTENT_BYTES)),
-            hits: AtomicU64::new(0),
-            misses: AtomicU64::new(0),
-        }
+        WorkspaceCache::with_capacity(!disabled, MAX_CACHE_CONTENT_BYTES)
     })
+}
+
+fn fnv1a_mixed(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 31;
+    h
+}
+
+fn content_shard_index(key: &str) -> usize {
+    (fnv1a_mixed(key.as_bytes()) as usize) & (CACHE_SHARD_COUNT - 1)
 }
 
 thread_local! { static LRU_KEY_SCRATCH: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) }; }
@@ -468,6 +580,73 @@ pub(crate) fn metadata_sig(meta: &fs::Metadata) -> (u64, u128) {
 }
 
 impl WorkspaceCache {
+    fn with_capacity(enabled: bool, max_content_bytes: usize) -> Self {
+        let per_shard_bytes = if max_content_bytes == 0 {
+            0
+        } else {
+            (max_content_bytes / CACHE_SHARD_COUNT).max(1)
+        };
+        Self {
+            enabled: AtomicBool::new(enabled),
+            trees: TreeCache {
+                map: RwLock::new(HashMap::new()),
+                hits: AtomicU64::new(0),
+                misses: AtomicU64::new(0),
+            },
+            watchers: RwLock::new(VecDeque::new()),
+            contents: std::array::from_fn(|_| ContentShard {
+                lru: RwLock::new(ContentLru::new(per_shard_bytes)),
+                hits: AtomicU64::new(0),
+                misses: AtomicU64::new(0),
+            }),
+        }
+    }
+
+    fn content_shard(&self, key: &str) -> &ContentShard {
+        &self.contents[content_shard_index(key)]
+    }
+
+    fn remove_content_key(&self, key: &str) {
+        self.content_shard(key).lru.write().remove(key);
+    }
+
+    fn remove_content_key_if_present(&self, key: &str) {
+        let shard = self.content_shard(key);
+        if shard.lru.read().contains_key(key) {
+            shard.lru.write().remove(key);
+        }
+    }
+
+    fn remove_content_under(&self, prefix: &str) {
+        for shard in &self.contents {
+            shard.lru.write().remove_under(prefix);
+        }
+    }
+
+    fn apply_invalidation_batch(&self, files: &[String], prefixes: &[String]) {
+        let mut by_shard: [Vec<&str>; CACHE_SHARD_COUNT] = std::array::from_fn(|_| Vec::new());
+        for f in files {
+            by_shard[content_shard_index(f)].push(f.as_str());
+        }
+        let has_prefixes = !prefixes.is_empty();
+        for (shard, shard_files) in self.contents.iter().zip(by_shard.iter()) {
+            if shard_files.is_empty() && !has_prefixes {
+                continue;
+            }
+            shard.lru.write().apply_invalidation_batch(shard_files, prefixes);
+        }
+    }
+
+    #[cfg(test)]
+    fn get_unchecked_for_test(&self, key: &str) -> Option<Arc<Vec<u8>>> {
+        self.content_shard(key).lru.read().get_unchecked(key)
+    }
+
+    #[cfg(test)]
+    fn contains_cached_path(&self, path: &Path) -> bool {
+        with_lru_key(path, |k| self.content_shard(k).lru.read().contains_key(k))
+    }
+
     pub fn is_enabled(&self) -> bool {
         self.enabled.load(Ordering::Relaxed)
     }
@@ -482,32 +661,40 @@ impl WorkspaceCache {
 
     #[allow(dead_code)]
     pub fn clear_all(&self) {
-        self.trees.lock().clear();
+        self.trees.map.write().clear();
         let stopped: Vec<Arc<DirWatcher>> = {
-            let mut w = self.watchers.lock();
-            w.drain(..).map(|(_, dw)| dw).collect()
+            let mut w = self.watchers.write();
+            w.drain(..).map(|wr| wr.watcher).collect()
         };
         for dw in stopped {
             dw.stop_and_join();
         }
-        self.contents.write().clear();
+        for shard in &self.contents {
+            shard.lru.write().clear();
+        }
     }
 
     #[allow(dead_code)]
     pub fn unwatch_root(&self, root: &Path) {
         let key_root = canonical_key(root);
         self.trees
-            .lock()
+            .map
+            .write()
             .retain(|k, _| !paths_ci_prefix(&k.root, &key_root));
+        let root_lkey = lru_key(&key_root);
+        let root_clean = root_lkey.trim_end_matches('\\');
+        let root_slash = format!("{root_clean}\\");
         let stopped: Vec<Arc<DirWatcher>> = {
-            let mut w = self.watchers.lock();
+            let mut w = self.watchers.write();
             let mut kept = VecDeque::new();
             let mut to_stop = Vec::new();
-            while let Some((p, dw)) = w.pop_front() {
-                if paths_ci_prefix(&p, &key_root) || paths_ci_prefix(&key_root, &p) {
-                    to_stop.push(dw);
+            while let Some(wr) = w.pop_front() {
+                if lkey_is_under(&wr.lkey, root_clean, &root_slash)
+                    || lkey_is_under(root_clean, &wr.lkey, &wr.lkey_slash)
+                {
+                    to_stop.push(wr.watcher);
                 } else {
-                    kept.push_back((p, dw));
+                    kept.push_back(wr);
                 }
             }
             *w = kept;
@@ -517,11 +704,10 @@ impl WorkspaceCache {
         for dw in stopped {
             dw.stop_and_join();
         }
-        let mut lru = self.contents.write();
-        lru.remove_under(&lru_key(&key_root));
+        self.remove_content_under(&root_lkey);
         let raw_key = lru_key(root);
-        if raw_key != lru_key(&key_root) {
-            lru.remove_under(&raw_key);
+        if raw_key != root_lkey {
+            self.remove_content_under(&raw_key);
         }
     }
 
@@ -532,12 +718,9 @@ impl WorkspaceCache {
         let canon = canonical_key(path);
         let raw_k = lru_key(path);
         let canon_k = lru_key(&canon);
-        {
-            let mut lru = self.contents.write();
-            lru.remove(&raw_k);
-            if canon_k != raw_k {
-                lru.remove(&canon_k);
-            }
+        self.remove_content_key(&raw_k);
+        if canon_k != raw_k {
+            self.remove_content_key(&canon_k);
         }
         let name = canon
             .file_name()
@@ -547,10 +730,11 @@ impl WorkspaceCache {
         if created_or_deleted || name == ".gitignore" || name == ".ignore" || canon.is_dir() {
             self.invalidate_tree(&canon);
         } else {
-            let watchers = self.watchers.lock();
-            for (p, dw) in watchers.iter() {
-                if paths_ci_prefix(&canon, p) {
-                    dw.content_epoch.fetch_add(1, Ordering::AcqRel);
+            let canon_clean = canon_k.trim_end_matches('\\');
+            let watchers = self.watchers.read();
+            for wr in watchers.iter() {
+                if lkey_is_under(canon_clean, &wr.lkey, &wr.lkey_slash) {
+                    wr.watcher.content_epoch.fetch_add(1, Ordering::AcqRel);
                 }
             }
         }
@@ -561,28 +745,32 @@ impl WorkspaceCache {
             return;
         }
         let canon = canonical_key(path);
+        let canon_k = lru_key(&canon);
+        let canon_clean = canon_k.trim_end_matches('\\');
+        let canon_slash = format!("{canon_clean}\\");
         {
-            let watchers = self.watchers.lock();
-            for (p, dw) in watchers.iter() {
-                if paths_ci_prefix(&canon, p) || paths_ci_prefix(p, &canon) {
-                    dw.tree_epoch.fetch_add(1, Ordering::AcqRel);
-                    dw.content_epoch.fetch_add(1, Ordering::AcqRel);
+            let watchers = self.watchers.read();
+            for wr in watchers.iter() {
+                if lkey_is_under(canon_clean, &wr.lkey, &wr.lkey_slash)
+                    || lkey_is_under(&wr.lkey, canon_clean, &canon_slash)
+                {
+                    wr.watcher.tree_epoch.fetch_add(1, Ordering::AcqRel);
+                    wr.watcher.content_epoch.fetch_add(1, Ordering::AcqRel);
                 }
             }
         }
-        let trees = self.trees.lock();
-        for (k, rec) in trees.iter() {
-            if paths_ci_prefix(&canon, &k.root) || paths_ci_prefix(&k.root, &canon) {
-                rec.dirty.store(true, Ordering::Release);
+        {
+            let trees = self.trees.map.read();
+            for (k, rec) in trees.iter() {
+                if paths_ci_prefix(&canon, &k.root) || paths_ci_prefix(&k.root, &canon) {
+                    rec.dirty.store(true, Ordering::Release);
+                }
             }
         }
-        drop(trees);
         let raw_k = lru_key(path);
-        let canon_k = lru_key(&canon);
-        let mut lru = self.contents.write();
-        lru.remove_under(&raw_k);
+        self.remove_content_under(&raw_k);
         if canon_k != raw_k {
-            lru.remove_under(&canon_k);
+            self.remove_content_under(&canon_k);
         }
     }
 
@@ -620,34 +808,34 @@ impl WorkspaceCache {
             no_ignore,
             max_depth,
         };
-        let key_lkey = lru_key(&key.root);
-        let current_epoch = {
-            let watchers = self.watchers.lock();
+        let current_epoch = with_lru_key(&key.root, |key_lkey| {
+            let key_clean = key_lkey.trim_end_matches('\\');
+            let watchers = self.watchers.read();
             watchers
                 .iter()
-                .find(|(p, _)| lru_key(p) == key_lkey)
-                .and_then(|(_, w)| {
-                    if w.active.load(Ordering::Acquire) {
-                        Some(w.tree_epoch.load(Ordering::Acquire))
+                .find(|wr| wr.lkey == key_clean)
+                .and_then(|wr| {
+                    if wr.watcher.active.load(Ordering::Acquire) {
+                        Some(wr.watcher.tree_epoch.load(Ordering::Acquire))
                     } else {
                         None
                     }
                 })
-        };
+        });
 
         let Some(watcher_epoch) = current_epoch else {
-            self.misses.fetch_add(1, Ordering::Relaxed);
+            self.trees.misses.fetch_add(1, Ordering::Relaxed);
             return None;
         };
 
-        let guard = self.trees.lock();
+        let guard = self.trees.map.read();
         if let Some(rec) = guard.get(&key) {
             if !rec.dirty.load(Ordering::Acquire) && rec.watcher_epoch == watcher_epoch {
-                self.hits.fetch_add(1, Ordering::Relaxed);
+                self.trees.hits.fetch_add(1, Ordering::Relaxed);
                 return Some(rec.clone());
             }
         }
-        self.misses.fetch_add(1, Ordering::Relaxed);
+        self.trees.misses.fetch_add(1, Ordering::Relaxed);
         None
     }
 
@@ -715,7 +903,7 @@ impl WorkspaceCache {
             watcher_epoch: walk_epoch,
             built_at: Instant::now(),
         });
-        let mut trees = self.trees.lock();
+        let mut trees = self.trees.map.write();
         if trees.len() >= 24 && !trees.contains_key(&key) {
             trees.clear();
         }
@@ -724,13 +912,14 @@ impl WorkspaceCache {
 
     fn ensure_watcher(&self, canon_root: &Path) -> Arc<DirWatcher> {
         let canon_lkey = lru_key(canon_root);
-        let mut evicted: Vec<(PathBuf, Arc<DirWatcher>)> = Vec::new();
+        let canon_clean = canon_lkey.trim_end_matches('\\');
+        let mut evicted: Vec<WatchedRoot> = Vec::new();
         {
-            let mut watchers = self.watchers.lock();
+            let mut watchers = self.watchers.write();
             let mut i = 0;
             while i < watchers.len() {
-                if !watchers[i].1.active.load(Ordering::Acquire)
-                    || watchers[i].1.stop.load(Ordering::Acquire)
+                if !watchers[i].watcher.active.load(Ordering::Acquire)
+                    || watchers[i].watcher.stop.load(Ordering::Acquire)
                 {
                     if let Some(dead) = watchers.remove(i) {
                         evicted.push(dead);
@@ -739,11 +928,8 @@ impl WorkspaceCache {
                     i += 1;
                 }
             }
-            if let Some((_, existing)) = watchers
-                .iter()
-                .find(|(p, _)| lru_key(p) == canon_lkey)
-            {
-                let ret = existing.clone();
+            if let Some(existing) = watchers.iter().find(|wr| wr.lkey == canon_clean) {
+                let ret = existing.watcher.clone();
                 drop(watchers);
                 self.cleanup_evicted_watchers(evicted);
                 return ret;
@@ -754,13 +940,13 @@ impl WorkspaceCache {
         let watcher = spawn_dir_watcher(canon_root.to_path_buf());
         let mut duplicate_to_stop: Option<Arc<DirWatcher>> = None;
         let ret = {
-            let mut watchers = self.watchers.lock();
-            if let Some((_, existing)) = watchers
+            let mut watchers = self.watchers.write();
+            if let Some(existing) = watchers
                 .iter()
-                .find(|(p, w)| lru_key(p) == canon_lkey && w.active.load(Ordering::Acquire))
+                .find(|wr| wr.lkey == canon_clean && wr.watcher.active.load(Ordering::Acquire))
             {
                 duplicate_to_stop = Some(watcher);
-                existing.clone()
+                existing.watcher.clone()
             } else {
                 if watcher.active.load(Ordering::Acquire) {
                     while watchers.len() >= MAX_WATCHED_ROOTS {
@@ -768,7 +954,7 @@ impl WorkspaceCache {
                             evicted.push(old);
                         }
                     }
-                    watchers.push_back((canon_root.to_path_buf(), watcher.clone()));
+                    watchers.push_back(watched_root(canon_root.to_path_buf(), watcher.clone()));
                 }
                 watcher
             }
@@ -781,55 +967,40 @@ impl WorkspaceCache {
         ret
     }
 
-    fn cleanup_evicted_watchers(&self, evicted: Vec<(PathBuf, Arc<DirWatcher>)>) {
+    fn cleanup_evicted_watchers(&self, evicted: Vec<WatchedRoot>) {
         if evicted.is_empty() {
             return;
         }
-        for (_, dw) in &evicted {
-            dw.stop_and_join();
+        for wr in &evicted {
+            wr.watcher.stop_and_join();
         }
         {
-            let mut trees = self.trees.lock();
-            for (old_root, _) in &evicted {
-                trees.retain(|k, _| !paths_ci_prefix(&k.root, old_root));
+            let mut trees = self.trees.map.write();
+            for wr in &evicted {
+                trees.retain(|k, _| !paths_ci_prefix(&k.root, &wr.path));
             }
         }
-        let mut lru = self.contents.write();
-        for (old_root, _) in &evicted {
-            lru.remove_under(&lru_key(old_root));
+        for wr in &evicted {
+            self.remove_content_under(&wr.lkey);
         }
     }
 
-    fn covering_watcher(&self, canon_path: &Path) -> Option<Arc<DirWatcher>> {
-        let watchers = self.watchers.lock();
+    fn covering_watcher_for_lkey(&self, canon_lkey: &str) -> Option<Arc<DirWatcher>> {
+        let canon_clean = canon_lkey.trim_end_matches('\\');
+        let watchers = self.watchers.read();
         let mut best: Option<(usize, Arc<DirWatcher>)> = None;
-        for (p, dw) in watchers.iter() {
-            if dw.active.load(Ordering::Acquire)
-                && !dw.stop.load(Ordering::Acquire)
-                && paths_ci_prefix(canon_path, p)
+        for wr in watchers.iter() {
+            if wr.watcher.active.load(Ordering::Acquire)
+                && !wr.watcher.stop.load(Ordering::Acquire)
+                && lkey_is_under(canon_clean, &wr.lkey, &wr.lkey_slash)
             {
-                let plen = p.as_os_str().len();
+                let plen = wr.lkey.len();
                 if best.as_ref().is_none_or(|(b_len, _)| plen > *b_len) {
-                    best = Some((plen, dw.clone()));
+                    best = Some((plen, wr.watcher.clone()));
                 }
             }
         }
         best.map(|(_, dw)| dw)
-    }
-
-    fn watcher_by_id(&self, id: u64) -> Option<Arc<DirWatcher>> {
-        if id == 0 {
-            return None;
-        }
-        let watchers = self.watchers.lock();
-        watchers
-            .iter()
-            .find(|(_, dw)| {
-                dw.id == id
-                    && dw.active.load(Ordering::Acquire)
-                    && !dw.stop.load(Ordering::Acquire)
-            })
-            .map(|(_, dw)| dw.clone())
     }
 
     /// Fast O(1) read-lock cache lookup returning `None` on miss (used for cache-only fast path).
@@ -841,35 +1012,73 @@ impl WorkspaceCache {
         if canon != path && is_symlink_or_reparse(&canon) {
             return None;
         }
-        let key = lru_key(&canon);
-        let (watcher_id, content_epoch, size, mtime_ns, bytes) =
-            self.contents.read().peek_entry(&key)?;
-        if watcher_id != 0 {
-            let dw = self.watcher_by_id(watcher_id)?;
-            if dw.content_epoch.load(Ordering::Acquire) != content_epoch {
-                self.misses.fetch_add(1, Ordering::Relaxed);
-                return None;
+        enum Lookup {
+            Hit(Arc<Vec<u8>>),
+            VerifyUnwatched(String, u64, u128, Arc<Vec<u8>>),
+            Miss,
+        }
+        let outcome = with_lru_key(&canon, |key| {
+            let dw_opt = self.covering_watcher_for_lkey(key);
+            let shard = self.content_shard(key);
+            if let Some(dw) = dw_opt {
+                let cur_ep = dw.content_epoch.load(Ordering::Acquire);
+                let guard = shard.lru.read();
+                let Some((watcher_id, content_epoch, size, mtime_ns, bytes)) = guard.peek_entry(key)
+                else {
+                    return Lookup::Miss;
+                };
+                if watcher_id == dw.id {
+                    if content_epoch == cur_ep {
+                        guard.mark_referenced(key);
+                        shard.hits.fetch_add(1, Ordering::Relaxed);
+                        return Lookup::Hit(bytes);
+                    }
+                    shard.misses.fetch_add(1, Ordering::Relaxed);
+                    return Lookup::Miss;
+                }
+                if watcher_id == 0 {
+                    return Lookup::VerifyUnwatched(key.to_string(), size, mtime_ns, bytes);
+                }
+                Lookup::Miss
+            } else {
+                let guard = shard.lru.read();
+                let Some((watcher_id, _, size, mtime_ns, bytes)) = guard.peek_entry(key) else {
+                    return Lookup::Miss;
+                };
+                if watcher_id == 0 {
+                    Lookup::VerifyUnwatched(key.to_string(), size, mtime_ns, bytes)
+                } else {
+                    Lookup::Miss
+                }
             }
-            self.contents.read().mark_referenced(&key);
-            self.hits.fetch_add(1, Ordering::Relaxed);
-            return Some(bytes);
-        }
-        // Unwatched entry (watcher_id == 0): never serve unchecked; verify disk metadata first.
-        let meta = fs::symlink_metadata(&canon).ok()?;
-        if meta.file_type().is_symlink() || (meta.file_attributes() & 0x0400) != 0 || !meta.is_file() {
-            return None;
-        }
-        if metadata_sig(&meta) == (size, mtime_ns) {
-            self.contents.read().mark_referenced(&key);
-            self.hits.fetch_add(1, Ordering::Relaxed);
-            Some(bytes)
-        } else {
-            self.misses.fetch_add(1, Ordering::Relaxed);
-            None
+        });
+
+        match outcome {
+            Lookup::Hit(bytes) => Some(bytes),
+            Lookup::Miss => None,
+            Lookup::VerifyUnwatched(key, size, mtime_ns, bytes) => {
+                // Unwatched entry (watcher_id == 0): never serve unchecked; verify disk metadata outside lock.
+                let meta = fs::symlink_metadata(&canon).ok()?;
+                if meta.file_type().is_symlink()
+                    || (meta.file_attributes() & 0x0400) != 0
+                    || !meta.is_file()
+                {
+                    return None;
+                }
+                let shard = self.content_shard(&key);
+                if metadata_sig(&meta) == (size, mtime_ns) {
+                    shard.lru.read().mark_referenced(&key);
+                    shard.hits.fetch_add(1, Ordering::Relaxed);
+                    Some(bytes)
+                } else {
+                    shard.misses.fetch_add(1, Ordering::Relaxed);
+                    None
+                }
+            }
         }
     }
 
-    /// Reads file bytes with metadata validation against the hot LRU cache.
+    /// Reads file bytes with metadata validation against the hot CLOCK cache.
     pub fn read_file_verified(&self, path: &Path) -> std::io::Result<Arc<Vec<u8>>> {
         if !self.is_enabled() {
             return fs::read(path).map(Arc::new);
@@ -881,25 +1090,31 @@ impl WorkspaceCache {
         }
         let meta = fs::metadata(&canon)?;
         let (size, mtime_ns) = metadata_sig(&meta);
-        if size as usize <= MAX_SINGLE_CACHED_FILE_BYTES {
-            if let Some(hit) = with_lru_key(&canon, |k| self.contents.read().get_if_matching(k, size, mtime_ns)) {
-                self.hits.fetch_add(1, Ordering::Relaxed);
-                return Ok(hit);
-            }
+        if size as usize > MAX_SINGLE_CACHED_FILE_BYTES {
+            with_lru_key(&canon, |k| self.remove_content_key_if_present(k));
+            return fs::read(&canon).map(Arc::new);
         }
-        self.misses.fetch_add(1, Ordering::Relaxed);
+        if let Some(hit) = with_lru_key(&canon, |k| {
+            let shard = self.content_shard(k);
+            let hit = shard.lru.read().get_if_matching(k, size, mtime_ns)?;
+            shard.hits.fetch_add(1, Ordering::Relaxed);
+            Some(hit)
+        }) {
+            return Ok(hit);
+        }
+        let key = lru_key(&canon);
+        let shard = self.content_shard(&key);
+        shard.misses.fetch_add(1, Ordering::Relaxed);
         let bytes = Arc::new(fs::read(&canon)?);
         if bytes.len() <= MAX_SINGLE_CACHED_FILE_BYTES
             && memchr::memchr(0, &bytes[..bytes.len().min(8192)]).is_none()
         {
-            self.contents.write().insert(
-                lru_key(&canon),
-                size,
-                mtime_ns,
-                0,
-                0,
-                bytes.clone(),
-            );
+            shard
+                .lru
+                .write()
+                .insert(key, size, mtime_ns, 0, 0, bytes.clone());
+        } else {
+            self.remove_content_key_if_present(&key);
         }
         Ok(bytes)
     }
@@ -913,20 +1128,24 @@ impl WorkspaceCache {
         if is_symlink_or_reparse(&canon) {
             return fs::read(&canon).map(Arc::new);
         }
-        let dw_opt = self.covering_watcher(&canon);
+        let dw_opt = with_lru_key(&canon, |k| self.covering_watcher_for_lkey(k));
         let pre_tag = dw_opt
             .as_ref()
             .map(|dw| (dw.id, dw.content_epoch.load(Ordering::Acquire)));
 
         if let Some((wid, cur_ep)) = pre_tag {
             if let Some(hit) = with_lru_key(&canon, |k| {
-                self.contents.read().get_checked_watched(k, wid, cur_ep)
+                let shard = self.content_shard(k);
+                let hit = shard.lru.read().get_checked_watched(k, wid, cur_ep)?;
+                shard.hits.fetch_add(1, Ordering::Relaxed);
+                Some(hit)
             }) {
-                self.hits.fetch_add(1, Ordering::Relaxed);
                 return Ok(hit);
             }
         }
-        self.misses.fetch_add(1, Ordering::Relaxed);
+        let key = lru_key(&canon);
+        let shard = self.content_shard(&key);
+        shard.misses.fetch_add(1, Ordering::Relaxed);
         let file = fs::File::open(&canon)?;
         let meta = file.metadata()?;
         let (size, mtime_ns) = metadata_sig(&meta);
@@ -940,25 +1159,19 @@ impl WorkspaceCache {
                 if dw.active.load(Ordering::Acquire)
                     && dw.content_epoch.load(Ordering::Acquire) == ep
                 {
-                    self.contents.write().insert(
-                        lru_key(&canon),
-                        size,
-                        mtime_ns,
-                        wid,
-                        ep,
-                        bytes.clone(),
-                    );
+                    shard
+                        .lru
+                        .write()
+                        .insert(key, size, mtime_ns, wid, ep, bytes.clone());
                 }
             } else {
-                self.contents.write().insert(
-                    lru_key(&canon),
-                    size,
-                    mtime_ns,
-                    0,
-                    0,
-                    bytes.clone(),
-                );
+                shard
+                    .lru
+                    .write()
+                    .insert(key, size, mtime_ns, 0, 0, bytes.clone());
             }
+        } else {
+            self.remove_content_key_if_present(&key);
         }
         Ok(bytes)
     }
@@ -967,21 +1180,33 @@ impl WorkspaceCache {
         if !self.is_enabled() || items.is_empty() {
             return;
         }
-        let watchers_snap: Vec<(PathBuf, Arc<DirWatcher>)> = {
-            let watchers = self.watchers.lock();
+        let watchers_snap: Vec<(String, String, Arc<DirWatcher>)> = {
+            let watchers = self.watchers.read();
             watchers
                 .iter()
-                .filter(|(_, dw)| {
-                    dw.active.load(Ordering::Acquire) && !dw.stop.load(Ordering::Acquire)
+                .filter(|wr| {
+                    wr.watcher.active.load(Ordering::Acquire)
+                        && !wr.watcher.stop.load(Ordering::Acquire)
                 })
-                .map(|(p, dw)| (p.clone(), dw.clone()))
+                .map(|wr| (wr.lkey.clone(), wr.lkey_slash.clone(), wr.watcher.clone()))
                 .collect()
         };
         if watchers_snap.is_empty() {
             return;
         }
 
-        let mut validated = Vec::with_capacity(items.len());
+        struct ValidatedBatchItem {
+            key: String,
+            size: u64,
+            mtime_ns: u128,
+            dw: Arc<DirWatcher>,
+            ep_before: u64,
+            bytes: Arc<Vec<u8>>,
+        }
+        let mut by_shard: [Vec<ValidatedBatchItem>; CACHE_SHARD_COUNT] =
+            std::array::from_fn(|_| Vec::new());
+        let mut any_validated = false;
+
         for (p, size, mtime_ns, bytes) in items {
             if bytes.len() > MAX_SINGLE_CACHED_FILE_BYTES || is_symlink_or_reparse(&p) {
                 continue;
@@ -990,10 +1215,12 @@ impl WorkspaceCache {
             if is_symlink_or_reparse(&canon) {
                 continue;
             }
+            let key = lru_key(&canon);
+            let key_clean = key.trim_end_matches('\\');
             let mut best_dw: Option<(usize, &Arc<DirWatcher>)> = None;
-            for (root_p, dw) in &watchers_snap {
-                if paths_ci_prefix(&canon, root_p) {
-                    let plen = root_p.as_os_str().len();
+            for (root_lkey, root_slash, dw) in &watchers_snap {
+                if lkey_is_under(key_clean, root_lkey, root_slash) {
+                    let plen = root_lkey.len();
                     if best_dw.as_ref().is_none_or(|(bl, _)| plen > *bl) {
                         best_dw = Some((plen, dw));
                     }
@@ -1018,33 +1245,59 @@ impl WorkspaceCache {
             {
                 continue;
             }
-            validated.push((lru_key(&canon), size, mtime_ns, dw.clone(), ep_before, bytes));
+            let idx = content_shard_index(&key);
+            by_shard[idx].push(ValidatedBatchItem {
+                key,
+                size,
+                mtime_ns,
+                dw: dw.clone(),
+                ep_before,
+                bytes,
+            });
+            any_validated = true;
         }
 
-        if validated.is_empty() {
+        if !any_validated {
             return;
         }
-        let mut lru = self.contents.write();
-        for (key, size, mtime_ns, dw, ep_before, bytes) in validated {
-            if dw.active.load(Ordering::Acquire)
-                && dw.content_epoch.load(Ordering::Acquire) == ep_before
-            {
-                lru.insert(key, size, mtime_ns, dw.id, ep_before, bytes);
+        for (shard, batch) in self.contents.iter().zip(by_shard) {
+            if batch.is_empty() {
+                continue;
+            }
+            let mut lru = shard.lru.write();
+            for item in batch {
+                if item.dw.active.load(Ordering::Acquire)
+                    && item.dw.content_epoch.load(Ordering::Acquire) == item.ep_before
+                {
+                    lru.insert(
+                        item.key,
+                        item.size,
+                        item.mtime_ns,
+                        item.dw.id,
+                        item.ep_before,
+                        item.bytes,
+                    );
+                }
             }
         }
     }
 
     pub fn stats_summary(&self) -> (usize, usize, usize, u64, u64) {
-        let tree_count = self.trees.lock().len();
-        let entry_count: usize = self.trees.lock().values().map(|r| r.entries.len()).sum();
-        let lru_bytes = self.contents.read().total_bytes;
-        (
-            tree_count,
-            entry_count,
-            lru_bytes,
-            self.hits.load(Ordering::Relaxed),
-            self.misses.load(Ordering::Relaxed),
-        )
+        let (tree_count, entry_count) = {
+            let trees = self.trees.map.read();
+            let tc = trees.len();
+            let ec: usize = trees.values().map(|r| r.entries.len()).sum();
+            (tc, ec)
+        };
+        let mut hits = self.trees.hits.load(Ordering::Relaxed);
+        let mut misses = self.trees.misses.load(Ordering::Relaxed);
+        let mut lru_bytes = 0usize;
+        for shard in &self.contents {
+            lru_bytes = lru_bytes.saturating_add(shard.lru.read().total_bytes);
+            hits = hits.saturating_add(shard.hits.load(Ordering::Relaxed));
+            misses = misses.saturating_add(shard.misses.load(Ordering::Relaxed));
+        }
+        (tree_count, entry_count, lru_bytes, hits, misses)
     }
 }
 
@@ -1170,7 +1423,7 @@ fn spawn_dir_watcher(root: PathBuf) -> Arc<DirWatcher> {
             if returned == 0 {
                 tree_ep_t.fetch_add(1, Ordering::AcqRel);
                 content_ep_t.fetch_add(1, Ordering::AcqRel);
-                global().contents.write().remove_under(&lru_key(&root_t));
+                global().remove_content_under(&lru_key(&root_t));
                 continue;
             }
 
@@ -1246,14 +1499,11 @@ fn spawn_dir_watcher(root: PathBuf) -> Arc<DirWatcher> {
                 modified_keys.dedup();
                 prefix_keys.sort();
                 prefix_keys.dedup();
-                global()
-                    .contents
-                    .write()
-                    .apply_invalidation_batch(&modified_keys, &prefix_keys);
+                global().apply_invalidation_batch(&modified_keys, &prefix_keys);
             }
         }
 
-        global().contents.write().remove_under(&lru_key(&root_t));
+        global().remove_content_under(&lru_key(&root_t));
         content_ep_t.fetch_add(1, Ordering::AcqRel);
         tree_ep_t.fetch_add(1, Ordering::AcqRel);
         active_t.store(false, Ordering::Release);
@@ -1369,13 +1619,13 @@ mod tests {
         fs::remove_dir_all(&sub).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while std::time::Instant::now() < deadline {
-            if cache.contents.read().get_unchecked(&lru_key(&canonical_key(&child))).is_none() {
+            if !cache.contains_cached_path(&child) {
                 break;
             }
             thread::sleep(Duration::from_millis(25));
         }
         assert!(
-            cache.contents.read().get_unchecked(&lru_key(&canonical_key(&child))).is_none(),
+            !cache.contains_cached_path(&child),
             "stale child remained in content LRU after directory deletion"
         );
 
@@ -1397,7 +1647,7 @@ mod tests {
 
         // Unwatched entry (watcher_id == 0) must NEVER be served from get_unchecked.
         let key = lru_key(&canonical_key(&file));
-        assert!(cache.contents.read().get_unchecked(&key).is_none());
+        assert!(cache.get_unchecked_for_test(&key).is_none());
 
         // External edit changes size & mtime.
         fs::write(&file, "version_two_modified\n").unwrap();
@@ -1491,7 +1741,7 @@ mod tests {
 
         // Because the junction escapes `real_dir`, it must NOT be trusted unchecked under `real_dir`.
         let key = lru_key(&canonical_key(&via_junction));
-        assert!(cache.contents.read().get_unchecked(&key).is_none());
+        assert!(cache.get_unchecked_for_test(&key).is_none());
         // Direct junction reparse point itself must also return None on get_cached_bytes.
         assert!(cache.get_cached_bytes(&link_dir).is_none());
 
@@ -1514,5 +1764,234 @@ mod tests {
             .arg(&link_dir)
             .output();
         fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn saturating_clock_survives_multi_cache_cold_scan_and_decays_when_cold() {
+        let mut lru = ContentLru::new(16 * 1024);
+        let payload = Arc::new(vec![b'h'; 1024]);
+        for h in 0..4usize {
+            lru.insert(format!("hot_{h}"), 1024, 1, 1, 1, payload.clone());
+            // Saturate usage count to MAX_CLOCK_REF (3)
+            for _ in 0..MAX_CLOCK_REF {
+                assert!(lru.get_checked_watched(&format!("hot_{h}"), 1, 1).is_some());
+            }
+        }
+
+        // Sweep 2 full cache capacities (32 * 1 KiB cold entries) without re-touching hot entries.
+        // 1-bit CLOCK evicts them on scan 1; saturating CLOCK (cap 3) keeps all 4 hot entries alive.
+        for round in 0..2usize {
+            for c in 0..16usize {
+                lru.insert(
+                    format!("cold_{round}_{c}"),
+                    1024,
+                    1,
+                    1,
+                    1,
+                    Arc::new(vec![b'c'; 1024]),
+                );
+            }
+        }
+        for h in 0..4usize {
+            assert!(
+                lru.contains_key(&format!("hot_{h}")),
+                "hot_{h} should survive 2 full-cache cold scans"
+            );
+        }
+
+        // Continue cold pressure without touching hot_0..hot_3: ref_count decays 3 -> 2 -> 1 -> 0 -> evict
+        for c in 0..32usize {
+            lru.insert(
+                format!("cold_decay_{c}"),
+                1024,
+                1,
+                1,
+                1,
+                Arc::new(vec![b'd'; 1024]),
+            );
+        }
+        for h in 0..4usize {
+            assert!(
+                !lru.contains_key(&format!("hot_{h}")),
+                "idle hot_{h} should eventually evict after usage count decays"
+            );
+        }
+        assert!(lru.total_bytes <= 16 * 1024);
+    }
+
+    #[test]
+    fn oversized_and_binary_growth_evict_stale_cached_entry() {
+        // 1. Unit-level ContentLru::insert eviction when an existing key grows oversized
+        let mut lru = ContentLru::new(16);
+        lru.insert("growing".into(), 8, 1, 1, 1, Arc::new(vec![1; 8]));
+        assert!(lru.contains_key("growing"));
+        assert_eq!(lru.total_bytes, 8);
+        lru.insert("growing".into(), 32, 2, 1, 1, Arc::new(vec![2; 32]));
+        assert!(!lru.contains_key("growing"));
+        assert_eq!(lru.total_bytes, 0);
+
+        // 2. Live cache eviction across read_file_verified & read_file_for_watched_walk
+        let base = std::env::temp_dir().join(format!("fastsh_wcache_grow_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let cache = WorkspaceCache::with_capacity(true, MAX_CACHE_CONTENT_BYTES);
+
+        let f_big = base.join("grows.txt");
+        fs::write(&f_big, "small_v1\n").unwrap();
+        assert_eq!(&*cache.read_file_verified(&f_big).unwrap(), b"small_v1\n");
+        assert!(cache.get_cached_bytes(&f_big).is_some());
+
+        // Overwrite with >512 KiB file: read_file_verified must evict the stale 9-byte cached entry
+        let big_payload = vec![b'z'; MAX_SINGLE_CACHED_FILE_BYTES + 128];
+        fs::write(&f_big, &big_payload).unwrap();
+        assert_eq!(cache.read_file_verified(&f_big).unwrap().len(), big_payload.len());
+        assert!(
+            cache.get_cached_bytes(&f_big).is_none(),
+            "stale small entry remained after file grew past MAX_SINGLE_CACHED_FILE_BYTES"
+        );
+
+        // Now test binary rewrite under a watched walk
+        let f_bin = base.join("turns_bin.txt");
+        fs::write(&f_bin, "text_v1\n").unwrap();
+        let _ = cache.begin_watched_walk(&base).unwrap();
+        assert_eq!(&*cache.read_file_for_watched_walk(&f_bin).unwrap(), b"text_v1\n");
+        assert!(cache.get_cached_bytes(&f_bin).is_some());
+
+        // Overwrite with binary bytes containing NUL and wait/read via watched walk
+        fs::write(&f_bin, [0u8, 1, 2, 3]).unwrap();
+        let bin_read = cache.read_file_for_watched_walk(&f_bin).unwrap();
+        assert_eq!(&*bin_read, &[0u8, 1, 2, 3]);
+        assert!(
+            cache.get_cached_bytes(&f_bin).is_none(),
+            "stale text entry remained after file turned binary"
+        );
+
+        cache.unwatch_root(&base);
+        cache.clear_all();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn lkey_prefix_matching_and_shard_distribution_edge_cases() {
+        use std::collections::HashSet;
+
+        // Prefix isolation: sibling dirs, UNC shares, drive root vs non-root
+        assert!(lkey_is_under(r"c:\repo\dir\a.rs", r"c:\repo\dir", r"c:\repo\dir\"));
+        assert!(!lkey_is_under(r"c:\repo\dir2\b.rs", r"c:\repo\dir", r"c:\repo\dir\"));
+        assert!(lkey_is_under(r"\\server\share\x", r"\\server\share", r"\\server\share\"));
+        assert!(!lkey_is_under(r"\\server\share2\x", r"\\server\share", r"\\server\share\"));
+        assert!(lkey_is_under(r"c:\foo\bar", "c:", r"c:\"));
+        assert!(!lkey_is_under(r"d:\foo\bar", "c:", r"c:\"));
+        assert!(!lkey_is_under("c:rel", "c:", r"c:\"));
+
+        // Shard distribution + normalization consistency
+        let shards: HashSet<usize> = (0..64usize)
+            .map(|i| content_shard_index(&lru_key(Path::new(&format!(r"C:\repo\src\mod_{i}.rs")))))
+            .collect();
+        assert!(
+            shards.len() >= 8,
+            "expected paths to spread across shards, got {}",
+            shards.len()
+        );
+
+        let k1 = lru_key(Path::new("C:/Repo/SRC/Main.RS"));
+        let k2 = lru_key(Path::new(r"\\?\c:\repo\src\main.rs"));
+        assert_eq!(content_shard_index(&k1), content_shard_index(&k2));
+    }
+
+    #[test]
+    fn sharded_cache_handles_16_thread_concurrent_access() {
+        let base = std::env::temp_dir().join(format!(
+            "fastsh_wcache_concurrent_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let mut files = Vec::new();
+        for i in 0..32usize {
+            let p = base.join(format!("file_{i:02}.rs"));
+            fs::write(&p, format!("pub const V_{i}: usize = {i};\n")).unwrap();
+            files.push(p);
+        }
+
+        let cache = Arc::new(WorkspaceCache::with_capacity(true, MAX_CACHE_CONTENT_BYTES));
+        let ticket = cache.begin_watched_walk(&base).unwrap();
+        cache.put_tree(
+            &base,
+            false,
+            false,
+            None,
+            files
+                .iter()
+                .enumerate()
+                .map(|(i, p)| CachedFileEntry {
+                    abs_path: p.clone(),
+                    rel_path: format!("file_{i:02}.rs"),
+                    file_name: format!("file_{i:02}.rs"),
+                    ext_lower: "rs".into(),
+                    is_dir: false,
+                    is_file: true,
+                    is_symlink: false,
+                })
+                .collect(),
+            0,
+            Some(ticket),
+        );
+
+        let files = Arc::new(files);
+        let barrier = Arc::new(std::sync::Barrier::new(16));
+        let mut handles = Vec::new();
+        for tid in 0..16usize {
+            let c = cache.clone();
+            let fs_list = files.clone();
+            let b = barrier.clone();
+            let root = base.clone();
+            handles.push(thread::spawn(move || {
+                b.wait();
+                for iter in 0..200usize {
+                    let idx = (tid * 7 + iter) % fs_list.len();
+                    let path = &fs_list[idx];
+                    match iter % 5 {
+                        0 => {
+                            let bytes = c.read_file_verified(path).unwrap();
+                            assert!(!bytes.is_empty());
+                        }
+                        1 => {
+                            let _ = c.get_cached_bytes(path);
+                        }
+                        2 => {
+                            let _ = c.get_tree(&root, false, false, None);
+                        }
+                        3 => {
+                            if let Ok(meta) = fs::metadata(path) {
+                                let (sz, mt) = metadata_sig(&meta);
+                                if let Ok(raw) = fs::read(path) {
+                                    c.put_file_bytes_batch(vec![(
+                                        path.clone(),
+                                        sz,
+                                        mt,
+                                        Arc::new(raw),
+                                    )]);
+                                }
+                            }
+                        }
+                        _ => {
+                            c.invalidate_file_mutation(path, false);
+                        }
+                    }
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().unwrap();
+        }
+        let (_, _, _, hits, misses) = cache.stats_summary();
+        assert!(hits + misses > 0);
+
+        cache.unwatch_root(&base);
+        cache.clear_all();
+        let _ = fs::remove_dir_all(&base);
     }
 }
