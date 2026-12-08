@@ -75,12 +75,18 @@ impl HomePaths {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConfigKind {
-    JsonMcpServers,
+    JsonServers {
+        path: &'static [&'static str],
+        typed_enabled: bool,
+    },
     CodexToml,
+    DshCordisYaml,
 }
 
 #[derive(Debug, Clone)]
 struct AgentTarget {
+    id: &'static str,
+    canonical_name: &'static str,
     name: &'static str,
     config_path: PathBuf,
     detected: bool,
@@ -89,85 +95,144 @@ struct AgentTarget {
 
 fn detect_targets(homes: &HomePaths) -> Vec<AgentTarget> {
     let mut targets = Vec::new();
+    const MCP_SERVERS_PATH: &[&str] = &["mcpServers"];
+    const ZCODE_SERVERS_PATH: &[&str] = &["mcp", "servers"];
 
     // 1. Antigravity (supports both App ~/.gemini/config/mcp_config.json and IDE ~/.gemini/antigravity/mcp_config.json)
     let agy_cfg_dir = homes.user_profile.join(".gemini").join("config");
     let agy_cfg_file = agy_cfg_dir.join("mcp_config.json");
     let agy_ide_dir = homes.user_profile.join(".gemini").join("antigravity");
     let agy_ide_file = agy_ide_dir.join("mcp_config.json");
+    let agy_kind = ConfigKind::JsonServers {
+        path: MCP_SERVERS_PATH,
+        typed_enabled: false,
+    };
 
     if agy_cfg_file.is_file() || (agy_cfg_dir.is_dir() && !agy_ide_dir.is_dir()) {
         targets.push(AgentTarget {
+            id: "antigravity",
+            canonical_name: "Antigravity",
             name: "Antigravity",
             config_path: agy_cfg_file,
             detected: true,
-            kind: ConfigKind::JsonMcpServers,
+            kind: agy_kind,
         });
         if agy_ide_file.is_file() {
             targets.push(AgentTarget {
+                id: "antigravity",
+                canonical_name: "Antigravity",
                 name: "Antigravity IDE",
                 config_path: agy_ide_file,
                 detected: true,
-                kind: ConfigKind::JsonMcpServers,
+                kind: agy_kind,
             });
         }
     } else {
         targets.push(AgentTarget {
+            id: "antigravity",
+            canonical_name: "Antigravity",
             name: "Antigravity",
             config_path: agy_ide_file.clone(),
             detected: agy_ide_file.is_file() || agy_ide_dir.is_dir(),
-            kind: ConfigKind::JsonMcpServers,
+            kind: agy_kind,
         });
     }
 
     // 2. Claude Code (%USERPROFILE%\.claude.json — file-only detection)
     let claude_code = homes.user_profile.join(".claude.json");
     targets.push(AgentTarget {
+        id: "claude-code",
+        canonical_name: "Claude Code",
         name: "Claude Code",
         detected: claude_code.is_file(),
         config_path: claude_code,
-        kind: ConfigKind::JsonMcpServers,
+        kind: agy_kind,
     });
 
     // 3. Claude Desktop (%APPDATA%\Claude\claude_desktop_config.json)
     let claude_desktop_dir = homes.appdata.join("Claude");
     let claude_desktop = claude_desktop_dir.join("claude_desktop_config.json");
     targets.push(AgentTarget {
+        id: "claude-desktop",
+        canonical_name: "Claude Desktop",
         name: "Claude Desktop",
         detected: claude_desktop.is_file() || claude_desktop_dir.is_dir(),
         config_path: claude_desktop,
-        kind: ConfigKind::JsonMcpServers,
+        kind: agy_kind,
     });
 
     // 4. Cursor (%USERPROFILE%\.cursor\mcp.json)
     let cursor_dir = homes.user_profile.join(".cursor");
     let cursor_cfg = cursor_dir.join("mcp.json");
     targets.push(AgentTarget {
+        id: "cursor",
+        canonical_name: "Cursor",
         name: "Cursor",
         detected: cursor_cfg.is_file() || cursor_dir.is_dir(),
         config_path: cursor_cfg,
-        kind: ConfigKind::JsonMcpServers,
+        kind: agy_kind,
     });
 
     // 5. Windsurf (%USERPROFILE%\.codeium\windsurf\mcp_config.json)
     let windsurf_dir = homes.user_profile.join(".codeium").join("windsurf");
     let windsurf_cfg = windsurf_dir.join("mcp_config.json");
     targets.push(AgentTarget {
+        id: "windsurf",
+        canonical_name: "Windsurf",
         name: "Windsurf",
         detected: windsurf_cfg.is_file() || windsurf_dir.is_dir(),
         config_path: windsurf_cfg,
-        kind: ConfigKind::JsonMcpServers,
+        kind: agy_kind,
     });
 
     // 6. Codex CLI (%USERPROFILE%\.codex\config.toml)
     let codex_dir = homes.user_profile.join(".codex");
     let codex_cfg = codex_dir.join("config.toml");
     targets.push(AgentTarget {
+        id: "codex",
+        canonical_name: "Codex CLI",
         name: "Codex CLI",
         detected: codex_cfg.is_file() || codex_dir.is_dir(),
         config_path: codex_cfg,
         kind: ConfigKind::CodexToml,
     });
+
+    // 7. ZCode (%USERPROFILE%\.zcode\cli\config.json)
+    let zcode_dir = homes.user_profile.join(".zcode");
+    let zcode_cfg = zcode_dir.join("cli").join("config.json");
+    targets.push(AgentTarget {
+        id: "zcode",
+        canonical_name: "ZCode",
+        name: "ZCode",
+        detected: zcode_cfg.is_file() || zcode_dir.is_dir(),
+        config_path: zcode_cfg,
+        kind: ConfigKind::JsonServers {
+            path: ZCODE_SERVERS_PATH,
+            typed_enabled: true,
+        },
+    });
+
+    // 8. DSH (%USERPROFILE%\.dsh\profiles\{web,tui,headless}\cordis.patch.yml)
+    let dsh_dir = homes.user_profile.join(".dsh");
+    let dsh_profiles = dsh_dir.join("profiles");
+    let dsh_specs = [("DSH", "web"), ("DSH TUI", "tui"), ("DSH Headless", "headless")];
+    let any_dsh_cfg = dsh_specs
+        .iter()
+        .any(|(_, p)| dsh_profiles.join(p).join("cordis.patch.yml").is_file());
+    for (name, profile) in dsh_specs {
+        let cfg = dsh_profiles.join(profile).join("cordis.patch.yml");
+        let detected = cfg.is_file() || (profile == "web" && dsh_dir.is_dir() && !any_dsh_cfg);
+        if cfg.is_file() || profile == "web" {
+            targets.push(AgentTarget {
+                id: "dsh",
+                canonical_name: "DSH",
+                name,
+                detected,
+                config_path: cfg,
+                kind: ConfigKind::DshCordisYaml,
+            });
+        }
+    }
 
     targets
 }
@@ -195,10 +260,68 @@ description: "Always route local shell commands, searches, git, builds, and web 
 - Include `# allow-shell` only when an interactive TTY or host-only shell environment variable is strictly required.
 "#;
 
+const RULE_BLOCK_START: &str = "<!-- fastsh:start -->";
+const RULE_BLOCK_END: &str = "<!-- fastsh:end -->";
+const DSH_MCP_START: &str = "# fastsh:start";
+const DSH_MCP_END: &str = "# fastsh:end";
+const DSH_HOOK_START: &str = "# fastsh-hook:start";
+const DSH_HOOK_END: &str = "# fastsh-hook:end";
+
+const DSH_RULE_CONTENT: &str = r#"# fastsh Usage (Windows)
+- ALWAYS route local shell commands, searches, git commands, builds, tests, and web fetches through `fastsh` MCP (`mcp__fastsh__run`, `mcp__fastsh__run_batch`, `mcp__fastsh__session`) instead of built-in `bash` or `pwsh`.
+- Batch independent lookups in 1 call with `mcp__fastsh__run_batch` (`cwd` + `cmds: [...]`), or chain dependent steps via `jobs: [{id, cmd, after: ["prev"]}]` (`$OUT_prev` / `$FILE_prev`).
+- Built-ins (0ms spawn, 64 MB cached): `rg --counts -F -e pat1 -e pat2`, `fd -e py . | xargs wc -l | grep -v ' total$' | sort -rn | head -n 5`, `awk`, `jq`, `cut`, `tr`, `outline`, `slice file:a-b`, `diff`.
+- Web docs: `fetch <url>` then drill from 1h cache via `--query`, `--find`, `--section`, or `--lines A-B`.
+- Background servers/REPLs: `mcp__fastsh__session(action="start", wait_for="READY"|"port:3000")`, then `read`, `write`, `kill`.
+- Include `# allow-shell` only when an interactive TTY or host-only shell environment variable is strictly required.
+"#;
+
+const DSH_GUARD_JS: &str = r#"// Managed by fastsh (`fastsh install --with-rules`). Remove with `fastsh uninstall`.
+export const name = 'fastsh-guard';
+export const inject = ['tools'];
+
+export function apply(ctx) {
+  ctx.tools.guard((exec) => {
+    const disabled = (process.env.FASTSH_DISABLE_HOOK ?? '').trim();
+    if (disabled && disabled !== '0') return undefined;
+    const toolName = exec?.name;
+    if (toolName !== 'bash' && toolName !== 'pwsh') return undefined;
+    if (!ctx.tools.get('mcp__fastsh__run', exec?.agent)) return undefined;
+    const args = exec?.arguments && typeof exec.arguments === 'object' ? exec.arguments : {};
+    if (args.run_in_background) return undefined;
+    const cmd = String(args.command ?? args.cmd ?? '').trim();
+    if (!cmd) return undefined;
+    const low = cmd.toLowerCase();
+    if (
+      low.includes('# allow-shell') ||
+      low.includes('fastsh_allow_shell') ||
+      low.includes('fastsh.exe') ||
+      low.includes('fastsh-windows') ||
+      low.includes('fastsh install') ||
+      low.includes('fastsh uninstall')
+    ) {
+      return undefined;
+    }
+    return 'Blocked by fastsh guard: use fastsh MCP (`mcp__fastsh__run`, `mcp__fastsh__run_batch`, or `mcp__fastsh__session`) instead of built-in `bash`/`pwsh`. Include `# allow-shell` only if an interactive TTY or host-only shell env is strictly required.';
+  });
+}
+"#;
+
+const NATIVE_SHELL_ALLOW_TOKENS: &[&str] = &[
+    "# allow-shell",
+    "fastsh_allow_shell",
+    "antigravity_",
+    "fastsh.exe",
+    "fastsh-windows",
+    "fastsh install",
+    "fastsh uninstall",
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookHost {
     Antigravity,
     ClaudeCode,
+    Zcode,
 }
 
 impl HookHost {
@@ -206,8 +329,9 @@ impl HookHost {
         match raw.trim().to_ascii_lowercase().as_str() {
             "antigravity" | "agy" => Ok(Self::Antigravity),
             "claude-code" | "claude" => Ok(Self::ClaudeCode),
+            "zcode" | "zcode-cli" => Ok(Self::Zcode),
             other => Err(format!(
-                "unsupported hook host '{other}' (expected antigravity or claude-code)"
+                "unsupported hook host '{other}' (expected antigravity, claude-code, or zcode)"
             )),
         }
     }
@@ -216,7 +340,7 @@ impl HookHost {
 fn allow_json(host: HookHost) -> String {
     match host {
         HookHost::Antigravity => r#"{"decision":"ask"}"#.to_string(),
-        HookHost::ClaudeCode => "{}".to_string(),
+        HookHost::ClaudeCode | HookHost::Zcode => "{}".to_string(),
     }
 }
 
@@ -227,7 +351,7 @@ fn deny_json(host: HookHost) -> String {
             "reason": "Blocked by fastsh hook: use fastsh MCP (run, run_batch, or session) instead of built-in run_command. Include `# allow-shell` only if an interactive TTY or host-only shell env is strictly required."
         }))
         .unwrap_or_else(|_| r#"{"decision":"deny","reason":"Use fastsh MCP instead of run_command."}"#.to_string()),
-        HookHost::ClaudeCode => serde_json::to_string(&json!({
+        HookHost::ClaudeCode | HookHost::Zcode => serde_json::to_string(&json!({
             "hookSpecificOutput": {
                 "hookEventName": "PreToolUse",
                 "permissionDecision": "deny",
@@ -238,23 +362,28 @@ fn deny_json(host: HookHost) -> String {
     }
 }
 
+fn is_hook_disabled_str(v: &str) -> bool {
+    let t = v.trim();
+    !t.is_empty() && t != "0"
+}
+
+fn is_hook_disabled() -> bool {
+    std::env::var("FASTSH_DISABLE_HOOK")
+        .ok()
+        .is_some_and(|v| is_hook_disabled_str(&v))
+}
+
 fn should_allow_native_shell(cmd: &str, is_daemon: bool) -> bool {
     let trimmed = cmd.trim();
     if trimmed.is_empty() || is_daemon {
         return true;
     }
     let low = trimmed.to_ascii_lowercase();
-    low.contains("# allow-shell")
-        || low.contains("fastsh_allow_shell")
-        || low.contains("antigravity_")
-        || low.contains("fastsh.exe")
-        || low.contains("fastsh-windows")
-        || low.contains("fastsh install")
-        || low.contains("fastsh uninstall")
+    NATIVE_SHELL_ALLOW_TOKENS.iter().any(|tok| low.contains(tok))
 }
 
 pub fn evaluate_pre_tool_use_hook(host: HookHost, stdin_json: &str) -> String {
-    if std::env::var_os("FASTSH_DISABLE_HOOK").is_some() {
+    if is_hook_disabled() {
         return allow_json(host);
     }
     let trimmed = stdin_json.trim();
@@ -287,20 +416,26 @@ pub fn evaluate_pre_tool_use_hook(host: HookHost, stdin_json: &str) -> String {
                 .unwrap_or(false);
             (name, cmd, daemon)
         }
-        HookHost::ClaudeCode => {
-            let name = val.get("tool_name").and_then(|v| v.as_str());
+        HookHost::ClaudeCode | HookHost::Zcode => {
+            let name = val
+                .get("tool_name")
+                .or_else(|| val.get("toolName"))
+                .and_then(|v| v.as_str());
             if let Some(n) = name {
                 if n != "Bash" {
                     return allow_json(host);
                 }
             }
-            let args = val.get("tool_input");
+            let args = val.get("tool_input").or_else(|| val.get("toolInput"));
             let cmd = args
                 .and_then(|a| a.get("command"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             let daemon = args
-                .and_then(|a| a.get("run_in_background"))
+                .and_then(|a| {
+                    a.get("run_in_background")
+                        .or_else(|| a.get("runInBackground"))
+                })
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             (name, cmd, daemon)
@@ -331,18 +466,6 @@ pub struct AgentStatus {
     pub configured: bool,
 }
 
-fn canonical_agent_meta(target_name: &str) -> (&'static str, &'static str) {
-    match target_name {
-        "Antigravity" | "Antigravity IDE" => ("antigravity", "Antigravity"),
-        "Claude Code" => ("claude-code", "Claude Code"),
-        "Claude Desktop" => ("claude-desktop", "Claude Desktop"),
-        "Cursor" => ("cursor", "Cursor"),
-        "Windsurf" => ("windsurf", "Windsurf"),
-        "Codex CLI" => ("codex", "Codex CLI"),
-        _ => ("other", "Other"),
-    }
-}
-
 fn is_target_configured(t: &AgentTarget) -> bool {
     if !t.config_path.is_file() {
         return false;
@@ -351,11 +474,11 @@ fn is_target_configured(t: &AgentTarget) -> bool {
         return false;
     };
     match t.kind {
-        ConfigKind::JsonMcpServers => serde_json::from_str::<Value>(strip_bom(&raw))
-            .ok()
-            .and_then(|v| v.get("mcpServers").and_then(|m| m.get("fastsh")).cloned())
-            .is_some(),
+        ConfigKind::JsonServers { path, typed_enabled } => {
+            json_servers_has_fastsh(&raw, path, typed_enabled)
+        }
         ConfigKind::CodexToml => has_codex_fastsh_section(&raw),
+        ConfigKind::DshCordisYaml => dsh_cordis_has_fastsh(&raw),
     }
 }
 
@@ -366,21 +489,122 @@ pub fn inspect_agent_status() -> Vec<AgentStatus> {
     };
     let mut out: Vec<AgentStatus> = Vec::new();
     for t in detect_targets(&homes) {
-        let (id, canon_name) = canonical_agent_meta(t.name);
         let configured = is_target_configured(&t);
-        if let Some(existing) = out.iter_mut().find(|a| a.id == id) {
+        if let Some(existing) = out.iter_mut().find(|a| a.id == t.id) {
             existing.detected |= t.detected;
             existing.configured |= configured;
         } else {
             out.push(AgentStatus {
-                id,
-                name: canon_name,
+                id: t.id,
+                name: t.canonical_name,
                 detected: t.detected,
                 configured,
             });
         }
     }
     out
+}
+
+enum RuleTarget {
+    OwnedFile {
+        path: PathBuf,
+        content: &'static str,
+        detected: bool,
+    },
+    MarkedBlock {
+        path: PathBuf,
+        content: &'static str,
+        detected: bool,
+    },
+}
+
+fn detect_rule_targets(homes: &HomePaths, targets: &[AgentTarget]) -> Vec<RuleTarget> {
+    let claude_detected = homes.user_profile.join(".claude.json").is_file()
+        || homes.user_profile.join(".claude").is_dir();
+    let gemini_dir = homes.user_profile.join(".gemini");
+    let agy_ide_dir = gemini_dir.join("antigravity");
+    let zcode_dir = homes.user_profile.join(".zcode");
+    let dsh_dir = homes.user_profile.join(".dsh");
+    let dsh_detected =
+        dsh_dir.is_dir() || targets.iter().any(|t| t.detected && t.kind == ConfigKind::DshCordisYaml);
+
+    vec![
+        RuleTarget::OwnedFile {
+            path: homes.user_profile.join(".claude").join("rules").join("fastsh.md"),
+            content: AGENT_RULE_CONTENT,
+            detected: claude_detected,
+        },
+        RuleTarget::OwnedFile {
+            path: gemini_dir.join("config").join("rules").join("fastsh.md"),
+            content: AGY_ALWAYS_ON_RULE_CONTENT,
+            detected: gemini_dir.is_dir(),
+        },
+        RuleTarget::OwnedFile {
+            path: agy_ide_dir.join("global_workflows").join("fastsh.md"),
+            content: AGENT_RULE_CONTENT,
+            detected: agy_ide_dir.is_dir(),
+        },
+        RuleTarget::MarkedBlock {
+            path: zcode_dir.join("AGENTS.md"),
+            content: AGENT_RULE_CONTENT,
+            detected: zcode_dir.join("cli").join("config.json").is_file() || zcode_dir.is_dir(),
+        },
+        RuleTarget::MarkedBlock {
+            path: dsh_dir.join("AGENTS.md"),
+            content: DSH_RULE_CONTENT,
+            detected: dsh_detected,
+        },
+    ]
+}
+
+enum HookTarget {
+    Json {
+        path: PathBuf,
+        kind: JsonHookKind,
+        detected: bool,
+    },
+    DshGuard {
+        cordis_path: PathBuf,
+        detected: bool,
+    },
+}
+
+fn detect_hook_targets(homes: &HomePaths, targets: &[AgentTarget]) -> Vec<HookTarget> {
+    let claude_detected = homes.user_profile.join(".claude.json").is_file()
+        || homes.user_profile.join(".claude").is_dir();
+    let gemini_dir = homes.user_profile.join(".gemini");
+    let zcode_dir = homes.user_profile.join(".zcode");
+    let zcode_cfg = zcode_dir.join("cli").join("config.json");
+
+    let mut hooks = vec![
+        HookTarget::Json {
+            path: gemini_dir.join("config").join("hooks.json"),
+            kind: JsonHookKind::Antigravity,
+            detected: gemini_dir.is_dir(),
+        },
+        HookTarget::Json {
+            path: homes.user_profile.join(".claude").join("settings.json"),
+            kind: JsonHookKind::ClaudeCode,
+            detected: claude_detected,
+        },
+        HookTarget::Json {
+            path: zcode_cfg.clone(),
+            kind: JsonHookKind::Zcode,
+            detected: zcode_cfg.is_file() || zcode_dir.is_dir(),
+        },
+    ];
+    let dsh_profiles = homes.user_profile.join(".dsh").join("profiles");
+    for profile in ["web", "tui", "headless"] {
+        let cordis_path = dsh_profiles.join(profile).join("cordis.patch.yml");
+        let detected = targets
+            .iter()
+            .any(|t| t.detected && t.config_path == cordis_path);
+        hooks.push(HookTarget::DshGuard {
+            cordis_path,
+            detected,
+        });
+    }
+    hooks
 }
 
 #[allow(dead_code)]
@@ -515,8 +739,11 @@ pub fn run_install_with_opts(
         }
 
         let res = match t.kind {
-            ConfigKind::JsonMcpServers => upsert_json_config(&t.config_path, &target_exe, &args),
+            ConfigKind::JsonServers { path, typed_enabled } => {
+                upsert_json_servers(&t.config_path, path, typed_enabled, &target_exe, &args)
+            }
             ConfigKind::CodexToml => upsert_codex_toml_config(&t.config_path, &target_exe, &args),
+            ConfigKind::DshCordisYaml => upsert_dsh_cordis_yaml(&t.config_path, &target_exe, &args),
         };
         match res {
             Ok(backed_up) => {
@@ -545,84 +772,92 @@ pub fn run_install_with_opts(
         out.push_str("\nNo supported AI agent config directories detected.\n");
     }
     if with_rules {
-        let claude_detected = homes.user_profile.join(".claude.json").is_file()
-            || homes.user_profile.join(".claude").is_dir();
-        let gemini_dir = homes.user_profile.join(".gemini");
-        let gemini_detected = gemini_dir.is_dir();
-        let agy_ide_dir = gemini_dir.join("antigravity");
-
+        let rules = detect_rule_targets(homes, &targets);
         out.push_str("\nAgent Rules:\n");
-        let claude_rules_dir = homes.user_profile.join(".claude").join("rules");
-        let claude_rule = claude_rules_dir.join("fastsh.md");
-        if claude_detected {
-            if dry_run {
-                out.push_str(&format!("  ✔ would write {}\n", claude_rule.display()));
-            } else {
-                match atomic_write_text(&claude_rule, AGENT_RULE_CONTENT) {
-                    Ok(()) => out.push_str(&format!("  ✔ wrote {}\n", claude_rule.display())),
-                    Err(e) => out.push_str(&format!("  ✗ failed {}: {e}\n", claude_rule.display())),
+        for r in &rules {
+            match r {
+                RuleTarget::OwnedFile { path, content, detected: true } => {
+                    if dry_run {
+                        out.push_str(&format!("  ✔ would write {}\n", path.display()));
+                    } else {
+                        match atomic_write_text(path, content) {
+                            Ok(()) => out.push_str(&format!("  ✔ wrote {}\n", path.display())),
+                            Err(e) => out.push_str(&format!("  ✗ failed {}: {e}\n", path.display())),
+                        }
+                    }
                 }
-            }
-        }
-        let gemini_rules_dir = gemini_dir.join("config").join("rules");
-        let gemini_rule = gemini_rules_dir.join("fastsh.md");
-        if gemini_detected {
-            if dry_run {
-                out.push_str(&format!("  ✔ would write {}\n", gemini_rule.display()));
-            } else {
-                match atomic_write_text(&gemini_rule, AGY_ALWAYS_ON_RULE_CONTENT) {
-                    Ok(()) => out.push_str(&format!("  ✔ wrote {}\n", gemini_rule.display())),
-                    Err(e) => out.push_str(&format!("  ✗ failed {}: {e}\n", gemini_rule.display())),
+                RuleTarget::MarkedBlock { path, content, detected: true } => {
+                    if dry_run {
+                        out.push_str(&format!("  ✔ would update {}\n", path.display()));
+                    } else {
+                        match upsert_marked_block(
+                            path,
+                            RULE_BLOCK_START,
+                            RULE_BLOCK_END,
+                            content,
+                            EmptyFilePolicy::DeleteFile,
+                        ) {
+                            Ok(bak) => {
+                                let note = if bak { " (backup saved)" } else { "" };
+                                out.push_str(&format!("  ✔ updated {}{}\n", path.display(), note));
+                            }
+                            Err(e) => out.push_str(&format!("  ✗ failed {}: {e}\n", path.display())),
+                        }
+                    }
                 }
-            }
-        }
-        let agy_legacy_rules_dir = agy_ide_dir.join("global_workflows");
-        let agy_legacy_rule = agy_legacy_rules_dir.join("fastsh.md");
-        if agy_ide_dir.is_dir() {
-            if dry_run {
-                out.push_str(&format!("  ✔ would write {}\n", agy_legacy_rule.display()));
-            } else {
-                match atomic_write_text(&agy_legacy_rule, AGENT_RULE_CONTENT) {
-                    Ok(()) => out.push_str(&format!("  ✔ wrote {}\n", agy_legacy_rule.display())),
-                    Err(e) => out.push_str(&format!("  ✗ failed {}: {e}\n", agy_legacy_rule.display())),
-                }
+                _ => {}
             }
         }
 
-        if !no_hooks && (gemini_detected || claude_detected) {
+        let hook_targets = detect_hook_targets(homes, &targets);
+        if !no_hooks
+            && hook_targets.iter().any(|h| match h {
+                HookTarget::Json { detected, .. } | HookTarget::DshGuard { detected, .. } => *detected,
+            })
+        {
             out.push_str("\nEnforcement Hooks:\n");
-            let agy_hooks = gemini_dir.join("config").join("hooks.json");
-            if gemini_detected {
-                if dry_run {
-                    out.push_str(&format!("  ✔ would update {}\n", agy_hooks.display()));
-                } else {
-                    match upsert_antigravity_hook(&agy_hooks, &target_exe) {
-                        Ok(bak) => {
-                            let note = if bak { " (backup saved)" } else { "" };
-                            out.push_str(&format!("  ✔ updated {}{}\n", agy_hooks.display(), note));
+            for h in &hook_targets {
+                match h {
+                    HookTarget::Json { path, kind, detected: true } => {
+                        if dry_run {
+                            out.push_str(&format!("  ✔ would update {}\n", path.display()));
+                        } else {
+                            match upsert_json_hook(path, *kind, &target_exe) {
+                                Ok(bak) => {
+                                    let note = if bak { " (backup saved)" } else { "" };
+                                    out.push_str(&format!("  ✔ updated {}{}\n", path.display(), note));
+                                }
+                                Err(e) => out.push_str(&format!("  ✗ failed {}: {e}\n", path.display())),
+                            }
                         }
-                        Err(e) => out.push_str(&format!("  ✗ failed {}: {e}\n", agy_hooks.display())),
                     }
-                }
-            }
-            let claude_settings = homes.user_profile.join(".claude").join("settings.json");
-            if claude_detected {
-                if dry_run {
-                    out.push_str(&format!("  ✔ would update {}\n", claude_settings.display()));
-                } else {
-                    match upsert_claude_code_hook(&claude_settings, &target_exe) {
-                        Ok(bak) => {
-                            let note = if bak { " (backup saved)" } else { "" };
+                    HookTarget::DshGuard { cordis_path, detected: true } => {
+                        let guard_file = dsh_guard_path(cordis_path);
+                        if dry_run {
                             out.push_str(&format!(
-                                "  ✔ updated {}{}\n",
-                                claude_settings.display(),
-                                note
+                                "  ✔ would write {} and update {}\n",
+                                guard_file.display(),
+                                cordis_path.display()
                             ));
-                        }
-                        Err(e) => {
-                            out.push_str(&format!("  ✗ failed {}: {e}\n", claude_settings.display()))
+                        } else {
+                            match upsert_dsh_guard(cordis_path) {
+                                Ok(bak) => {
+                                    let note = if bak { " (backup saved)" } else { "" };
+                                    out.push_str(&format!(
+                                        "  ✔ wrote {} and updated {}{}\n",
+                                        guard_file.display(),
+                                        cordis_path.display(),
+                                        note
+                                    ));
+                                }
+                                Err(e) => out.push_str(&format!(
+                                    "  ✗ failed {}: {e}\n",
+                                    cordis_path.display()
+                                )),
+                            }
                         }
                     }
+                    _ => {}
                 }
             }
         }
@@ -649,16 +884,7 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
             continue;
         }
         if dry_run {
-            let has_entry = match t.kind {
-                ConfigKind::JsonMcpServers => fs::read_to_string(&t.config_path)
-                    .ok()
-                    .and_then(|s| serde_json::from_str::<Value>(strip_bom(&s)).ok())
-                    .and_then(|v| v.get("mcpServers").and_then(|m| m.get("fastsh")).cloned())
-                    .is_some(),
-                ConfigKind::CodexToml => fs::read_to_string(&t.config_path)
-                    .map(|s| has_codex_fastsh_section(&s))
-                    .unwrap_or(false),
-            };
+            let has_entry = is_target_configured(t);
             if has_entry {
                 out.push_str(&format!(
                     "  ✔ {:<15} would remove fastsh from {}\n",
@@ -676,8 +902,9 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
         }
 
         let res = match t.kind {
-            ConfigKind::JsonMcpServers => remove_json_config(&t.config_path),
+            ConfigKind::JsonServers { path, .. } => remove_json_servers(&t.config_path, path),
             ConfigKind::CodexToml => remove_codex_toml_config(&t.config_path),
+            ConfigKind::DshCordisYaml => remove_dsh_cordis_yaml(&t.config_path),
         };
         match res {
             Ok(true) => out.push_str(&format!(
@@ -699,64 +926,99 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
         }
     }
 
-    let rule_files = [
-        homes.user_profile.join(".claude").join("rules").join("fastsh.md"),
-        homes
-            .user_profile
-            .join(".gemini")
-            .join("config")
-            .join("rules")
-            .join("fastsh.md"),
-        homes
-            .user_profile
-            .join(".gemini")
-            .join("antigravity")
-            .join("global_workflows")
-            .join("fastsh.md"),
-    ];
-    let existing_rules: Vec<&PathBuf> = rule_files.iter().filter(|p| p.is_file()).collect();
-    if !existing_rules.is_empty() {
+    let active_rules: Vec<RuleTarget> = detect_rule_targets(homes, &targets)
+        .into_iter()
+        .filter(|r| match r {
+            RuleTarget::OwnedFile { path, .. } => path.is_file(),
+            RuleTarget::MarkedBlock { path, .. } => has_marked_block(path, RULE_BLOCK_START),
+        })
+        .collect();
+    if !active_rules.is_empty() {
         out.push_str("\nAgent Rules:\n");
-        for rule in existing_rules {
-            if dry_run {
-                out.push_str(&format!("  ✔ would remove {}\n", rule.display()));
-            } else {
-                match fs::remove_file(rule) {
-                    Ok(()) => out.push_str(&format!("  ✔ removed {}\n", rule.display())),
-                    Err(e) => out.push_str(&format!("  ✗ failed {}: {e}\n", rule.display())),
+        for rule in active_rules {
+            match rule {
+                RuleTarget::OwnedFile { path, .. } => {
+                    if dry_run {
+                        out.push_str(&format!("  ✔ would remove {}\n", path.display()));
+                    } else {
+                        match fs::remove_file(&path) {
+                            Ok(()) => out.push_str(&format!("  ✔ removed {}\n", path.display())),
+                            Err(e) => out.push_str(&format!("  ✗ failed {}: {e}\n", path.display())),
+                        }
+                    }
+                }
+                RuleTarget::MarkedBlock { path, .. } => {
+                    if dry_run {
+                        out.push_str(&format!("  ✔ would remove fastsh rules from {}\n", path.display()));
+                    } else {
+                        match remove_marked_block(
+                            &path,
+                            RULE_BLOCK_START,
+                            RULE_BLOCK_END,
+                            EmptyFilePolicy::DeleteFile,
+                        ) {
+                            Ok(true) => out.push_str(&format!(
+                                "  ✔ removed fastsh rules from {}\n",
+                                path.display()
+                            )),
+                            Ok(false) => {}
+                            Err(e) => out.push_str(&format!("  ✗ failed {}: {e}\n", path.display())),
+                        }
+                    }
                 }
             }
         }
     }
 
-    let agy_hooks = homes.user_profile.join(".gemini").join("config").join("hooks.json");
-    let claude_settings = homes.user_profile.join(".claude").join("settings.json");
-    let has_agy_hook = antigravity_hooks_has_fastsh(&agy_hooks);
-    let has_claude_hook = claude_settings_has_fastsh(&claude_settings);
-    if has_agy_hook || has_claude_hook {
-        out.push_str("\nEnforcement Hooks:\n");
-        if has_agy_hook {
-            if dry_run {
-                out.push_str(&format!("  ✔ would remove fastsh hook from {}\n", agy_hooks.display()));
-            } else {
-                match remove_antigravity_hook(&agy_hooks) {
-                    Ok(true) => out.push_str(&format!("  ✔ removed fastsh hook from {}\n", agy_hooks.display())),
-                    Ok(false) => {}
-                    Err(e) => out.push_str(&format!("  ✗ failed {}: {e}\n", agy_hooks.display())),
-                }
+    let active_hooks: Vec<HookTarget> = detect_hook_targets(homes, &targets)
+        .into_iter()
+        .filter(|h| match h {
+            HookTarget::Json { path, kind, .. } => json_hook_has_fastsh(path, *kind),
+            HookTarget::DshGuard { cordis_path, .. } => {
+                has_marked_block(cordis_path, DSH_HOOK_START) || dsh_guard_path(cordis_path).is_file()
             }
-        }
-        if has_claude_hook {
-            if dry_run {
-                out.push_str(&format!("  ✔ would remove fastsh hook from {}\n", claude_settings.display()));
-            } else {
-                match remove_claude_code_hook(&claude_settings) {
-                    Ok(true) => out.push_str(&format!(
-                        "  ✔ removed fastsh hook from {}\n",
-                        claude_settings.display()
-                    )),
-                    Ok(false) => {}
-                    Err(e) => out.push_str(&format!("  ✗ failed {}: {e}\n", claude_settings.display())),
+        })
+        .collect();
+    if !active_hooks.is_empty() {
+        out.push_str("\nEnforcement Hooks:\n");
+        for h in active_hooks {
+            match h {
+                HookTarget::Json { path, kind, .. } => {
+                    if dry_run {
+                        out.push_str(&format!("  ✔ would remove fastsh hook from {}\n", path.display()));
+                    } else {
+                        match remove_json_hook(&path, kind) {
+                            Ok(true) => out.push_str(&format!(
+                                "  ✔ removed fastsh hook from {}\n",
+                                path.display()
+                            )),
+                            Ok(false) => {}
+                            Err(e) => out.push_str(&format!("  ✗ failed {}: {e}\n", path.display())),
+                        }
+                    }
+                }
+                HookTarget::DshGuard { cordis_path, .. } => {
+                    let guard_file = dsh_guard_path(&cordis_path);
+                    if dry_run {
+                        out.push_str(&format!(
+                            "  ✔ would remove fastsh guard from {} and {}\n",
+                            cordis_path.display(),
+                            guard_file.display()
+                        ));
+                    } else {
+                        match remove_dsh_guard(&cordis_path) {
+                            Ok(true) => out.push_str(&format!(
+                                "  ✔ removed fastsh guard from {} and {}\n",
+                                cordis_path.display(),
+                                guard_file.display()
+                            )),
+                            Ok(false) => {}
+                            Err(e) => out.push_str(&format!(
+                                "  ✗ failed {}: {e}\n",
+                                cordis_path.display()
+                            )),
+                        }
+                    }
                 }
             }
         }
@@ -1100,34 +1362,81 @@ fn ensure_backup(path: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
-fn upsert_json_config(path: &Path, command: &Path, args: &[String]) -> Result<bool, String> {
-    let mut root_val = if path.is_file() {
-        let raw = fs::read_to_string(path).map_err(|e| format!("read error: {e}"))?;
-        let trimmed = strip_bom(&raw).trim();
-        if trimmed.is_empty() {
-            Value::Object(Map::new())
-        } else {
-            serde_json::from_str::<Value>(trimmed).map_err(|e| format!("invalid JSON: {e}"))?
-        }
-    } else {
-        Value::Object(Map::new())
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JsonHookKind {
+    Antigravity,
+    ClaudeCode,
+    Zcode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EmptyFilePolicy {
+    DeleteFile,
+    YamlEmptyArray,
+}
+
+fn json_get_path<'a>(mut cur: &'a Value, path: &[&str]) -> Option<&'a Value> {
+    for seg in path {
+        cur = cur.get(*seg)?;
+    }
+    Some(cur)
+}
+
+fn json_ensure_obj_path<'a>(
+    root: &'a mut Value,
+    path: &[&str],
+) -> Result<&'a mut Map<String, Value>, String> {
+    let mut cur = root;
+    for seg in path {
+        let obj = cur
+            .as_object_mut()
+            .ok_or_else(|| format!("expected JSON object before `{seg}`"))?;
+        cur = obj.entry((*seg).to_string()).or_insert_with(|| Value::Object(Map::new()));
+    }
+    cur.as_object_mut()
+        .ok_or_else(|| format!("`{}` must be a JSON object", path.join(".")))
+}
+
+fn json_get_obj_path_mut<'a>(
+    mut cur: &'a mut Value,
+    path: &[&str],
+) -> Option<&'a mut Map<String, Value>> {
+    for seg in path {
+        cur = cur.as_object_mut()?.get_mut(*seg)?;
+    }
+    cur.as_object_mut()
+}
+
+fn json_servers_has_fastsh(raw: &str, path: &[&str], typed_enabled: bool) -> bool {
+    let Ok(val) = serde_json::from_str::<Value>(strip_bom(raw)) else {
+        return false;
     };
+    let Some(entry) = json_get_path(&val, path).and_then(|s| s.get("fastsh")) else {
+        return false;
+    };
+    !typed_enabled || entry.get("enabled").and_then(|b| b.as_bool()) != Some(false)
+}
 
-    let root_obj = root_val
-        .as_object_mut()
-        .ok_or_else(|| "top-level JSON value must be an object".to_string())?;
-    let servers_val = root_obj
-        .entry("mcpServers")
-        .or_insert_with(|| Value::Object(Map::new()));
-    let servers_obj = servers_val
-        .as_object_mut()
-        .ok_or_else(|| "`mcpServers` must be a JSON object".to_string())?;
-
+fn upsert_json_servers(
+    file_path: &Path,
+    json_path: &[&str],
+    typed_enabled: bool,
+    command: &Path,
+    args: &[String],
+) -> Result<bool, String> {
+    let mut root_val = read_json_object_or_empty(file_path)?;
+    if !root_val.is_object() {
+        return Err("top-level JSON value must be an object".to_string());
+    }
+    let servers_obj = json_ensure_obj_path(&mut root_val, json_path)?;
     let mut entry = servers_obj
         .get("fastsh")
         .and_then(|v| v.as_object())
         .cloned()
         .unwrap_or_default();
+    if typed_enabled {
+        entry.insert("type".to_string(), Value::String("stdio".to_string()));
+    }
     entry.insert(
         "command".to_string(),
         Value::String(command.to_string_lossy().into_owned()),
@@ -1136,36 +1445,28 @@ fn upsert_json_config(path: &Path, command: &Path, args: &[String]) -> Result<bo
         "args".to_string(),
         Value::Array(args.iter().cloned().map(Value::String).collect()),
     );
+    if typed_enabled {
+        entry.insert("enabled".to_string(), Value::Bool(true));
+    }
     servers_obj.insert("fastsh".to_string(), Value::Object(entry));
-
-    let backed_up = ensure_backup(path)?;
-    let formatted = serde_json::to_string_pretty(&root_val)
-        .map_err(|e| format!("JSON serialize error: {e}"))?;
-    atomic_write_text(path, &format!("{formatted}\n"))?;
-    Ok(backed_up)
+    write_json_pretty(file_path, &root_val)
 }
 
-fn remove_json_config(path: &Path) -> Result<bool, String> {
-    let raw = fs::read_to_string(path).map_err(|e| format!("read error: {e}"))?;
+fn remove_json_servers(file_path: &Path, json_path: &[&str]) -> Result<bool, String> {
+    let raw = fs::read_to_string(file_path).map_err(|e| format!("read error: {e}"))?;
     let trimmed = strip_bom(&raw).trim();
     if trimmed.is_empty() {
         return Ok(false);
     }
     let mut root_val =
         serde_json::from_str::<Value>(trimmed).map_err(|e| format!("invalid JSON: {e}"))?;
-    let Some(root_obj) = root_val.as_object_mut() else {
-        return Ok(false);
-    };
-    let Some(servers_obj) = root_obj.get_mut("mcpServers").and_then(|v| v.as_object_mut()) else {
+    let Some(servers_obj) = json_get_obj_path_mut(&mut root_val, json_path) else {
         return Ok(false);
     };
     if servers_obj.remove("fastsh").is_none() {
         return Ok(false);
     }
-    let _ = ensure_backup(path)?;
-    let formatted = serde_json::to_string_pretty(&root_val)
-        .map_err(|e| format!("JSON serialize error: {e}"))?;
-    atomic_write_text(path, &format!("{formatted}\n"))?;
+    let _ = write_json_pretty(file_path, &root_val)?;
     Ok(true)
 }
 
@@ -1199,103 +1500,111 @@ fn claude_code_hook_command(target_exe: &Path) -> String {
     format!("\"{fwd}\" hook claude-code")
 }
 
-fn upsert_antigravity_hook(path: &Path, target_exe: &Path) -> Result<bool, String> {
+fn is_fastsh_json_hook_item(kind: JsonHookKind, h: &Value) -> bool {
+    let cmd = h
+        .get("command")
+        .and_then(|c| c.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !cmd.contains("fastsh") {
+        return false;
+    }
+    match kind {
+        JsonHookKind::Antigravity => true,
+        JsonHookKind::ClaudeCode => cmd.contains("hook claude-code"),
+        JsonHookKind::Zcode => {
+            cmd.contains("hook zcode")
+                || h.get("args")
+                    .and_then(|a| a.as_array())
+                    .is_some_and(|arr| {
+                        let strs: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
+                        strs.windows(2).any(|w| w[0] == "hook" && w[1] == "zcode")
+                    })
+        }
+    }
+}
+
+fn is_fastsh_json_hook_entry(kind: JsonHookKind, entry: &Value) -> bool {
+    entry
+        .get("hooks")
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| arr.iter().any(|h| is_fastsh_json_hook_item(kind, h)))
+}
+
+fn json_hook_has_fastsh(path: &Path, kind: JsonHookKind) -> bool {
+    let Ok(val) = read_json_object_or_empty(path) else {
+        return false;
+    };
+    let arr_path: &[&str] = match kind {
+        JsonHookKind::Antigravity => return val.get("fastsh-enforce").is_some(),
+        JsonHookKind::ClaudeCode => &["hooks", "PreToolUse"],
+        JsonHookKind::Zcode => &["hooks", "events", "PreToolUse"],
+    };
+    json_get_path(&val, arr_path)
+        .and_then(|p| p.as_array())
+        .is_some_and(|arr| arr.iter().any(|e| is_fastsh_json_hook_entry(kind, e)))
+}
+
+fn upsert_json_hook(path: &Path, kind: JsonHookKind, target_exe: &Path) -> Result<bool, String> {
     let mut root_val = read_json_object_or_empty(path)?;
     let root_obj = root_val
         .as_object_mut()
         .ok_or_else(|| "top-level hooks JSON value must be an object".to_string())?;
-    let cmd = antigravity_hook_command(target_exe);
-    root_obj.insert(
-        "fastsh-enforce".to_string(),
-        json!({
-            "PreToolUse": [
-                {
+    if kind == JsonHookKind::Antigravity {
+        root_obj.insert(
+            "fastsh-enforce".to_string(),
+            json!({
+                "PreToolUse": [{
                     "matcher": "run_command",
-                    "hooks": [
-                        {
-                            "type": "command",
-                            "command": cmd,
-                            "timeout": 5
-                        }
-                    ]
-                }
-            ]
-        }),
-    );
-    write_json_pretty(path, &root_val)
-}
-
-fn antigravity_hooks_has_fastsh(path: &Path) -> bool {
-    let Ok(val) = read_json_object_or_empty(path) else {
-        return false;
-    };
-    val.get("fastsh-enforce").is_some()
-}
-
-fn remove_antigravity_hook(path: &Path) -> Result<bool, String> {
-    if !path.is_file() {
-        return Ok(false);
+                    "hooks": [{
+                        "type": "command",
+                        "command": antigravity_hook_command(target_exe),
+                        "timeout": 5
+                    }]
+                }]
+            }),
+        );
+        return write_json_pretty(path, &root_val);
     }
-    let mut root_val = read_json_object_or_empty(path)?;
-    let Some(root_obj) = root_val.as_object_mut() else {
-        return Ok(false);
+
+    let (parent_path, hook_item) = match kind {
+        JsonHookKind::ClaudeCode => (
+            &["hooks"][..],
+            json!({
+                "type": "command",
+                "command": claude_code_hook_command(target_exe),
+                "timeout": 5
+            }),
+        ),
+        JsonHookKind::Zcode => {
+            let hooks_obj = json_ensure_obj_path(&mut root_val, &["hooks"])?;
+            hooks_obj.insert("enabled".to_string(), Value::Bool(true));
+            (
+                &["hooks", "events"][..],
+                json!({
+                    "type": "process",
+                    "command": target_exe.to_string_lossy(),
+                    "args": ["hook", "zcode"],
+                    "timeoutMs": 5000,
+                    "onError": "allow"
+                }),
+            )
+        }
+        JsonHookKind::Antigravity => unreachable!(),
     };
-    if root_obj.remove("fastsh-enforce").is_none() {
-        return Ok(false);
-    }
-    let _ = write_json_pretty(path, &root_val)?;
-    Ok(true)
-}
 
-fn is_claude_fastsh_hook_item(h: &Value) -> bool {
-    h.get("command")
-        .and_then(|c| c.as_str())
-        .is_some_and(|s| s.contains("fastsh") && s.contains("hook claude-code"))
-}
-
-fn is_claude_fastsh_hook_entry(entry: &Value) -> bool {
-    entry
-        .get("hooks")
-        .and_then(|v| v.as_array())
-        .is_some_and(|arr| arr.iter().any(is_claude_fastsh_hook_item))
-}
-
-fn claude_settings_has_fastsh(path: &Path) -> bool {
-    let Ok(val) = read_json_object_or_empty(path) else {
-        return false;
-    };
-    val.get("hooks")
-        .and_then(|h| h.get("PreToolUse"))
-        .and_then(|p| p.as_array())
-        .is_some_and(|arr| arr.iter().any(is_claude_fastsh_hook_entry))
-}
-
-fn upsert_claude_code_hook(path: &Path, target_exe: &Path) -> Result<bool, String> {
-    let mut root_val = read_json_object_or_empty(path)?;
-    let root_obj = root_val
-        .as_object_mut()
-        .ok_or_else(|| "top-level settings JSON value must be an object".to_string())?;
-    let hooks_obj = root_obj
-        .entry("hooks")
-        .or_insert_with(|| Value::Object(Map::new()))
-        .as_object_mut()
-        .ok_or_else(|| "`hooks` must be a JSON object".to_string())?;
-    let pre_arr = hooks_obj
+    let parent_obj = json_ensure_obj_path(&mut root_val, parent_path)?;
+    let pre_arr = parent_obj
         .entry("PreToolUse")
         .or_insert_with(|| Value::Array(Vec::new()))
         .as_array_mut()
-        .ok_or_else(|| "`hooks.PreToolUse` must be a JSON array".to_string())?;
+        .ok_or_else(|| "`PreToolUse` must be a JSON array".to_string())?;
 
-    let hook_item = json!({
-        "type": "command",
-        "command": claude_code_hook_command(target_exe),
-        "timeout": 5
-    });
-    if let Some(existing) = pre_arr.iter_mut().find(|e| is_claude_fastsh_hook_entry(e)) {
+    if let Some(existing) = pre_arr.iter_mut().find(|e| is_fastsh_json_hook_entry(kind, e)) {
         if let Some(hooks) = existing.get_mut("hooks").and_then(|v| v.as_array_mut()) {
             let mut updated_first = false;
             hooks.retain_mut(|item| {
-                if is_claude_fastsh_hook_item(item) {
+                if is_fastsh_json_hook_item(kind, item) {
                     if !updated_first {
                         *item = hook_item.clone();
                         updated_first = true;
@@ -1317,7 +1626,7 @@ fn upsert_claude_code_hook(path: &Path, target_exe: &Path) -> Result<bool, Strin
     write_json_pretty(path, &root_val)
 }
 
-fn remove_claude_code_hook(path: &Path) -> Result<bool, String> {
+fn remove_json_hook(path: &Path, kind: JsonHookKind) -> Result<bool, String> {
     if !path.is_file() {
         return Ok(false);
     }
@@ -1325,10 +1634,23 @@ fn remove_claude_code_hook(path: &Path) -> Result<bool, String> {
     let Some(root_obj) = root_val.as_object_mut() else {
         return Ok(false);
     };
-    let Some(hooks_obj) = root_obj.get_mut("hooks").and_then(|v| v.as_object_mut()) else {
+    if kind == JsonHookKind::Antigravity {
+        if root_obj.remove("fastsh-enforce").is_none() {
+            return Ok(false);
+        }
+        let _ = write_json_pretty(path, &root_val)?;
+        return Ok(true);
+    }
+
+    let parent_path: &[&str] = match kind {
+        JsonHookKind::ClaudeCode => &["hooks"],
+        JsonHookKind::Zcode => &["hooks", "events"],
+        JsonHookKind::Antigravity => unreachable!(),
+    };
+    let Some(parent_obj) = json_get_obj_path_mut(&mut root_val, parent_path) else {
         return Ok(false);
     };
-    let Some(pre_arr) = hooks_obj.get_mut("PreToolUse").and_then(|v| v.as_array_mut()) else {
+    let Some(pre_arr) = parent_obj.get_mut("PreToolUse").and_then(|v| v.as_array_mut()) else {
         return Ok(false);
     };
     let mut changed = false;
@@ -1336,9 +1658,9 @@ fn remove_claude_code_hook(path: &Path) -> Result<bool, String> {
         let Some(hooks) = entry.get_mut("hooks").and_then(|v| v.as_array_mut()) else {
             return true;
         };
-        let before_hooks = hooks.len();
-        hooks.retain(|h| !is_claude_fastsh_hook_item(h));
-        if hooks.len() == before_hooks {
+        let before = hooks.len();
+        hooks.retain(|h| !is_fastsh_json_hook_item(kind, h));
+        if hooks.len() == before {
             true
         } else {
             changed = true;
@@ -1348,8 +1670,215 @@ fn remove_claude_code_hook(path: &Path) -> Result<bool, String> {
     if !changed {
         return Ok(false);
     }
+    if kind == JsonHookKind::Zcode {
+        if pre_arr.is_empty() {
+            parent_obj.remove("PreToolUse");
+        }
+        if parent_obj.is_empty() {
+            if let Some(hooks_obj) = json_get_obj_path_mut(&mut root_val, &["hooks"]) {
+                if hooks_obj.keys().all(|k| k == "enabled" || k == "events") {
+                    if let Some(obj) = root_val.as_object_mut() {
+                        obj.remove("hooks");
+                    }
+                }
+            }
+        }
+    }
     let _ = write_json_pretty(path, &root_val)?;
     Ok(true)
+}
+
+fn yaml_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+fn strip_marked_lines(content: &str, start_marker: &str, end_marker: &str) -> (String, bool) {
+    let mut out: Vec<&str> = Vec::new();
+    let mut inside = false;
+    let mut removed = false;
+    for line in strip_bom(content).lines() {
+        let trimmed = line.trim();
+        if !inside && trimmed == start_marker {
+            inside = true;
+            removed = true;
+            continue;
+        }
+        if inside {
+            if trimmed == end_marker {
+                inside = false;
+            }
+            continue;
+        }
+        out.push(line);
+    }
+    while out.last().is_some_and(|l| l.trim().is_empty()) {
+        out.pop();
+    }
+    let mut joined = out.join("\n");
+    if !joined.is_empty() {
+        joined.push('\n');
+    }
+    (joined, removed)
+}
+
+fn has_marked_block(path: &Path, start_marker: &str) -> bool {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return false;
+    };
+    strip_bom(&raw).lines().any(|l| l.trim() == start_marker)
+}
+
+fn strip_standalone_empty_yaml_array(content: &str) -> String {
+    let non_comment: Vec<&str> = strip_bom(content)
+        .lines()
+        .map(str::trim)
+        .filter(|t| !t.is_empty() && !t.starts_with('#'))
+        .collect();
+    if non_comment == ["[]"] {
+        let mut kept: Vec<&str> = strip_bom(content)
+            .lines()
+            .filter(|line| line.trim() != "[]")
+            .collect();
+        while kept.last().is_some_and(|l| l.trim().is_empty()) {
+            kept.pop();
+        }
+        let mut joined = kept.join("\n");
+        if !joined.is_empty() {
+            joined.push('\n');
+        }
+        joined
+    } else {
+        content.to_string()
+    }
+}
+
+fn upsert_marked_block(
+    path: &Path,
+    start_marker: &str,
+    end_marker: &str,
+    inner_block: &str,
+    policy: EmptyFilePolicy,
+) -> Result<bool, String> {
+    let existing = if path.is_file() {
+        fs::read_to_string(path).map_err(|e| format!("read error: {e}"))?
+    } else {
+        String::new()
+    };
+    let backed_up = ensure_backup(path)?;
+    let (mut base, _) = strip_marked_lines(&existing, start_marker, end_marker);
+    if policy == EmptyFilePolicy::YamlEmptyArray {
+        base = strip_standalone_empty_yaml_array(&base);
+    }
+    if !base.is_empty() && !base.ends_with('\n') {
+        base.push('\n');
+    }
+    if policy == EmptyFilePolicy::DeleteFile && !base.is_empty() {
+        base.push('\n');
+    }
+    base.push_str(start_marker);
+    base.push('\n');
+    base.push_str(inner_block.trim_end_matches(&['\r', '\n'][..]));
+    base.push('\n');
+    base.push_str(end_marker);
+    base.push('\n');
+    atomic_write_text(path, &base)?;
+    Ok(backed_up)
+}
+
+fn remove_marked_block(
+    path: &Path,
+    start_marker: &str,
+    end_marker: &str,
+    policy: EmptyFilePolicy,
+) -> Result<bool, String> {
+    if !path.is_file() {
+        return Ok(false);
+    }
+    let existing = fs::read_to_string(path).map_err(|e| format!("read error: {e}"))?;
+    let (mut cleaned, removed) = strip_marked_lines(&existing, start_marker, end_marker);
+    if !removed {
+        return Ok(false);
+    }
+    let has_content = cleaned.lines().any(|line| {
+        let t = line.trim();
+        !t.is_empty() && (policy != EmptyFilePolicy::YamlEmptyArray || !t.starts_with('#'))
+    });
+    if policy == EmptyFilePolicy::DeleteFile && !has_content {
+        fs::remove_file(path)
+            .map_err(|e| format!("failed to remove {}: {e}", path.display()))?;
+        return Ok(true);
+    }
+    if policy == EmptyFilePolicy::YamlEmptyArray && !has_content {
+        cleaned.push_str("[]\n");
+    }
+    let _ = ensure_backup(path)?;
+    atomic_write_text(path, &cleaned)?;
+    Ok(true)
+}
+
+fn dsh_cordis_has_fastsh(raw: &str) -> bool {
+    let clean = strip_bom(raw);
+    clean.lines().any(|l| {
+        let t = l.trim();
+        t == DSH_MCP_START || t == "- id: mcp-fastsh" || t == "id: mcp-fastsh"
+    })
+}
+
+fn dsh_guard_path(cordis_patch_path: &Path) -> PathBuf {
+    cordis_patch_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("fastsh-guard.mjs")
+}
+
+fn upsert_dsh_cordis_yaml(path: &Path, command: &Path, args: &[String]) -> Result<bool, String> {
+    let mut inner = format!(
+        "- insert:\n    - id: mcp-fastsh\n      name: '@deepseek-ai/dsh-mcp-client'\n      config:\n        serverName: fastsh\n        transport: stdio\n        command: {}\n        args:\n",
+        yaml_single_quote(&command.to_string_lossy())
+    );
+    for arg in args {
+        inner.push_str(&format!("          - {}\n", yaml_single_quote(arg)));
+    }
+    upsert_marked_block(
+        path,
+        DSH_MCP_START,
+        DSH_MCP_END,
+        &inner,
+        EmptyFilePolicy::YamlEmptyArray,
+    )
+}
+
+fn remove_dsh_cordis_yaml(path: &Path) -> Result<bool, String> {
+    remove_marked_block(path, DSH_MCP_START, DSH_MCP_END, EmptyFilePolicy::YamlEmptyArray)
+}
+
+fn upsert_dsh_guard(cordis_patch_path: &Path) -> Result<bool, String> {
+    atomic_write_text(&dsh_guard_path(cordis_patch_path), DSH_GUARD_JS)?;
+    upsert_marked_block(
+        cordis_patch_path,
+        DSH_HOOK_START,
+        DSH_HOOK_END,
+        "- insert:\n    - id: fastsh-guard\n      name: './fastsh-guard.mjs'",
+        EmptyFilePolicy::YamlEmptyArray,
+    )
+}
+
+fn remove_dsh_guard(cordis_patch_path: &Path) -> Result<bool, String> {
+    let removed_yaml = remove_marked_block(
+        cordis_patch_path,
+        DSH_HOOK_START,
+        DSH_HOOK_END,
+        EmptyFilePolicy::YamlEmptyArray,
+    )?;
+    let guard_file = dsh_guard_path(cordis_patch_path);
+    let removed_file = if guard_file.is_file() {
+        fs::remove_file(&guard_file)
+            .map_err(|e| format!("failed to remove {}: {e}", guard_file.display()))?;
+        true
+    } else {
+        false
+    };
+    Ok(removed_yaml || removed_file)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2182,5 +2711,157 @@ mod tests {
         assert_eq!(pre_after_un[0]["hooks"][0]["command"], "my-custom-guard.sh");
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn zcode_and_dsh_install_uninstall_roundtrip() {
+        let (base, homes) = temp_homes("zcode_dsh_roundtrip");
+
+        // Setup ZCode with sibling server, custom env, sibling hook, and user rules.
+        let zcode_dir = homes.user_profile.join(".zcode");
+        let zcode_cli = zcode_dir.join("cli");
+        fs::create_dir_all(&zcode_cli).unwrap();
+        let zcode_cfg = zcode_cli.join("config.json");
+        fs::write(
+            &zcode_cfg,
+            r#"{"theme":"dark","mcp":{"servers":{"other":{"type":"stdio","command":"node","enabled":true},"fastsh":{"env":{"FOO":"bar"}}}},"hooks":{"PreToolUse":[],"events":{"PreToolUse":[{"matcher":"Edit","hooks":[{"type":"process","command":"user-check"}]}]}}}"#,
+        )
+        .unwrap();
+        let zcode_rules = zcode_dir.join("AGENTS.md");
+        fs::write(&zcode_rules, "# User ZCode Rules\nKeep clean.\n").unwrap();
+
+        // Setup DSH with web ([]), tui (comments + !!js), and headless profiles.
+        let dsh_dir = homes.user_profile.join(".dsh");
+        let dsh_profiles = dsh_dir.join("profiles");
+        for p in ["web", "tui", "headless"] {
+            fs::create_dir_all(dsh_profiles.join(p)).unwrap();
+        }
+        let dsh_web = dsh_profiles.join("web").join("cordis.patch.yml");
+        fs::write(&dsh_web, "# header comment\n[]\n").unwrap();
+        let dsh_tui = dsh_profiles.join("tui").join("cordis.patch.yml");
+        fs::write(
+            &dsh_tui,
+            "# DSH TUI patches\n- set:\n    timeout: !!js/function '() => 5000'\n",
+        )
+        .unwrap();
+        let dsh_headless = dsh_profiles.join("headless").join("cordis.patch.yml");
+        fs::write(&dsh_headless, "[]\n").unwrap();
+
+        let src_exe = std::env::current_exe().unwrap();
+
+        // --no-hooks skips ZCode hook & DSH fastsh-guard.mjs.
+        let no_hooks = run_install_with_opts(&homes, &src_exe, false, None, true, true).unwrap();
+        assert!(!no_hooks.contains("Enforcement Hooks:"));
+        assert!(!dsh_guard_path(&dsh_web).exists());
+
+        // Full --with-rules install.
+        let inst = run_install_with_opts(&homes, &src_exe, false, None, true, false).unwrap();
+        assert!(inst.contains("ZCode"));
+        assert!(inst.contains("DSH"));
+        assert!(inst.contains("Enforcement Hooks:"));
+
+        // Verify ZCode config, backup, rules, and hook.
+        assert!(zcode_cfg.with_file_name("config.json.fastsh.bak").is_file());
+        let zc: Value = serde_json::from_str(&fs::read_to_string(&zcode_cfg).unwrap()).unwrap();
+        assert_eq!(zc["theme"], "dark");
+        assert_eq!(zc["mcp"]["servers"]["other"]["command"], "node");
+        assert_eq!(zc["mcp"]["servers"]["fastsh"]["type"], "stdio");
+        assert_eq!(zc["mcp"]["servers"]["fastsh"]["enabled"], true);
+        assert_eq!(zc["mcp"]["servers"]["fastsh"]["env"]["FOO"], "bar");
+        assert_eq!(zc["hooks"]["enabled"], true);
+        let zc_pre = zc["hooks"]["events"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(zc_pre.len(), 2);
+        assert_eq!(zc_pre[1]["hooks"][0]["type"], "process");
+        assert_eq!(zc_pre[1]["hooks"][0]["onError"], "allow");
+
+        let zr_text = fs::read_to_string(&zcode_rules).unwrap();
+        assert!(zr_text.contains("# User ZCode Rules"));
+        assert!(zr_text.contains(RULE_BLOCK_START));
+
+        // Verify ZCode hook evaluation supports snake_case and camelCase payloads.
+        let zc_deny = evaluate_pre_tool_use_hook(
+            HookHost::Zcode,
+            r#"{"toolName":"Bash","toolInput":{"command":"dir"}}"#,
+        );
+        let zc_deny_v: Value = serde_json::from_str(&zc_deny).unwrap();
+        assert_eq!(zc_deny_v["hookSpecificOutput"]["permissionDecision"], "deny");
+        assert_eq!(
+            evaluate_pre_tool_use_hook(
+                HookHost::Zcode,
+                r#"{"toolName":"Bash","toolInput":{"command":"npm start","runInBackground":true}}"#,
+            ),
+            "{}"
+        );
+        assert_eq!(
+            evaluate_pre_tool_use_hook(
+                HookHost::Zcode,
+                r#"{"tool_name":"Bash","tool_input":{"command":"git status # allow-shell"}}"#,
+            ),
+            "{}"
+        );
+
+        // Verify DSH MCP blocks, guards, AGENTS.md, and !!js preservation.
+        for p in [&dsh_web, &dsh_tui, &dsh_headless] {
+            let txt = fs::read_to_string(p).unwrap();
+            assert!(txt.contains(DSH_MCP_START), "{txt}");
+            assert!(txt.contains("id: mcp-fastsh"), "{txt}");
+            assert!(txt.contains(DSH_HOOK_START), "{txt}");
+            assert!(txt.contains("name: './fastsh-guard.mjs'"), "{txt}");
+            assert!(dsh_guard_path(p).is_file());
+        }
+        let tui_txt = fs::read_to_string(&dsh_tui).unwrap();
+        assert!(tui_txt.contains("!!js/function '() => 5000'"));
+        let web_txt = fs::read_to_string(&dsh_web).unwrap();
+        assert!(web_txt.contains("# header comment"));
+        assert!(!web_txt.lines().any(|l| l.trim() == "[]"));
+
+        let dsh_rules = dsh_dir.join("AGENTS.md");
+        assert!(fs::read_to_string(&dsh_rules).unwrap().contains("mcp__fastsh__run"));
+
+        // Verify uninstall restores clean state.
+        let un = run_uninstall_with_paths(&homes, false).unwrap();
+        assert!(un.contains("Enforcement Hooks:"));
+
+        let zc_after: Value = serde_json::from_str(&fs::read_to_string(&zcode_cfg).unwrap()).unwrap();
+        assert!(zc_after["mcp"]["servers"].get("fastsh").is_none());
+        assert_eq!(zc_after["mcp"]["servers"]["other"]["command"], "node");
+        assert_eq!(zc_after["hooks"]["events"]["PreToolUse"].as_array().unwrap().len(), 1);
+        assert_eq!(fs::read_to_string(&zcode_rules).unwrap(), "# User ZCode Rules\nKeep clean.\n");
+
+        // DSH AGENTS.md had no user text -> deleted cleanly.
+        assert!(!dsh_rules.exists());
+        for p in [&dsh_web, &dsh_tui, &dsh_headless] {
+            assert!(!dsh_guard_path(p).exists());
+            let after = fs::read_to_string(p).unwrap();
+            assert!(!after.contains("mcp-fastsh"), "{after}");
+            assert!(!after.contains("fastsh-guard"), "{after}");
+        }
+        let web_after = fs::read_to_string(&dsh_web).unwrap();
+        assert!(web_after.contains("# header comment"));
+        assert!(web_after.contains("[]"));
+        let tui_after = fs::read_to_string(&dsh_tui).unwrap();
+        assert!(tui_after.contains("!!js/function '() => 5000'"));
+        assert!(!tui_after.contains("[]"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dsh_guard_js_matches_rust_allow_tokens_and_disable_hook_semantics() {
+        for tok in NATIVE_SHELL_ALLOW_TOKENS {
+            if *tok == "antigravity_" {
+                continue;
+            }
+            assert!(
+                DSH_GUARD_JS.contains(tok),
+                "DSH_GUARD_JS missing Rust escape token '{tok}'"
+            );
+        }
+        assert!(!is_hook_disabled_str(""));
+        assert!(!is_hook_disabled_str("   "));
+        assert!(!is_hook_disabled_str("0"));
+        assert!(!is_hook_disabled_str(" 0 "));
+        assert!(is_hook_disabled_str("1"));
+        assert!(is_hook_disabled_str("true"));
     }
 }
