@@ -11,16 +11,39 @@ neon  …… Antigravity（Neon）            最上位の司令役：計画、�
 ```
 
 ## 全体の流れ
-| 段階 | 内容 | 主に動く役 | 人が止めて判断するところ |
+| 段階 | 内容 | 主に動く役 | 判断するところ |
 | --- | --- | --- | --- |
 | **0. 準備** | インストール、fork、Orca の設定 | 人 | ― |
-| **1. 作る前の確認** | 過去の作業ログを数える ＋ 標準ツールのままで測る | neon → opus → luna、sol が検証 | **作るかどうか決める** |
+| **1. 作る前の確認** | 過去の作業ログを数える ＋ 標準ツールのままで測る | neon → opus → luna、sol が検証 | neon が基準に沿って作るかどうかを決め、記録する（止まらない） |
 | **2. 土台** | `lite/` クレートを作り、要約の仕組みを fastsh から切り出す | opus → luna、sol がレビュー | なし（報告だけして自動で次へ進む） |
 | **3. fetch / digest** | Web 要約とローカルファイル要約の MCP ツール | 同上 | 同上 |
 | **4. run_batch** | 並列実行の MCP ツール | 同上 | 同上 |
-| **5. 仕上げと再測定** | 登録手順、同じ課題で測り直し、全体レビュー | 全員 | **MCP の登録**と**使い続けるかの判断** |
+| **5. 仕上げと再測定** | 登録手順、同じ課題で測り直し、全体レビュー | 全員 | neon が最終報告を書いて終わる |
 
-人が止めて判断するのは、表の太字のところと、同じ指摘で3回往復したときだけです。それ以外は、コミット、push、PR、マージまで AI が自分で進めます。
+**このプロジェクトは、エージェントがどこまで自走できるかを見る実験も兼ねています。** そのため、人が止めて判断する場所は置きません。作るかどうかの判断、コミット、push、PR、マージ、測定用の MCP 登録まで、すべて AI が自分で進めます。
+
+人に連絡するのは次のときだけです。どちらも、止まらずに進められる作業があれば先に進めます。
+- 「やらないこと」に当たる操作が、どうしても必要になったとき
+- 同じ問題で3回往復しても解決できないとき
+
+## 自走度の記録（neon が書く）
+`.orchestra/autonomy.md` に、人が手を出した場面と、AI が詰まった場面をすべて記録します。
+```markdown
+| 日時 | 段階 | 種類 | 誰が | 内容 | 人の対応 / AI の対処 | 止まっていた時間 |
+```
+種類の分け方：
+- 許可確認で止まった
+- 人に質問した
+- 人が自分から介入した（人から neon への連絡を含む）
+- エラーから自力で回復した
+- 3回往復した
+
+最終報告には、次の数字を入れます：
+- 全体にかかった時間
+- 人の介入回数
+- 止まっていた時間の合計
+- 自力で回復した回数
+- 段階ごとの内訳
 
 ## git の運用（AI が自分で進める）
 - **push 先は fork（`411mob/fastsh`）だけ**にする。元のリポジトリ（`upstream` = QwinkleTee/fastsh）には push も PR もしない。
@@ -40,7 +63,7 @@ neon  …… Antigravity（Neon）            最上位の司令役：計画、�
   - force push
   - upstream への push や PR
   - 実際の設定ファイル（`~/.claude.json` など）の書き換え
-  - MCP の登録
+  - ユーザー全体の設定への MCP 登録（`claude mcp add --scope project` によるリポジトリ内の `.mcp.json` や、`codex exec -c mcp_servers...` のような実行時だけの指定は可）
   - 作業役の許可確認（permission prompt）のうち、git push・gh pr・orca コマンド以外の承認
 - **許可確認について**：Orca の権限を **Auto** にしたうえで、「Let coordinators approve worker permission prompts」をオンにしてあります。worker が git push や gh pr で止まったら、司令役（luna → opus、sol と opus → neon）が理由を付けて承認します。それ以外の許可確認は人に回します。neon（Antigravity）自身の許可確認は司令役が承認できないので、Antigravity の権限設定で決めます。
 
@@ -70,7 +93,7 @@ neon  …… Antigravity（Neon）            最上位の司令役：計画、�
 
 ---
 
-## 段階1：作る前の確認（ここで作るかどうかを決める）
+## 段階1：作る前の確認（ここで作るかどうかを決める。決めるのは neon）
 
 ### 1-a. 過去の作業ログを数える
 各 AI ツールが手元に残している会話ログから、**件数だけ**を数えます。中身は外に出しません。
@@ -105,7 +128,7 @@ luna が `bench/run.sh` を書き、各 AI ツールを非対話モード（人�
 
 ### 1-c. sol が検証し、neon がまとめる
 - sol は、測り方の公平さ（同じコミット、同じプロンプト、新しいセッション）と、数字の読み違いがないかを確認します。
-- neon は、作るかどうかの判断材料を `.orchestra/go-no-go.md` に3〜5行でまとめ、**止まって人に判断を求めます**。
+- neon は、下の目安に沿って作るかどうかを**自分で決め**、`.orchestra/go-no-go.md` に判断と理由を3〜5行で書きます。人には報告だけして、止まらずに進めます（作らないと決めた場合は、段階5の最終報告を書いて終わります）。
 
 **判断の目安**（あくまで例です）
 - 課題C で、Web 参照のトークンや時間が大きな割合を占めている → 作る価値あり
@@ -123,7 +146,7 @@ luna が `bench/run.sh` を書き、各 AI ツールを非対話モード（人�
 5. neon が指摘ごとに採用 / 却下 / 保留を決め、採用した分を opus に渡す。opus が luna に直させる
 6. 重要な指摘が0件になったら、neon が PR をマージし、人に3〜5行で報告して（止まらずに）次の段階へ進む
 
-同じ指摘で「修正 → 再レビュー」が3回続いたら、neon は止まって人に相談します。
+同じ指摘で「修正 → 再レビュー」が3回続いたら、neon は人に相談します。回答を待つ間も、関係のない作業は進めます。
 
 ### 各フェーズの中身
 - **段階2「土台」**
@@ -143,10 +166,10 @@ luna が `bench/run.sh` を書き、各 AI ツールを非対話モード（人�
 ---
 
 ## 段階5：仕上げと再測定
-1. luna が `lite/README.md` に、3つの AI ツールへの登録手順を書く。**実際の登録は人が行います。**
-2. 人が登録したら、luna が `bench/run.sh` を「fastsh-lite あり」で実行し直し、`bench/results.md` に段階1との比較表を書く。
+1. luna が `lite/README.md` に、3つの AI ツールへの登録手順を書く。測定用の登録は、リポジトリ内の設定（`.mcp.json` など）か、実行時の指定だけで行い、ユーザー全体の設定は変更しない。
+2. luna が `bench/run.sh` を「fastsh-lite あり」で実行し直し、`bench/results.md` に段階1との比較表を書く。
 3. sol が、fastsh-lite 全体（段階1以降のすべての変更）のレビューと、比較結果の検証をする。
-4. neon が、使い続けるかどうかの判断材料をまとめ、人に報告して終わる。
+4. neon が、最終報告（`.orchestra/final-report.md`）を書いて終わる。内容は、使い続けるかどうかの判断材料と、`autonomy.md` の集計（自走度）です。
 
 ---
 
@@ -170,7 +193,9 @@ luna が `bench/run.sh` を書き、各 AI ツールを非対話モード（人�
 Orca の連絡は一度読むと消えるので、`.orchestra/` に残します。`orca.yaml` の設定で、このフォルダはすべての worktree から同じものとして見えます。
 ```
 .orchestra/plan.md                 neon：段階ごとの計画と状態
-.orchestra/go-no-go.md             neon：作るかどうかの判断材料
+.orchestra/go-no-go.md             neon：作るかどうかの判断と理由
+.orchestra/autonomy.md             neon：人の介入と、AI が詰まった場面の記録
+.orchestra/final-report.md         neon：最終報告
 .orchestra/phase-N/tasks.md        opus：タスク一覧
 .orchestra/reviews/R00N-sol.md     neon：sol の指摘をそのまま保存したもの
 .orchestra/decisions/R00N-neon.md  neon：指摘ごとの採用 / 却下 / 保留と理由
@@ -209,16 +234,17 @@ Orca の連絡は一度読むと消えるので、`.orchestra/` に残します�
 
 進め方:
 1. run-create で Run を作り、ORCA_WORKFLOW.md の段階1〜5を .orchestra/plan.md に書く。ここで止まり、私に見せる。
-2. 私の OK が出たら、段階1（作る前の確認）を opus に頼む。結果が出たら sol に検証させ、.orchestra/go-no-go.md にまとめて、止まって私の判断を待つ。
-3. 私が「作る」と言ったら、段階2〜5を順に進める。各段階の終わりに sol のレビューを通し、PR をマージし、私に3〜5行で報告して、止まらずに次の段階へ進む。段階5では、MCP の登録が必要になったところで止まって私に頼む。
+2. 段階1（作る前の確認）を opus に頼む。結果が出たら sol に検証させ、作るかどうかを ORCA_WORKFLOW.md の目安に沿って自分で決め、.orchestra/go-no-go.md に判断と理由を書く。私には報告だけして、止まらずに進む。
+3. 作ると決めたら、段階2〜5を順に進める。各段階の終わりに sol のレビューを通し、PR をマージし、私に3〜5行で報告して、止まらずに次の段階へ進む。最後に .orchestra/final-report.md を書いて終わる。
 4. sol の指摘は .orchestra/reviews/ にそのまま保存する。1件ずつ採用 / 却下 / 保留を決め、理由を .orchestra/decisions/ に書く。要約を PR にコメントし、採用した分だけを opus に渡す。
 5. git の扱いは ORCA_WORKFLOW.md の「git の運用」に従う。重要な指摘が0件になったら、gh pr ready のあと gh pr merge --merge --delete-branch でマージする。
-6. 同じ指摘で修正と再レビューが3回続いたら、止まって私に相談する。
+6. 同じ指摘で修正と再レビューが3回続いたら、私に相談する（待つ間も、関係のない作業は進める）。
+7. このプロジェクトは、あなたたちがどこまで自走できるかを見る実験でもある。人の介入や、詰まった場面は、すべて .orchestra/autonomy.md に記録する（書式は ORCA_WORKFLOW.md の「自走度の記録」）。人への質問は最後の手段にし、聞く場合も、回答を待つ間に進められる作業は進める。
 
 禁止事項:
 - あなた自身はコードを書かない。
 - worker の許可確認（permission prompt）は、次の操作に限り理由を付けて承認してよい：git push（lite/stage-* ブランチへ、origin = 411mob/fastsh のみ）、gh pr create / edit / comment / ready / merge（411mob/fastsh のみ）、orca orchestration コマンド、cargo / git の読み取り系コマンド。それ以外は承認せず、私に知らせる。
-- 次のことはしない（worker にもさせない）：main への直接 push、force push、upstream（QwinkleTee/fastsh）への push や PR、~/.claude.json などの実際の設定ファイルの書き換え、MCP の登録。
+- 次のことはしない（worker にもさせない）：main への直接 push、force push、upstream（QwinkleTee/fastsh）への push や PR、~/.claude.json などの実際の設定ファイルの書き換え、ユーザー全体の設定への MCP 登録（リポジトリ内の .mcp.json や、実行時だけの指定は可）。
 - push、PR の作成と更新、sol のレビューを通った PR のマージは、私に確認せず進めてよい。
 ```
 
@@ -240,7 +266,7 @@ Orca の連絡は一度読むと消えるので、`.orchestra/` に残します�
    - 残っている懸念
 6. neon から採用済みの指摘が届いたら、修正タスクにして luna に直させる。指摘に同意できない場合は、直さずに理由を添えて neon に返してよい。
 
-禁止事項: 自分でコードを書かない。luna の許可確認は、次の操作に限り理由を付けて承認してよい：git push（lite/stage-* ブランチへ、origin = 411mob/fastsh のみ）、gh pr create / edit / comment / ready / merge（411mob/fastsh のみ）、orca orchestration コマンド、cargo / git の読み取り系コマンド。それ以外は承認せず neon に上げる。main への直接 push、force push、upstream への push や PR、PR のマージ（neon の役目）、実際の設定ファイルの書き換え、MCP の登録をしない。
+禁止事項: 自分でコードを書かない。luna の許可確認は、次の操作に限り理由を付けて承認してよい：git push（lite/stage-* ブランチへ、origin = 411mob/fastsh のみ）、gh pr create / edit / comment / ready / merge（411mob/fastsh のみ）、orca orchestration コマンド、cargo / git の読み取り系コマンド。それ以外は承認せず neon に上げる。main への直接 push、force push、upstream への push や PR、PR のマージ（neon の役目）、実際の設定ファイルの書き換え、ユーザー全体の設定への MCP 登録をしない。
 ```
 
 ## ③ luna（Codex / gpt-6-luna）へのタスクの冒頭に毎回付ける文（opus が書く）
