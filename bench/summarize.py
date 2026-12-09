@@ -8,6 +8,7 @@ import statistics
 import sys
 import re
 import shlex
+from urllib.parse import urlsplit, urlunsplit
 
 C_URLS = re.findall(r"https?://[^\s]+", (pathlib.Path(__file__).resolve().parent / "prompts/C.txt").read_text())
 
@@ -40,8 +41,11 @@ def extract_fields(events, result, tool, task, command=""):
     def keep(u):
         if not isinstance(u,str): return None
         from urllib.parse import urlsplit,urlunsplit
-        x=urlsplit(u); n=urlunsplit((x.scheme,x.hostname or "",x.path.rstrip("/"),"",""))
-        return n if n in [keep_norm(v) for v in C_URLS] else None
+        try:
+            x=urlsplit(u); n=urlunsplit((x.scheme,x.hostname or "",x.path.rstrip("/"),"",""))
+            return n if n in [keep_norm(v) for v in C_URLS] else None
+        except ValueError:
+            return None
     def keep_norm(u):
         from urllib.parse import urlsplit,urlunsplit
         x=urlsplit(u); return urlunsplit((x.scheme,x.hostname or "",x.path.rstrip("/"),"",""))
@@ -70,13 +74,14 @@ def extract_fields(events, result, tool, task, command=""):
         results={}
         for e in events:
             if e.get("type")=="user":
-                for x in (e.get("message") or {}).get("content",[]):
+                message=e.get("message"); content=message.get("content",[]) if isinstance(message,dict) else []
+                for x in content if isinstance(content,list) else []:
                     if isinstance(x,dict) and x.get("type")=="tool_result": results[x.get("tool_use_id")]=x.get("is_error") is not True
         for e in events:
             if e.get("type")!="assistant": continue
-            msg=e.get("message") or {}
-            for item in msg.get("content",[]):
-                if item.get("type")=="tool_use":
+            msg=e.get("message"); content=msg.get("content",[]) if isinstance(msg,dict) else []
+            for item in content if isinstance(content,list) else []:
+                if isinstance(item,dict) and item.get("type")=="tool_use":
                     name=item.get("name")
                     if name: breakdown[name]=breakdown.get(name,0)+1
                     args=item.get("input") or {}; urls=[]
@@ -95,7 +100,7 @@ def extract_fields(events, result, tool, task, command=""):
     else:
         for e in events:
             if e.get("type")=="item.completed":
-                item=e.get("item") or {}; typ=item.get("type")
+                item=e.get("item"); item=item if isinstance(item,dict) else {}; typ=item.get("type")
                 if typ and typ not in ("agent_message","reasoning"):
                     breakdown[typ]=breakdown.get(typ,0)+1
                 if typ=="web_search":
@@ -128,7 +133,13 @@ def extract_fields(events, result, tool, task, command=""):
         return good,other
     attempted,oa=filtered(attempted); opened,oo=filtered(opened); seen,os=filtered(seen)
     web_value={"attempted":attempted,"opened":opened,"seen_in_results":seen,"other_attempted":oa,"other_opened":oo,"other_seen":os} if attempted or opened or seen or oa or oo or os else None
-    fields={"tool_breakdown":breakdown_value,"web_targets":web_value}
+    mcp={k:0 for k in ("fetch","digest","run_batch")}
+    for name,count in breakdown.items():
+        if tool=="claude" and name.startswith("mcp__fastsh"): key=name.rsplit("__",1)[-1]
+        elif tool=="codex": key=name
+        else: continue
+        if key in mcp: mcp[key]+=count
+    fields={"tool_breakdown":breakdown_value,"web_targets":web_value,"mcp_breakdown":mcp if any(mcp.values()) else None}
     if tool=="codex": fields["web_search_actions"]=actions or None
     if task=="C":
         targets=(web_value or {}).get("opened",[])
@@ -270,6 +281,10 @@ def summarize(label, discarded, directory=None):
         g=r.get("grade",{}); failed=[item.get("id") for item in g.get("items",[]) if isinstance(item,dict) and item.get("ok") is False]
         if g.get("error") is not None: failed.append("error="+str(g["error"]))
         print("| {} | {} | {} | {}/{} | {} | {} | {} | {} |".format(r.get("tool"),r.get("task"),r.get("trial"),fmt(g.get("score")),fmt(g.get("max")),", ".join(map(str,failed or [])),"yes" if r.get("completed") else "no",fmt(r.get("exit_code")),r.get("timed_out",False)))
+    print("\n### MCP ツール別呼び出し回数\n")
+    print("| ツール | 課題 | 試行 | fetch | digest | run_batch |\n|---|---|---:|---:|---:|---:|")
+    for r in rows:
+        m=r.get("mcp_breakdown") or {}; print("| {} | {} | {} | {} | {} | {} |".format(r.get("tool"),r.get("task"),r.get("trial"),*(fmt(m.get(k)) if m else "—" for k in ("fetch","digest","run_batch"))))
     if discarded:
         n=len(pathlib.Path(discarded).read_text().splitlines())
         print("\n捨てて取り直した回: {} 件".format(n))
@@ -282,11 +297,12 @@ def main():
             p.add_argument("--"+name,required=True)
         parse_result(p.parse_args(sys.argv[2:])); return
     if len(sys.argv)>1 and sys.argv[1]=="reparse":
-        p=argparse.ArgumentParser(); p.add_argument("action"); p.add_argument("label"); p.add_argument("--raw-dir",required=True); p.add_argument("--results-dir"); a=p.parse_args(sys.argv[2:])
+        p=argparse.ArgumentParser(); p.add_argument("label"); p.add_argument("--raw-dir",required=True); p.add_argument("--results-dir"); a=p.parse_args(sys.argv[2:])
         root=pathlib.Path(a.results_dir) if a.results_dir else pathlib.Path(__file__).resolve().parent / "results" / a.label
         for path in sorted(root.glob("*.json")):
             raw=pathlib.Path(a.raw_dir)/(path.stem+".jsonl")
-            if not raw.exists(): continue
+            if not raw.exists():
+                obj=json.loads(path.read_text()); obj["completed"]=False; obj.setdefault("parse_warnings",[]).append("raw output missing"); path.write_text(json.dumps(obj,ensure_ascii=False,indent=2)+"\n"); continue
             obj=json.loads(path.read_text()); events,result=raw_events(raw)
             fields=extract_fields(events,result,obj.get("tool"),obj.get("task"))
             obj.update(fields)

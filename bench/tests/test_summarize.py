@@ -51,7 +51,7 @@ class ParseTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             p=pathlib.Path(td); raw=p/'codex-A-1.jsonl'; raw.write_text('{"type":"turn.completed"}\n')
             result=p/'codex-A-1.json'; initial={'tool':'codex','task':'A','exit_code':0,'workspace_mode':'archive-single-commit'}; result.write_text(json.dumps(initial))
-            cmd=['python3','-I',str(ROOT/'bench/summarize.py'),'reparse','x','baseline','--raw-dir',td,'--results-dir',td]; subprocess.run(cmd,check=True)
+            cmd=['python3','-I',str(ROOT/'bench/summarize.py'),'reparse','baseline','--raw-dir',td,'--results-dir',td]; subprocess.run(cmd,check=True)
             self.assertEqual(json.loads(result.read_text())['workspace_mode'],'archive-single-commit')
             initial.pop('workspace_mode'); result.write_text(json.dumps(initial)); subprocess.run(cmd,check=True)
             self.assertEqual(json.loads(result.read_text())['workspace_mode'],'clone-with-history')
