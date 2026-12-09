@@ -722,7 +722,7 @@ fn scan_unclosed_fence(s: &str) -> Option<(usize, String)> {
     let mut ft = digest::FenceTracker::default();
     let mut open_byte_start: Option<usize> = None;
     let mut offset = 0usize;
-    for seg in s.split_inclusive('\n') {
+    for seg in s.split_inclusive(['\n', '\r']) {
         let line = seg.trim_end_matches(['\n', '\r']);
         let was_active = ft.closing_fence().is_some();
         ft.feed_line(line);

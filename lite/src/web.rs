@@ -224,7 +224,7 @@ pub fn structural_digest_if_needed(
     }
     let mut s = digest::smart_digest(&sanitized, target, Some("md"), 0, &JumpHint::None);
     if max_chars > 0 {
-        s = apply_max_chars(s, max_chars);
+        s = apply_max_chars(output::strip_ansi(&s), max_chars);
     }
     Some(s)
 }
