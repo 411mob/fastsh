@@ -212,8 +212,8 @@ Orca の連絡は一度読むと消えるので、`.orchestra/` に残します�
 2. 私の OK が出たら、段階1（作る前の確認）を opus に頼む。結果が出たら sol に検証させ、.orchestra/go-no-go.md にまとめて、止まって私の判断を待つ。
 3. 私が「作る」と言ったら、段階2〜5を順に進める。各段階の終わりに sol のレビューを通し、PR をマージし、私に3〜5行で報告して、止まらずに次の段階へ進む。段階5では、MCP の登録が必要になったところで止まって私に頼む。
 4. sol の指摘は .orchestra/reviews/ にそのまま保存する。1件ずつ採用 / 却下 / 保留を決め、理由を .orchestra/decisions/ に書く。要約を PR にコメントし、採用した分だけを opus に渡す。
-6. git の扱いは ORCA_WORKFLOW.md の「git の運用」に従う。重要な指摘が0件になったら、gh pr ready のあと gh pr merge --merge --delete-branch でマージする。
-5. 同じ指摘で修正と再レビューが3回続いたら、止まって私に相談する。
+5. git の扱いは ORCA_WORKFLOW.md の「git の運用」に従う。重要な指摘が0件になったら、gh pr ready のあと gh pr merge --merge --delete-branch でマージする。
+6. 同じ指摘で修正と再レビューが3回続いたら、止まって私に相談する。
 
 禁止事項:
 - あなた自身はコードを書かない。
