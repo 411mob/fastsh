@@ -8,6 +8,13 @@ license = "MIT"
 
 [dependencies]
 anyhow = "1"
+futures = "0.3"
+grep-matcher = "0.1"
+grep-regex = "0.1"
+htmd = "0.7"
+memchr = "2.8"
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "http2", "gzip", "brotli", "deflate", "json", "query", "stream", "system-proxy"] }
+
 rmcp = { version = "3.12", default-features = false, features = ["base64", "macros", "schemars", "server", "transport-io"] }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }

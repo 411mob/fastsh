@@ -220,14 +220,13 @@ pub fn check_path_within_root(root: &Path, candidate: &Path) -> Result<PathBuf, 
 mod tests {
     use super::*;
     use std::fs;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
     fn temp() -> PathBuf {
         let p = std::env::temp_dir().join(format!(
-            "fastsh_lite_fence_{}",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            "fastsh_lite_fence_{}_{}",
+            std::process::id(),
+            TEST_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir_all(&p).unwrap();
         p
