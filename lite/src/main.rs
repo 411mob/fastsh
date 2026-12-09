@@ -1,15 +1,21 @@
 mod compat;
-#[allow(dead_code)]
 mod digest;
-#[allow(dead_code)]
 mod output;
-#[allow(dead_code)]
+mod tools;
 mod web;
 
-use rmcp::{model::ServerConfig, ServerHandler, ServiceExt};
+use rmcp::{
+    handler::server::tool::ToolRouter, model::ServerConfig, tool_handler, ServerHandler, ServiceExt,
+};
+use std::{env, path::PathBuf};
 
-struct Lite;
+struct Lite {
+    #[allow(dead_code)]
+    tool_router: ToolRouter<Self>,
+    root: PathBuf,
+}
 
+#[tool_handler]
 impl ServerHandler for Lite {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::default().with_server_info(rmcp::model::Implementation::new(
@@ -21,7 +27,23 @@ impl ServerHandler for Lite {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    Lite.serve(rmcp::transport::stdio())
+    let mut args = env::args().skip(1);
+    let mut root = None;
+    while let Some(a) = args.next() {
+        if a == "--root" {
+            root = args.next().map(PathBuf::from);
+        }
+    }
+    let p = root
+        .or_else(|| env::var_os("FASTSH_ROOT").map(PathBuf::from))
+        .unwrap_or(env::current_dir()?);
+    let p = std::fs::canonicalize(p)?;
+    anyhow::ensure!(p.is_dir(), "--root must be a directory");
+    let lite = Lite {
+        tool_router: Lite::tool_router(),
+        root: p,
+    };
+    lite.serve(rmcp::transport::stdio())
         .await?
         .waiting()
         .await?;

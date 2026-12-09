@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 // Derived from fastsh (https://github.com/QwinkleTee/fastsh), MIT License. Source: src/output.rs
 
 use std::fs::OpenOptions;
