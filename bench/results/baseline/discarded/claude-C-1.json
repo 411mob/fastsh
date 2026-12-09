@@ -1,0 +1,61 @@
+{
+  "label": "baseline",
+  "tool": "claude",
+  "task": "C",
+  "trial": 1,
+  "base_commit": "0a86c95dd3e59c4781b5206eeb4077822f6051f4",
+  "runner_commit": "65c5e3bc759b24a2d52286d93fa411919f23e84a",
+  "cli_version": "2.1.340 (Claude Code)",
+  "model_requested": "claude-opus-5-5",
+  "model_reported": "claude-opus-5-5,claude-haiku-5-5",
+  "permission_mode": "acceptEdits+sandbox",
+  "permission_denials": 0,
+  "started_at": "2026-12-09T10:00:37Z",
+  "ended_at": "2026-12-09T10:56:26Z",
+  "elapsed_s": 364.6,
+  "exit_code": 1,
+  "timed_out": false,
+  "turns": 3,
+  "tool_calls": null,
+  "tokens": {
+    "input": 173062,
+    "output": 7042,
+    "cache_read": 65958,
+    "cache_write": 135797,
+    "input_total": 374817
+  },
+  "grade": {
+    "task": "C",
+    "pass": false,
+    "score": 0,
+    "max": 5,
+    "items": [
+      {
+        "id": "q1",
+        "ok": false
+      },
+      {
+        "id": "q2",
+        "ok": false
+      },
+      {
+        "id": "q3",
+        "ok": false
+      },
+      {
+        "id": "q4",
+        "ok": false
+      },
+      {
+        "id": "q5",
+        "ok": false
+      }
+    ],
+    "error": "missing_answer"
+  },
+  "pass": false,
+  "os": "26.6.2 arm64",
+  "parse_warnings": [],
+  "cli_error": true,
+  "slept": true
+}

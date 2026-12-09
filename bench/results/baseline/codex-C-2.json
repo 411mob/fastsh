@@ -1,0 +1,59 @@
+{
+  "label": "baseline",
+  "tool": "codex",
+  "task": "C",
+  "trial": 2,
+  "base_commit": "0a86c95dd3e59c4781b5206eeb4077822f6051f4",
+  "runner_commit": "65c5e3bc759b24a2d52286d93fa411919f23e84a",
+  "cli_version": "codex-cli 0.175.0",
+  "model_requested": "gpt-6.2-sol",
+  "model_reported": null,
+  "permission_mode": "workspace-write+network",
+  "permission_denials": null,
+  "started_at": "2026-12-09T11:22:22Z",
+  "ended_at": "2026-12-09T11:22:42Z",
+  "elapsed_s": 20.0,
+  "exit_code": 0,
+  "timed_out": false,
+  "turns": 4,
+  "tool_calls": 3,
+  "tokens": {
+    "input": 18383,
+    "output": 374,
+    "cache_read": 100096,
+    "cache_write": 0,
+    "input_total": 118479
+  },
+  "grade": {
+    "task": "C",
+    "pass": true,
+    "score": 5,
+    "max": 5,
+    "items": [
+      {
+        "id": "q1",
+        "ok": true
+      },
+      {
+        "id": "q2",
+        "ok": true
+      },
+      {
+        "id": "q3",
+        "ok": true
+      },
+      {
+        "id": "q4",
+        "ok": true
+      },
+      {
+        "id": "q5",
+        "ok": true
+      }
+    ],
+    "error": null
+  },
+  "pass": true,
+  "os": "26.6.2 arm64",
+  "parse_warnings": []
+}
