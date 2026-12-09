@@ -1,6 +1,6 @@
 use std::{
     ffi::CString,
-    fs::{self, File},
+    fs::File,
     io::Read,
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
@@ -28,67 +28,51 @@ pub(crate) fn open_root_dir(p: &Path) -> std::io::Result<OwnedFd> {
 
 const DIGEST_MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 
-fn open_digest_file(root: &Path, path: &Path) -> std::io::Result<File> {
-    let canonical_root = fs::canonicalize(root)?;
-    let relative = path
-        .strip_prefix(&canonical_root)
-        .map_err(|_| std::io::Error::from(std::io::ErrorKind::PermissionDenied))?;
-    let parts: Vec<_> = relative
-        .components()
-        .map(|component| match component {
-            Component::Normal(name) => Ok(name),
-            _ => Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
-        })
-        .collect::<std::io::Result<_>>()?;
-    let (last, parents) = parts
-        .split_last()
-        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-    let root_name = CString::new(canonical_root.as_os_str().as_bytes())
-        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-    // SAFETY: the path is NUL terminated and open returns a newly owned descriptor.
-    let root_fd = unsafe {
-        libc::open(
-            root_name.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-        )
-    };
-    if root_fd < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: root_fd was returned by open and is uniquely owned here.
-    let mut current = unsafe { OwnedFd::from_raw_fd(root_fd) };
-    for name in parents {
-        let name = CString::new(name.as_bytes())
-            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-        // SAFETY: current is open and name is NUL terminated.
-        let fd = unsafe {
-            libc::openat(
-                current.as_raw_fd(),
-                name.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error());
+fn open_digest_file(root_fd: &OwnedFd, rel: &Path) -> std::io::Result<File> {
+    let components: Vec<_> = rel.components().collect();
+    let mut stack: Vec<OwnedFd> = Vec::new();
+    let mut previous_normal = false;
+    for (index, component) in components.iter().enumerate() {
+        let last = index + 1 == components.len();
+        match component {
+            Component::CurDir => previous_normal = false,
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+            }
+            Component::ParentDir => {
+                if !previous_normal || stack.pop().is_none() {
+                    return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+                }
+                previous_normal = false;
+            }
+            Component::Normal(name) => {
+                let name = CString::new(name.as_bytes())
+                    .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+                let dir_fd = stack.last().unwrap_or(root_fd);
+                let flags = libc::O_RDONLY
+                    | libc::O_NOFOLLOW
+                    | libc::O_CLOEXEC
+                    | if last {
+                        libc::O_NONBLOCK
+                    } else {
+                        libc::O_DIRECTORY
+                    };
+                // SAFETY: dir_fd is valid and name is NUL terminated.
+                let fd = unsafe { libc::openat(dir_fd.as_raw_fd(), name.as_ptr(), flags) };
+                if fd < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // SAFETY: fd was returned by openat and is uniquely owned here.
+                let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+                if last {
+                    return Ok(File::from(owned));
+                }
+                stack.push(owned);
+                previous_normal = true;
+            }
         }
-        // SAFETY: fd was returned by openat and is uniquely owned here.
-        current = unsafe { OwnedFd::from_raw_fd(fd) };
     }
-    let last = CString::new(last.as_bytes())
-        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-    // SAFETY: current is open and last is NUL terminated.
-    let fd = unsafe {
-        libc::openat(
-            current.as_raw_fd(),
-            last.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: fd was returned by openat and is uniquely owned here.
-    Ok(unsafe { File::from(OwnedFd::from_raw_fd(fd)) })
+    Err(std::io::Error::from(std::io::ErrorKind::InvalidInput))
 }
 
 fn read_digest_file(mut file: File) -> Result<Vec<u8>, String> {
@@ -196,21 +180,18 @@ impl super::Lite {
         &self,
         Parameters(a): Parameters<DigestArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        let p = PathBuf::from(&a.path);
-        let p = if p.is_absolute() {
-            p
+        let path = PathBuf::from(&a.path);
+        let rel = if path.is_absolute() {
+            path.strip_prefix(&self.root)
+                .or_else(|_| path.strip_prefix(&self.raw_root))
         } else {
-            self.root.join(p)
+            Ok(path.as_path())
         };
-        let p = match crate::compat::shell::check_path_within_root(
-            &self.root,
-            &p,
-            crate::compat::shell::PathAccess::Read,
-        ) {
-            Ok(p) => p,
-            Err(e) => return Ok(user_error(e)),
+        let rel = match rel {
+            Ok(rel) => rel,
+            Err(_) => return Ok(user_error("[blocked by --root: path escapes allowed root]")),
         };
-        let file = match open_digest_file(&self.root, &p) {
+        let file = match open_digest_file(&self.root_fd, rel) {
             Ok(file) => file,
             Err(e) => return Ok(user_error(e.to_string())),
         };
