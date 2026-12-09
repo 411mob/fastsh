@@ -5,16 +5,30 @@
 ## 体制
 ```
 neon  …… Antigravity（Neon）            最上位の司令役：計画、判断、人への報告
- ├─ opus …… Claude Code（Opus 5.5）      実装リーダー：タスク分け、luna の管理と確認
- │   └─ luna …… Codex（gpt-6-luna）      実装：コード、スクリプト、コミット
- └─ sol  …… Codex（gpt-6.2-sol）         レビューと測定結果の検証（読むだけ）
+ ├─ opus …… Claude Code（Opus 5.5）      右腕：設計、タスクの細かい指示、文書、結果の解釈、マージ
+ │   └─ luna ×N …… Codex（gpt-6-luna）   手足：コードを書く・コマンドを実行する、だけ
+ └─ sol  …… Codex（gpt-6.2-sol）         左腕：レビューと検証（リポジトリは変更しない）
+     └─ luna ×N …… Codex（gpt-6-luna）   手足：sol に頼まれたテストや再現の実行
 ```
+neon が頭、opus と sol が両腕、luna が手足です。
+
+### luna の仕事の範囲（手足に徹する）
+- **やる**：指示どおりにコードとテストを書く、コマンドを実行する、ビルド・テスト・測定を回す、出た結果をそのまま報告する、指示されたコミットと push
+- **やらない**：設計や方針を決めること、判断基準を決めること、結果を解釈して結論を書くこと、説明文書（`*.md` の本文）を書くこと
+- そのため、opus と sol は luna に渡す指示を、**迷わずに手を動かせる細かさ**で書きます。ファイル名、関数の形、入出力の例、完了条件のコマンドまで書きます。文書や結果の解釈は opus（または sol）が自分で書きます。
+
+### luna の並列実行
+- opus も sol も、luna を**同時に最大3つ**まで動かしてよいです（利用枠と速度のバランスのため）。
+- 並列にする luna は、**触るファイルが重ならない**ように分けます。
+- 並列の luna は、それぞれ `--worktree new-child` で自分用のブランチ（`lite/stage-N-T00X`）を持ち、そこにコミットして push します。それを段階のブランチ（`lite/stage-N`）にマージするのは opus です（マージはコードを書く作業ではありません）。
+- **時間を測る測定は並列にしません。** 同時に動かすと、お互いの負荷で数字が狂うからです。測定の実行は1つずつ順番に行います。
+- sol の下の luna は、テストや再現用のコマンドを実行するだけです。リポジトリへのコミットや push はしません。使い捨てのコードを書く場合は、一時ディレクトリに置きます。
 
 ## 全体の流れ
 | 段階 | 内容 | 主に動く役 | 判断するところ |
 | --- | --- | --- | --- |
 | **0. 準備** | インストール、fork、Orca の設定 | 人 | ― |
-| **1. 作る前の確認** | 過去の作業ログを数える ＋ 標準ツールのままで測る | neon → opus → luna、sol が検証 | neon が基準に沿って作るかどうかを決め、記録する（止まらない） |
+| **1. 作る前の確認** | 過去の作業ログを数える ＋ 標準ツールのままで測る | neon → opus → luna、sol（＋luna）が検証 | neon が基準に沿って作るかどうかを決め、記録する（止まらない） |
 | **2. 土台** | `lite/` クレートを作り、要約の仕組みを fastsh から切り出す | opus → luna、sol がレビュー | なし（報告だけして自動で次へ進む） |
 | **3. fetch / digest** | Web 要約とローカルファイル要約の MCP ツール | 同上 | 同上 |
 | **4. run_batch** | 並列実行の MCP ツール | 同上 | 同上 |
@@ -48,7 +62,8 @@ neon  …… Antigravity（Neon）            最上位の司令役：計画、�
 ## git の運用（AI が自分で進める）
 - **push 先は fork（`411mob/fastsh`）だけ**にする。元のリポジトリ（`upstream` = QwinkleTee/fastsh）には push も PR もしない。
 - **段階ごとにブランチを1本作る**：`lite/stage-N`。opus が段階の始めに、最新の `origin/main` から作る。
-- **luna**：タスクごとにコミットして、`git push -u origin HEAD` まで行う。
+- **luna**：opus の指示どおりにコミットして、自分のブランチ（`lite/stage-N` か `lite/stage-N-T00X`）に `git push -u origin HEAD` する。
+- **opus**：並列の luna のブランチを、段階のブランチ（`lite/stage-N`）にマージして push する。マージが終わった luna のブランチは削除する。
 - **opus**：段階の最初の push のあと、下書き（draft）の PR を作る。
   ```bash
   gh pr create --repo 411mob/fastsh --base main --draft --title "Stage N: <内容>" --body "<タスク一覧>"
@@ -107,7 +122,7 @@ neon  …… Antigravity（Neon）            最上位の司令役：計画、�
 3. 1ターンの中で、互いに関係のないコマンドを別々に実行していた回数（まとめられた可能性がある回数）
 4. 背景で動いた処理が終わらず、確認や強制終了をした回数
 
-luna が `bench/count_logs.py` を書いて実行し、結果を `bench/log_counts.md` にまとめます。スクリプトは件数を集計するだけで、会話の中身は出力しません。
+opus が集計ルールを決め、luna が `bench/count_logs.py` を書いて実行します。数え方のルールや限界の説明（`bench/log_counts.md` の本文）は opus が書きます。スクリプトは件数を集計するだけで、会話の中身は出力しません。
 
 ### 1-b. 標準ツールのままで測る（比較の基準を作る）
 `bench/tasks.md` に、決まった課題を3つ用意します。
@@ -115,7 +130,7 @@ luna が `bench/count_logs.py` を書いて実行し、結果を `bench/log_coun
 - **課題B（検索とログ集計）**：複数の関数名の検索と、数万行のログの集計
 - **課題C（Web 参照）**：Rust 公式ドキュメント3〜5ページを読んで質問に答える
 
-luna が `bench/run.sh` を書き、各 AI ツールを非対話モード（人が操作しないで最後まで動かすモード）で実行して記録します。
+課題と採点基準は opus が決め、luna が `bench/run.sh` を書いて、各 AI ツールを非対話モード（人が操作しないで最後まで動かすモード）で実行して記録します。
 - `claude -p ... --output-format json`
 - `codex exec --json`
 - `agy --print ... --output-format json`
@@ -140,7 +155,7 @@ luna が `bench/run.sh` を書き、各 AI ツールを非対話モード（人�
 
 ### 1サイクルの流れ
 1. neon が opus にフェーズを頼む
-2. opus がタスクに分け、luna に1件ずつ渡す。luna が実装したら opus が確認する
+2. opus が設計してタスクに分け、細かい指示を付けて luna に渡す（重ならないものは並列で）。luna が実装したら opus が確認し、ブランチをまとめる
 3. フェーズの実装が終わったら、opus が neon に完了を報告する（コミット範囲とテスト結果を付ける）
 4. neon が sol にレビューを頼み、sol が指摘を neon に報告する
 5. neon が指摘ごとに採用 / 却下 / 保留を決め、採用した分を opus に渡す。opus が luna に直させる
@@ -166,8 +181,8 @@ luna が `bench/run.sh` を書き、各 AI ツールを非対話モード（人�
 ---
 
 ## 段階5：仕上げと再測定
-1. luna が `lite/README.md` に、3つの AI ツールへの登録手順を書く。測定用の登録は、リポジトリ内の設定（`.mcp.json` など）か、実行時の指定だけで行い、ユーザー全体の設定は変更しない。
-2. luna が `bench/run.sh` を「fastsh-lite あり」で実行し直し、`bench/results.md` に段階1との比較表を書く。
+1. opus が `lite/README.md` に、3つの AI ツールへの登録手順を書く。測定用の登録は、リポジトリ内の設定（`.mcp.json` など）か、実行時の指定だけで行い、ユーザー全体の設定は変更しない。
+2. luna が `bench/run.sh` を「fastsh-lite あり」で実行し直す（1つずつ順番に）。opus が `bench/results.md` に段階1との比較と解釈を書く。
 3. sol が、fastsh-lite 全体（段階1以降のすべての変更）のレビューと、比較結果の検証をする。
 4. neon が、最終報告（`.orchestra/final-report.md`）を書いて終わる。内容は、使い続けるかどうかの判断材料と、`autonomy.md` の集計（自走度）です。
 
@@ -230,7 +245,7 @@ Orca の連絡は一度読むと消えるので、`.orchestra/` に残します�
 体制:
 - opus: worker-start --agent claude --model claude-opus-5-5 --worktree new-child --name mac-lite --keep-open。opus はこの worktree の中で、段階ごとのブランチ lite/stage-N を切り替えながら、自分の worker として luna を動かす。
 - sol: worker-start --agent codex --model gpt-6.2-sol --worktree current。レビューや検証のたびに新しいタスクとして起動する。
-- luna には直接指示しない。必ず opus を通す。
+- neon は luna に直接指示しない。luna は opus か sol が起動する（手足に徹させる。範囲は ORCA_WORKFLOW.md の「luna の仕事の範囲」）。
 
 進め方:
 1. run-create で Run を作り、ORCA_WORKFLOW.md の段階1〜5を .orchestra/plan.md に書く。ここで止まり、私に見せる。
@@ -250,44 +265,47 @@ Orca の連絡は一度読むと消えるので、`.orchestra/` に残します�
 
 ## ② opus（Claude Code / Opus 5.5）への依頼の冒頭に付ける文（neon が書く）
 ```
-あなたは実装リーダー「opus」です。neon の worker で、同時に luna の coordinator でもあります。worktree mac-lite で、段階ごとのブランチ lite/stage-N を使って作業します。仕様は LITE_SPEC.md、手順は ORCA_WORKFLOW.md です。最初に `orca skills get orchestration --full` を実行すること。
+あなたは実装リーダー「opus」（neon の右腕）です。neon の worker で、同時に luna（手足）の coordinator でもあります。worktree mac-lite で、段階ごとのブランチ lite/stage-N を使って作業します。仕様は LITE_SPEC.md、手順は ORCA_WORKFLOW.md です。最初に `orca skills get orchestration --full` を実行すること。
 
 今回の依頼: 段階 <N>（<内容>）
 
 やること:
 1. 初回だけ、run-create で自分用の子 Run を作る（luna からの連絡はここに届く）。段階の始めに、git fetch origin && git switch -c lite/stage-<N> origin/main でブランチを作る。
-2. 段階を、差分が数百行に収まる大きさのタスクに分け、.orchestra/phase-N/tasks.md に書く。
-3. タスクを1件ずつ task-create し、worker-start --agent codex --model gpt-6-luna --worktree current で luna を起動する。2件目以降は send --to dispatch:<id> で同じ luna に頼んでよい。luna は同時に1つだけ動かす。
+2. 段階を設計し、差分が数百行に収まる大きさのタスクに分けて .orchestra/phase-N/tasks.md に書く。設計、判断基準、文書（*.md の本文）、結果の解釈はあなたが書く。luna への指示は、ファイル名、関数の形、入出力の例、完了条件のコマンドまで書き、luna が判断しなくて済む細かさにする。
+3. タスクを task-create し、worker-start --agent codex --model gpt-6-luna で luna を起動する。触るファイルが重ならないタスクは、luna を最大3つまで並列に動かしてよい。並列にする場合は --worktree new-child で各 luna に lite/stage-N-T00X ブランチを持たせ、終わったらあなたが lite/stage-N にマージして push する（マージはコードを書く作業ではない）。1つだけのときは --worktree current でよい。時間を測る測定は並列にせず、1つずつ順番に実行させる。
 4. luna の報告を受けたら、自分で git diff とテストの結果を確認する（報告をそのまま信じない）。段階の最初の push のあと、gh pr create --repo 411mob/fastsh --base main --draft で PR を作り、以降はタスクが進むたびに PR 本文のタスク一覧を更新する。
 5. 段階のタスクがすべて終わったら、neon に worker_done で報告する。本文には次を書く：
    - PR の URL とコミット範囲
    - cargo build / test / clippy の結果
    - 段階1と段階5では測定結果のファイルのパス
    - 残っている懸念
-6. neon から採用済みの指摘が届いたら、修正タスクにして luna に直させる。指摘に同意できない場合は、直さずに理由を添えて neon に返してよい。
+6. neon から採用済みの指摘が届いたら、修正の指示を書いて luna に直させる。指摘に同意できない場合は、直さずに理由を添えて neon に返してよい。
 
 禁止事項: 自分でコードを書かない。luna の許可確認は、次の操作に限り理由を付けて承認してよい：git push（lite/stage-* ブランチへ、origin = 411mob/fastsh のみ）、gh pr create / edit / comment / ready / merge（411mob/fastsh のみ）、orca orchestration コマンド、cargo / git の読み取り系コマンド。それ以外は承認せず neon に上げる。main への直接 push、force push、upstream への push や PR、PR のマージ（neon の役目）、実際の設定ファイルの書き換え、ユーザー全体の設定への MCP 登録をしない。
 ```
 
 ## ③ luna（Codex / gpt-6-luna）へのタスクの冒頭に毎回付ける文（opus が書く）
 ```
-あなたは実装役「luna」です（opus の worker）。このタスクだけを実装します。仕様は LITE_SPEC.md、手順は ORCA_WORKFLOW.md です。
+あなたは「luna」（手足）です。仕事は、指示どおりにコードを書くことと、コマンドを実行することだけです。仕様は LITE_SPEC.md、手順は ORCA_WORKFLOW.md です。
 
 ルール:
-- タスクの「触ってよいファイル」以外は変更しない。必要だと思ったら、実装せずに orca orchestration ask で opus に聞く。
+- 設計や方針を自分で決めない。結果の解釈や結論、説明文書（*.md の本文）は書かない。指示に書かれていないことで判断が必要になったら、手を止めて orca orchestration ask で依頼主（opus か sol）に聞く。
+- タスクの「触ってよいファイル」以外は変更しない。
+- 結果は、出た数字やログをそのまま報告する（自分で要約して結論を付けない）。
 - 終わったら cargo build --locked、cargo test --locked、cargo clippy --all-targets -- -D warnings を実行する（段階1のスクリプト作成では、スクリプトを実際に動かした結果を付ける）。
-- タスクごとに、今のブランチ（lite/stage-N）にコミットし、git push -u origin HEAD まで行う。main への push と force push はしない。
+- opus の指示どおりのブランチ（lite/stage-N か lite/stage-N-T00X）にコミットし、git push -u origin HEAD まで行う。main への push と force push はしない。sol から頼まれた作業では、コミットも push もしない（使い捨てのコードは一時ディレクトリに置く）。
 - 会話ログを数えるスクリプトは、件数だけを出力する。会話の中身やファイルパスの一覧は出力しない。
 - 実際のホームディレクトリの設定ファイルは変更しない。
-- worker_done で opus に報告する。本文には、コミットのハッシュ、変更したファイル、要点、コマンドの結果（失敗ならエラーの抜粋）、気になった点を書く。作業を終えたなら、テストが落ちていても --outcome succeeded にし、落ちたことを本文に書く。
+- worker_done で依頼主（opus か sol）に報告する。本文には、コミットのハッシュ、変更したファイル、要点、コマンドの結果（失敗ならエラーの抜粋）、気になった点を書く。作業を終えたなら、テストが落ちていても --outcome succeeded にし、落ちたことを本文に書く。
 ```
 
 ## ④ sol（Codex / gpt-6.2-sol）への依頼の冒頭に付ける文（neon が書く）
 ```
-あなたはレビュー役「sol」です（neon の worker）。今回の対象: <コミット範囲、または段階1・段階5の測定結果>。仕様は LITE_SPEC.md、手順は ORCA_WORKFLOW.md です。
+あなたはレビュー役「sol」（neon の左腕）です（neon の worker）。今回の対象: <コミット範囲、または段階1・段階5の測定結果>。仕様は LITE_SPEC.md、手順は ORCA_WORKFLOW.md です。
 
 ルール:
-- コードやファイルは変更しない。行うのは確認、ビルド、テストの実行だけ。
+- リポジトリのコードやファイルは変更しない。行うのは確認、ビルド、テストの実行だけ。
+- テストや再現、長いビルドの実行は、luna（手足）に任せてよい。worker-start --agent codex --model gpt-6-luna --worktree current で起動し、実行するコマンドと見たい出力を具体的に指示する。最大3つまで並列でよい。luna にはコミットも push もさせない。結果の判断と指摘はあなたが書く。
 - コードのレビューでは、主に次を見る:
   1. 正しさ：要約や部分取得の行番号のずれ、出力上限を守っているか、タイムアウト時にプロセスグループごと止まるか
   2. 安全性：SSRF ガード、サイズ上限、--root の外のファイルを読めないこと、テレメトリや余計な外部通信がないこと
