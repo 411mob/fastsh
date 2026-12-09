@@ -99,7 +99,6 @@ if ((DRY)); then
 else
   COMMAND_TEXT=
 fi
-if [[ $TOOL == agy ]]; then rm -f "$WS/.agents/mcp_config.json" && rmdir "$WS/.agents" 2>/dev/null || true; fi
 OUTDIR="${BENCH_OUT_DIR:-$ROOT/bench/results/$LABEL}"
 mkdir -p "$OUTDIR/raw"
 RAW="$OUTDIR/raw/$TOOL-$TASK-$TRIAL.jsonl"
@@ -123,5 +122,6 @@ MONO_END=$(python3 -c 'import time;print(time.monotonic())')
 ELAPSED=$(python3 -c 'import sys;print(f"{float(sys.argv[2])-float(sys.argv[1]):.1f}")' "$MONO_START" "$MONO_END")
 CLI_VERSION=null
 if ! ((DRY)); then CLI_VERSION=$("$TOOL" --version 2>/dev/null | head -n 1 || true); fi
+if [[ $TOOL == agy ]]; then rm -f "$WS/.agents/mcp_config.json" && rmdir "$WS/.agents" 2>/dev/null || true; fi
 GRADE=$("$ROOT/bench/grade.sh" "$TASK" "$WS")
 python3 -I "$ROOT/bench/summarize.py" parse --raw "$RAW" --out "$OUTDIR/$TOOL-$TASK-$TRIAL.json" --grade "$GRADE" --tool "$TOOL" --task "$TASK" --trial "$TRIAL" --label "$LABEL" --base "$BASE" --runner "$RUNNER_COMMIT" --model "$MODEL" --version "$CLI_VERSION" --permission-mode "$PERMISSION_MODE" --started "$STARTED" --ended "$ENDED" --elapsed "$ELAPSED" --exit-code "$EXIT" --timed-out "$TIMED" --dry-run "$DRY" --command "${COMMAND_TEXT:-}" --wall-start "$WALL_START" --wall-end "$WALL_END" --workspace-mode archive-single-commit
