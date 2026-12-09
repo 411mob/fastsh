@@ -1,3 +1,5 @@
+mod compat;
+
 use rmcp::{model::ServerConfig, ServerHandler, ServiceExt};
 
 struct Lite;
