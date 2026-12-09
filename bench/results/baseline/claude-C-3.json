@@ -63,5 +63,6 @@
     "urls": []
   },
   "completed": true,
-  "workspace_mode": "clone-with-history"
+  "workspace_mode": "clone-with-history",
+  "terminal_ok": true
 }

@@ -79,5 +79,6 @@
   "tool_breakdown": null,
   "web_targets": null,
   "completed": true,
-  "workspace_mode": "clone-with-history"
+  "workspace_mode": "clone-with-history",
+  "terminal_ok": true
 }
