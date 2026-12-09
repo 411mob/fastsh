@@ -13,6 +13,8 @@ grep-matcher = "0.1"
 grep-regex = "0.1"
 htmd = "0.7"
 memchr = "2.8"
+# openat/O_NOFOLLOW for TOCTOU-safe digest reads (R005 S-1); also used for stage 4 process groups
+libc = "0.2"
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "http2", "gzip", "brotli", "deflate", "json", "query", "stream", "system-proxy"] }
 
 rmcp = { version = "3.12", default-features = false, features = ["base64", "macros", "schemars", "server", "transport-io"] }

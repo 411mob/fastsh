@@ -1,6 +1,97 @@
-use std::{fs, path::PathBuf};
+use std::{
+    ffi::CString,
+    fs::{self, File},
+    io::Read,
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::ffi::OsStrExt,
+    },
+    path::{Component, Path, PathBuf},
+};
 
 const DIGEST_MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
+
+fn open_digest_file(root: &Path, path: &Path) -> std::io::Result<File> {
+    let canonical_root = fs::canonicalize(root)?;
+    let relative = path
+        .strip_prefix(&canonical_root)
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::PermissionDenied))?;
+    let parts: Vec<_> = relative
+        .components()
+        .map(|component| match component {
+            Component::Normal(name) => Ok(name),
+            _ => Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+        })
+        .collect::<std::io::Result<_>>()?;
+    let (last, parents) = parts
+        .split_last()
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    let root_name = CString::new(canonical_root.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    // SAFETY: the path is NUL terminated and open returns a newly owned descriptor.
+    let root_fd = unsafe {
+        libc::open(
+            root_name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if root_fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: root_fd was returned by open and is uniquely owned here.
+    let mut current = unsafe { OwnedFd::from_raw_fd(root_fd) };
+    for name in parents {
+        let name = CString::new(name.as_bytes())
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+        // SAFETY: current is open and name is NUL terminated.
+        let fd = unsafe {
+            libc::openat(
+                current.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: fd was returned by openat and is uniquely owned here.
+        current = unsafe { OwnedFd::from_raw_fd(fd) };
+    }
+    let last = CString::new(last.as_bytes())
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    // SAFETY: current is open and last is NUL terminated.
+    let fd = unsafe {
+        libc::openat(
+            current.as_raw_fd(),
+            last.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: fd was returned by openat and is uniquely owned here.
+    Ok(unsafe { File::from(OwnedFd::from_raw_fd(fd)) })
+}
+
+fn read_digest_file(mut file: File) -> Result<Vec<u8>, String> {
+    if !file
+        .metadata()
+        .map(|metadata| metadata.is_file())
+        .unwrap_or(false)
+    {
+        return Err("invalid file".into());
+    }
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take(DIGEST_MAX_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    if bytes.len() as u64 > DIGEST_MAX_FILE_BYTES {
+        return Err("file exceeds 8 MiB limit".into());
+    }
+    Ok(bytes)
+}
 
 use rmcp::{
     handler::server::wrapper::Parameters,
@@ -102,16 +193,13 @@ impl super::Lite {
             Ok(p) => p,
             Err(e) => return Ok(user_error(e)),
         };
-        let m = match fs::metadata(&p) {
-            Ok(m) => m,
+        let file = match open_digest_file(&self.root, &p) {
+            Ok(file) => file,
             Err(e) => return Ok(user_error(e.to_string())),
         };
-        if !m.is_file() || m.len() > DIGEST_MAX_FILE_BYTES {
-            return Ok(user_error("invalid file"));
-        }
-        let bytes = match fs::read(p) {
+        let bytes = match read_digest_file(file) {
             Ok(bytes) => bytes,
-            Err(e) => return Ok(user_error(e.to_string())),
+            Err(error) => return Ok(user_error(error)),
         };
         let text = String::from_utf8_lossy(&bytes).into_owned();
         let lines = match a.lines.as_deref().map(parse_lines).transpose() {
@@ -157,5 +245,17 @@ mod tests {
     fn lines() {
         assert_eq!(super::parse_lines("12-40").unwrap(), (12, 40));
         assert!(super::parse_lines("0-2").is_err());
+    }
+
+    #[test]
+    fn digest_rejects_file_over_8_mib() {
+        let path = std::env::temp_dir().join(format!("fastsh_digest_{}.bin", std::process::id()));
+        std::fs::write(&path, vec![0; super::DIGEST_MAX_FILE_BYTES as usize + 1]).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        assert_eq!(
+            super::read_digest_file(file).unwrap_err(),
+            "file exceeds 8 MiB limit"
+        );
+        let _ = std::fs::remove_file(path);
     }
 }

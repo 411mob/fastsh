@@ -313,6 +313,7 @@ dependencies = [
  "grep-matcher",
  "grep-regex",
  "htmd",
+ "libc",
  "memchr",
  "reqwest",
  "rmcp",
