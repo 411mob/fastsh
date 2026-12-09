@@ -28,6 +28,7 @@ pub struct RunOutput {
     pub source_ref: Option<SourceRef>,
     pub stdout_spill: Option<StreamSpill>,
     pub stderr_spill: Option<StreamSpill>,
+    pub capture_error: Option<String>,
 }
 #[derive(Debug)]
 pub struct StreamSpill {

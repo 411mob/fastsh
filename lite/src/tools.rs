@@ -249,7 +249,8 @@ impl super::Lite {
         let budget = a
             .max_output_bytes
             .unwrap_or(output::DEFAULT_BATCH_MAX_OUTPUT_BYTES)
-            .min(configured);
+            .min(configured)
+            .min(output::DEFAULT_BATCH_MAX_OUTPUT_BYTES);
         let minimum = 256usize.max(std::env::temp_dir().to_string_lossy().len() + 192);
         if budget < minimum {
             return Ok(user_error("invalid batch output budget"));

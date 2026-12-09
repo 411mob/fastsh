@@ -6,7 +6,7 @@ use std::{
     os::unix::process::CommandExt,
     process::{Command, Stdio},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     thread,
@@ -17,6 +17,7 @@ const MEMORY_LIMIT: usize = 512 * 1024;
 const PREVIEW_EDGE: usize = 64 * 1024;
 const OMIT: &str = "\n… output omitted …\n";
 static BATCH_SEMAPHORE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+static STREAM_SPILL_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn run_one(cmd: &str, dir_fd: RawFd, timeout: Duration) -> RunOutput {
     let start = Instant::now();
@@ -40,7 +41,7 @@ pub(crate) fn run_one(cmd: &str, dir_fd: RawFd, timeout: Duration) -> RunOutput 
     let mut child = match c.spawn() {
         Ok(child) => child,
         Err(e) => {
-            return output(
+            let mut result = output(
                 String::new(),
                 e.to_string(),
                 127,
@@ -48,7 +49,9 @@ pub(crate) fn run_one(cmd: &str, dir_fd: RawFd, timeout: Duration) -> RunOutput 
                 false,
                 None,
                 None,
-            )
+            );
+            result.capture_error = None;
+            return result;
         }
     };
     let out = child.stdout.take().unwrap();
@@ -112,20 +115,24 @@ pub(crate) fn run_one(cmd: &str, dir_fd: RawFd, timeout: Duration) -> RunOutput 
     let stdout = stdout
         .join()
         .unwrap_or_else(|_| Err("stdout reader panicked".into()));
-    let (stdout, stdout_spill) = match stdout {
-        Ok(c) => c.finish(),
-        Err(e) => (e, None),
+    let (stdout, stdout_spill, mut capture_error) = match stdout {
+        Ok(c) => c.finish("stdout"),
+        Err(e) => (e.clone(), None, Some(format!("stdout capture failed: {e}"))),
     };
-    let (stderr, stderr_spill) = match stderr {
+    let stderr = match stderr {
         Ok(mut c) => {
             if timeout_flag.load(Ordering::Acquire) {
                 c.consume(format!("[timed out after {}ms]\n", timeout.as_millis()).as_bytes());
             }
-            c.finish()
+            c.finish("stderr")
         }
-        Err(e) => (e, None),
+        Err(e) => (e.clone(), None, Some(format!("stderr capture failed: {e}"))),
     };
-    output(
+    let (stderr, stderr_spill, stderr_error) = stderr;
+    if capture_error.is_none() {
+        capture_error = stderr_error;
+    }
+    let mut result = output(
         stdout,
         stderr,
         if timed_out {
@@ -137,7 +144,9 @@ pub(crate) fn run_one(cmd: &str, dir_fd: RawFd, timeout: Duration) -> RunOutput 
         timed_out,
         stdout_spill,
         stderr_spill,
-    )
+    );
+    result.capture_error = capture_error;
+    result
 }
 struct Capture {
     head: Vec<u8>,
@@ -166,43 +175,61 @@ impl Capture {
         self.total_bytes += bytes.len() as u64;
         self.newline_count += bytes.iter().filter(|&&b| b == b'\n').count() as u64;
         self.last = bytes.last().copied().or(self.last);
+        if self.error.is_some() {
+            self.extend_tail(bytes);
+            return;
+        }
         if let Some(file) = self.file.as_mut() {
-            if let Err(e) = file.write_all(bytes) {
-                self.error
-                    .get_or_insert_with(|| format!("stream spill write failed: {e}"));
-            }
-            self.tail.extend_from_slice(bytes);
-            if self.tail.len() > PREVIEW_EDGE {
-                self.tail.drain(..self.tail.len() - PREVIEW_EDGE);
+            let write_result = file.write_all(bytes);
+            self.extend_tail(bytes);
+            if let Err(e) = write_result {
+                self.fail(format!("stream spill write failed: {e}"));
             }
         } else {
             self.head.extend_from_slice(bytes);
             if self.head.len() > MEMORY_LIMIT {
-                let initial = std::mem::take(&mut self.head);
-                self.head.truncate(PREVIEW_EDGE);
-                self.tail
-                    .extend_from_slice(&initial[initial.len() - PREVIEW_EDGE..]);
-                match create_spill(&initial) {
+                match create_spill(&self.head) {
                     Ok((f, s)) => {
+                        self.tail
+                            .extend_from_slice(&self.head[self.head.len() - PREVIEW_EDGE..]);
+                        self.head.truncate(PREVIEW_EDGE);
                         self.file = Some(f);
                         self.spill = Some(s);
                     }
                     Err(e) => {
-                        self.error = Some(format!("stream spill create failed: {e}"));
-                        self.tail.clear();
+                        self.fail(format!("stream spill create failed: {e}"));
                     }
                 }
             }
         }
     }
-    fn finish(mut self) -> (String, Option<StreamSpill>) {
+    fn extend_tail(&mut self, bytes: &[u8]) {
+        self.tail.extend_from_slice(bytes);
+        if self.tail.len() > PREVIEW_EDGE {
+            self.tail.drain(..self.tail.len() - PREVIEW_EDGE);
+        }
+    }
+    fn fail(&mut self, error: String) {
+        self.error.get_or_insert(error);
+        self.file.take();
+        self.spill.take();
+        if self.tail.len() > PREVIEW_EDGE {
+            self.tail.drain(..self.tail.len() - PREVIEW_EDGE);
+        }
+    }
+    fn finish(mut self, stream: &str) -> (String, Option<StreamSpill>, Option<String>) {
+        if let Some(file) = self.file.as_mut() {
+            if let Err(e) = file.flush() {
+                self.fail(format!("stream spill flush failed: {e}"));
+            }
+        }
         let spill = self.spill.as_mut();
         if let Some(s) = spill {
             s.total_bytes = self.total_bytes;
             s.newline_count = self.newline_count;
             s.ends_in_newline = self.last == Some(b'\n');
         }
-        let bytes = if self.file.is_some() {
+        let bytes = if self.total_bytes > self.head.len() as u64 {
             let mut p = self.head;
             p.extend_from_slice(OMIT.as_bytes());
             p.extend_from_slice(&self.tail);
@@ -211,10 +238,14 @@ impl Capture {
             self.head
         };
         let mut preview = String::from_utf8_lossy(&bytes).into_owned();
-        if let Some(e) = self.error {
+        if let Some(e) = &self.error {
             preview.push_str(&format!("\n[{e}]"));
         }
-        (preview, self.spill)
+        (
+            preview,
+            self.spill,
+            self.error.map(|e| format!("{stream}: {e}")),
+        )
     }
 }
 fn capture<R: Read>(mut r: R) -> Result<Capture, String> {
@@ -226,16 +257,9 @@ fn capture<R: Read>(mut r: R) -> Result<Capture, String> {
             Ok(n) => capture.consume(&buf[..n]),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => {
-                capture.error = Some(format!("stream read failed: {e}"));
+                capture.fail(format!("stream read failed: {e}"));
                 break;
             }
-        }
-    }
-    if let Some(file) = capture.file.as_mut() {
-        if let Err(e) = file.flush() {
-            capture
-                .error
-                .get_or_insert_with(|| format!("stream spill flush failed: {e}"));
         }
     }
     Ok(capture)
@@ -243,11 +267,8 @@ fn capture<R: Read>(mut r: R) -> Result<Capture, String> {
 fn create_spill(initial: &[u8]) -> io::Result<(File, StreamSpill)> {
     use std::os::unix::fs::OpenOptionsExt;
     for _ in 0..32 {
-        let path = std::env::temp_dir().join(format!(
-            "fastsh-stream-{}-{}",
-            std::process::id(),
-            Instant::now().elapsed().as_nanos()
-        ));
+        let seq = STREAM_SPILL_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("fastsh-stream-{}-{seq}", std::process::id()));
         match OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -255,7 +276,11 @@ fn create_spill(initial: &[u8]) -> io::Result<(File, StreamSpill)> {
             .open(&path)
         {
             Ok(mut f) => {
-                f.write_all(initial)?;
+                if let Err(e) = f.write_all(initial) {
+                    drop(f);
+                    let _ = std::fs::remove_file(&path);
+                    return Err(e);
+                }
                 return Ok((
                     f,
                     StreamSpill {
@@ -299,6 +324,7 @@ fn output(
         source_ref: None,
         stdout_spill,
         stderr_spill,
+        capture_error: None,
     }
 }
 pub(crate) async fn run_all(cmds: &[String], dir_fd: OwnedFd, timeout: Duration) -> BatchOutput {
@@ -421,6 +447,88 @@ mod tests {
             result.stdout.trim(),
             dir.canonicalize().unwrap().to_str().unwrap()
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn six_parallel_jobs_spill_both_streams_without_collisions() {
+        use std::sync::Barrier;
+        let dir = temp_dir();
+        let fd = File::open(&dir).unwrap();
+        let barrier = Arc::new(Barrier::new(6));
+        let mut workers = Vec::new();
+        for i in 0..6 {
+            let barrier = barrier.clone();
+            let fd = fd.try_clone().unwrap();
+            workers.push(thread::spawn(move || {
+                let start_out = format!("OUT_FIRST_{i}"); let end_out = format!("OUT_LAST_{i}");
+                let start_err = format!("ERR_FIRST_{i}"); let end_err = format!("ERR_LAST_{i}");
+                let cmd = format!("(printf '{start_out}'; yes x | head -c 1048576; printf '{end_out}') & (printf '{start_err}'; yes y | head -c 1048576; printf '{end_err}') >&2; wait");
+                barrier.wait();
+                let r = run_one(&cmd, fd.as_raw_fd(), Duration::from_secs(15));
+                assert_eq!(r.exit_code, 0, "job {i}: {}", r.stderr);
+                assert!(r.capture_error.is_none(), "{:?}", r.capture_error);
+                (i, r)
+            }));
+        }
+        let results: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+        let batch = BatchOutput {
+            results: results.into_iter().map(|(_, r)| Ok(r)).collect(),
+            total_elapsed_ms: 0,
+        };
+        let known_paths: Vec<_> = batch
+            .results
+            .iter()
+            .flat_map(|r| {
+                let run = r.as_ref().unwrap();
+                [
+                    run.stdout_spill.as_ref().unwrap().path().to_path_buf(),
+                    run.stderr_spill.as_ref().unwrap().path().to_path_buf(),
+                ]
+            })
+            .collect();
+        let jobs: Vec<_> = (0..6)
+            .map(|i| crate::compat::shell::BatchJob {
+                id: None,
+                cmd: format!("job{i}"),
+            })
+            .collect();
+        let formatted = crate::output::format_budgeted_batch(&batch, &jobs, 8_800, false);
+        let saved = formatted
+            .split_once("full batch saved to: ")
+            .expect("saved batch footer")
+            .1
+            .split(']')
+            .next()
+            .unwrap();
+        let saved = std::path::PathBuf::from(saved.trim());
+        assert!(saved.exists());
+        assert_eq!(known_paths.len(), 12);
+        assert!(known_paths.iter().all(|p| p.exists()));
+        let distinct: std::collections::HashSet<_> = known_paths.iter().collect();
+        assert_eq!(distinct.len(), 12);
+        for result in &batch.results {
+            let run = result.as_ref().unwrap();
+            assert!(run.stdout_spill.as_ref().unwrap().total_bytes > MEMORY_LIMIT as u64);
+            assert!(run.stderr_spill.as_ref().unwrap().total_bytes > MEMORY_LIMIT as u64);
+        }
+        let text = std::fs::read_to_string(&saved).unwrap();
+        assert!(!text.contains("stream spill create failed"));
+        for i in 0..6 {
+            for marker in [
+                format!("OUT_FIRST_{i}"),
+                format!("OUT_LAST_{i}"),
+                format!("ERR_FIRST_{i}"),
+                format!("ERR_LAST_{i}"),
+            ] {
+                assert_eq!(text.matches(&marker).count(), 1, "{marker}");
+            }
+        }
+        std::fs::remove_file(&saved).unwrap();
+        drop(batch);
+        for path in &known_paths {
+            assert!(!path.exists(), "{}", path.display());
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 }

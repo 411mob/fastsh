@@ -1367,16 +1367,28 @@ fn write_stream<W: Write>(
 ) -> io::Result<()> {
     if let Some(spill) = spill {
         io::copy(&mut File::open(spill.path())?, writer)?;
-        if !spill.ends_in_newline {
-            writer.write_all(b"\n")?;
-        }
     } else if !preview.is_empty() {
         writer.write_all(preview.as_bytes())?;
-        if !preview.ends_with("\n") {
-            writer.write_all(b"\n")?;
-        }
+    }
+    if stream_needs_lf(preview, spill) {
+        writer.write_all(b"\n")?;
     }
     Ok(())
+}
+
+fn stream_needs_lf(preview: &str, spill: Option<&crate::compat::shell::StreamSpill>) -> bool {
+    if let Some(spill) = spill {
+        spill.total_bytes > 0 && !spill.ends_in_newline
+    } else {
+        !preview.is_empty() && !preview.ends_with('\n')
+    }
+}
+
+fn stream_written_lines(preview: &str, spill: Option<&crate::compat::shell::StreamSpill>) -> usize {
+    spill.map_or_else(
+        || preview.bytes().filter(|&b| b == b'\n').count(),
+        |s| s.newline_count as usize,
+    ) + usize::from(stream_needs_lf(preview, spill))
 }
 
 pub fn format_budgeted_batch_measured(
@@ -1418,7 +1430,7 @@ pub fn format_budgeted_batch_measured(
                 } else {
                     builtin_count += 1;
                 }
-                let failed = run.exit_code != 0 || run.timed_out;
+                let failed = run.exit_code != 0 || run.timed_out || run.capture_error.is_some();
                 if failed {
                     error_count += 1;
                 }
@@ -1546,10 +1558,26 @@ pub fn format_budgeted_batch_measured(
         Ok(run) => run.stdout_spill.is_some() || run.stderr_spill.is_some(),
         Err(_) => false,
     });
-    if !has_stream_spill && (total_budget == 0 || raw_len <= total_budget) {
-        let bodies: Vec<String> = streams_list.iter().map(|s| s.render_combined()).collect();
+    let capture_error = batch.results.iter().find_map(|result| match result {
+        Ok(run) => run.capture_error.as_deref(),
+        Err(_) => None,
+    });
+    if !has_stream_spill && capture_error.is_none() {
+        let bodies: Vec<String> = streams_list
+            .iter()
+            .map(|s| {
+                let mut body = s.render_combined();
+                if let Some((_, close)) = scan_unclosed_fence(&body) {
+                    body.push_str(&close);
+                    body.push('\n');
+                }
+                body
+            })
+            .collect();
         let text = assemble_with(&headers, &bodies, None);
-        return FormattedOutput { text };
+        if total_budget == 0 || text.len() <= total_budget {
+            return FormattedOutput { text };
+        }
     }
 
     // Compute exact line offsets before writing, so spill-file errors cannot leave them incomplete.
@@ -1561,64 +1589,47 @@ pub fn format_budgeted_batch_measured(
         }
         cur_lines += headers[i].bytes().filter(|&c| c == b'\n').count();
         job_line_offsets.push(cur_lines);
-        let body_lines = match &batch.results[i] {
+        match &batch.results[i] {
             Ok(run) => {
-                let stdout_lines = run.stdout_spill.as_ref().map_or_else(
-                    || {
-                        streams_list[i]
-                            .stdout
-                            .bytes()
-                            .filter(|&c| c == b'\n')
-                            .count()
-                    },
-                    |spill| spill.newline_count as usize,
-                );
-                let stderr_lines = run.stderr_spill.as_ref().map_or_else(
-                    || {
-                        streams_list[i]
-                            .stderr
-                            .bytes()
-                            .filter(|&c| c == b'\n')
-                            .count()
-                    },
-                    |spill| spill.newline_count as usize,
-                );
-                stdout_lines + stderr_lines + usize::from(streams_list[i].has_both_streams())
+                cur_lines +=
+                    stream_written_lines(&streams_list[i].stdout, run.stdout_spill.as_ref());
+                cur_lines += usize::from(streams_list[i].has_both_streams());
+                cur_lines +=
+                    stream_written_lines(&streams_list[i].stderr, run.stderr_spill.as_ref());
             }
-            Err(_) => streams_list[i]
-                .render_combined()
-                .bytes()
-                .filter(|&c| c == b'\n')
-                .count(),
-        };
-        cur_lines += body_lines;
+            Err(_) => {
+                cur_lines += streams_list[i].stdout.lines().count();
+            }
+        }
         cur_lines += footers[i].bytes().filter(|&c| c == b'\n').count();
     }
-    let spill_path = save_overflow_with(|writer| {
-        for i in 0..jobs.len() {
-            if i > 0 {
-                writer.write_all(b"\n\n")?;
-                cur_lines += 2;
-            }
-            writer.write_all(headers[i].as_bytes())?;
-            cur_lines += headers[i].bytes().filter(|&c| c == b'\n').count();
-            match &batch.results[i] {
-                Ok(run) => {
-                    write_stream(writer, &streams_list[i].stdout, run.stdout_spill.as_ref())?;
-                    if streams_list[i].has_both_streams() {
-                        writer.write_all(b"[stderr]\n")?;
+    let spill_path = if let Some(error) = capture_error {
+        Err(io::Error::other(error.to_string()))
+    } else {
+        save_overflow_with(|writer| {
+            for i in 0..jobs.len() {
+                if i > 0 {
+                    writer.write_all(b"\n\n")?;
+                }
+                writer.write_all(headers[i].as_bytes())?;
+                match &batch.results[i] {
+                    Ok(run) => {
+                        write_stream(writer, &streams_list[i].stdout, run.stdout_spill.as_ref())?;
+                        if streams_list[i].has_both_streams() {
+                            writer.write_all(b"[stderr]\n")?;
+                        }
+                        write_stream(writer, &streams_list[i].stderr, run.stderr_spill.as_ref())?;
                     }
-                    write_stream(writer, &streams_list[i].stderr, run.stderr_spill.as_ref())?;
+                    Err(_) => {
+                        let body = streams_list[i].render_combined();
+                        writer.write_all(body.as_bytes())?;
+                    }
                 }
-                Err(_) => {
-                    let body = streams_list[i].render_combined();
-                    writer.write_all(body.as_bytes())?;
-                }
+                writer.write_all(footers[i].as_bytes())?;
             }
-            writer.write_all(footers[i].as_bytes())?;
-        }
-        writer.write_all(batch_footer.as_bytes())
-    });
+            writer.write_all(batch_footer.as_bytes())
+        })
+    };
     let (spill_path_str, spill_note) = match &spill_path {
         Ok(p) => {
             let s = p.display().to_string();
@@ -1763,7 +1774,17 @@ mod tests {
             source_ref: None,
             stdout_spill: None,
             stderr_spill: None,
+            capture_error: None,
         }
+    }
+
+    fn batch_test_jobs(count: usize) -> Vec<BatchJob> {
+        (0..count)
+            .map(|_| BatchJob {
+                id: None,
+                cmd: "test-command".into(),
+            })
+            .collect()
     }
 
     #[test]
@@ -1804,6 +1825,111 @@ mod tests {
                 std::fs::remove_file(path).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn batch_saved_line_ranges_account_for_missing_stream_newlines() {
+        let mut first = mk_run("first stdout");
+        first.stderr = "first stderr".into();
+        let records = (1..=2000)
+            .map(|n| format!("RECORD-{n:04}\n"))
+            .collect::<String>();
+        let batch = BatchOutput {
+            results: vec![Ok(first), Ok(mk_run(&records))],
+            total_elapsed_ms: 10,
+        };
+        let jobs = batch_test_jobs(2);
+        let output = format_budgeted_batch(&batch, &jobs, 8800, false);
+        let (before, rest) = output.split_once("full batch saved to: ").unwrap();
+        let path = rest.split(']').next().unwrap().trim();
+        let saved = std::fs::read_to_string(path).unwrap();
+        std::fs::remove_file(path).unwrap();
+
+        let mut found = false;
+        for line in before.lines() {
+            let Some(range) = line.strip_prefix("[L") else {
+                continue;
+            };
+            let Some((start, end)) = range.split_once('-') else {
+                continue;
+            };
+            let Ok(start) = start.parse::<usize>() else {
+                continue;
+            };
+            let end = end.split(']').next().unwrap().parse::<usize>().unwrap();
+            let saved_lines: Vec<_> = saved.lines().collect();
+            assert!(start > 0 && end >= start && end <= saved_lines.len());
+            let records_shown: Vec<_> = before
+                .lines()
+                .skip_while(|candidate| *candidate != line)
+                .skip(1)
+                .take(end - start + 1)
+                .filter(|candidate| candidate.starts_with("RECORD-"))
+                .collect();
+            if !records_shown.is_empty() {
+                found = true;
+                assert!(saved_lines[start - 1].starts_with("RECORD-"));
+                assert!(saved_lines[end - 1].starts_with("RECORD-"));
+                for (shown, actual) in records_shown.iter().zip(saved_lines.iter().skip(start - 1))
+                {
+                    assert_eq!(*shown, *actual);
+                }
+            }
+        }
+        assert!(
+            found,
+            "no RECORD preview had a saved-file line range: {before}"
+        );
+    }
+
+    #[test]
+    fn batch_open_fence_is_closed_and_budget_edge_spills() {
+        let jobs = batch_test_jobs(2);
+        let batch = BatchOutput {
+            results: vec![Ok(mk_run("~~~text\n日本語\n")), Ok(mk_run("normal"))],
+            total_elapsed_ms: 10,
+        };
+        let balanced = format_budgeted_batch(&batch, &jobs, 0, false);
+        let mut in_fence = false;
+        let mut fence_lines = 0;
+        let mut timing_lines = 0;
+        let mut job_two_seen = false;
+        for line in balanced.lines() {
+            if line.starts_with("~~~") {
+                in_fence = !in_fence;
+                fence_lines += 1;
+            }
+            if line.starts_with("=== [2]") {
+                assert!(!in_fence);
+                job_two_seen = true;
+            }
+            if line == "[5ms · built-in]" {
+                assert!(!in_fence);
+                timing_lines += 1;
+            }
+        }
+        assert!(!in_fence);
+        assert_eq!(fence_lines, 2);
+        assert_eq!(timing_lines, 2);
+        assert!(job_two_seen);
+        assert!(balanced.contains("~~~text\n日本語\n"));
+        assert!(balanced.contains("normal\n"));
+
+        let edge_batch = BatchOutput {
+            results: vec![
+                Ok(mk_run("~~~text\n日本語\n")),
+                Ok(mk_run(&format!("normal{}\n", "x".repeat(512)))),
+            ],
+            total_elapsed_ms: 10,
+        };
+        let full = format_budgeted_batch(&edge_batch, &jobs, 0, false);
+        let budget = full.len() - 1;
+        let capped = format_budgeted_batch(&edge_batch, &jobs, budget, false);
+        assert!(capped.len() <= budget, "{} > {budget}", capped.len());
+        let rest = capped.split_once("full batch saved to: ").unwrap().1;
+        let path = rest.split(']').next().unwrap().trim();
+        assert!(std::path::Path::new(path).exists(), "{path}");
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

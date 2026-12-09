@@ -315,9 +315,9 @@ fn fetch_strips_ansi_before_output_budget_and_preserves_payload() {
     let root = temp();
     let out = root.join("tmp");
     fs::create_dir_all(&out).unwrap();
-    let payload = "x".repeat(5991);
+    let payload = "x".repeat(6000);
     let body = format!("\x1b[31m{payload}\x1b[0m");
-    assert_eq!(body.len(), 6000);
+    assert_eq!(body.len(), 6009);
     let (url, server) = serve_markdown(body);
     let result = call_with_root_env(
         "fetch",
@@ -332,7 +332,7 @@ fn fetch_strips_ansi_before_output_budget_and_preserves_payload() {
     assert_ne!(result["isError"], true, "{result}");
     let text = result["content"][0]["text"].as_str().unwrap();
     assert!(!text.contains('\x1b'));
-    assert!(text.contains(&payload), "payload was truncated");
+    assert_eq!(text, payload);
     assert_eq!(fs::read_dir(&out).unwrap().count(), 0);
     fs::remove_dir_all(root).unwrap();
 }
@@ -361,6 +361,28 @@ fn batch_zero_output_budget_spills_large_output() {
         .unwrap()
         .trim();
     assert!(Path::new(path).exists(), "{path}");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn batch_stream_spill_failure_preserves_diagnostics() {
+    let root = temp();
+    let missing_tmp = root.join("missing-tmp");
+    let result = call_with_root_env(
+        "run_batch",
+        json!({"cmds":["printf 'FIRST_MARKER\\n'; head -c 600000 /dev/zero | tr '\\000' x; printf '\\nTAIL_MARKER\\n'"]}),
+        &root,
+        &[
+            ("FASTSH_MAX_OUTPUT_BYTES", "8800"),
+            ("TMPDIR", missing_tmp.to_str().unwrap()),
+        ],
+    );
+    assert_ne!(result["isError"], true, "{result}");
+    let text = result["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("FIRST_MARKER"), "{text}");
+    assert!(text.contains("stream spill create failed"), "{text}");
+    assert!(text.contains("failed to save batch:"), "{text}");
+    assert!(!text.contains("full batch saved to:"), "{text}");
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -619,6 +641,72 @@ fn run_batch_caps_and_spills_utf8_output() {
         .exists(),
         "{spill}"
     );
+}
+
+#[test]
+fn run_batch_hard_caps_output_at_8800() {
+    let root = temp();
+    let out = root.join("tmp");
+    fs::create_dir_all(&out).unwrap();
+    let result = call_with_root_env(
+        "run_batch",
+        json!({"cmds":["printf '%041984d' 0"],"max_output_bytes":20000}),
+        &root,
+        &[
+            ("FASTSH_MAX_OUTPUT_BYTES", "20000"),
+            ("TMPDIR", out.to_str().unwrap()),
+        ],
+    );
+    assert!(!err(result.clone()), "{result}");
+    let text = result["content"][0]["text"].as_str().unwrap();
+    assert!(text.len() <= 8800, "{} bytes", text.len());
+    assert!(text.contains("8800B"), "{text}");
+    assert!(text.contains("full batch saved to:"), "{text}");
+    let spill = text
+        .split("full batch saved to: ")
+        .nth(1)
+        .unwrap()
+        .split(']')
+        .next()
+        .unwrap()
+        .trim();
+    assert!(Path::new(spill).exists(), "{spill}");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn run_batch_closes_open_fence_before_next_job() {
+    let root = temp();
+    let result = call_with_root(
+        "run_batch",
+        json!({"cmds":["printf '```md\\n日本語\\n'","printf 'normal output\\n'"]}),
+        &root,
+    );
+    assert!(!err(result.clone()), "{result}");
+    let text = result["content"][0]["text"].as_str().unwrap();
+    let mut in_fence = false;
+    let mut fence_lines = 0;
+    let mut footers = 0;
+    let mut saw_second_heading = false;
+    for line in text.lines() {
+        if line.starts_with("```") {
+            in_fence = !in_fence;
+            fence_lines += 1;
+        }
+        if line.starts_with("=== [2]") {
+            assert!(!in_fence, "job 2 heading is inside a fence: {text}");
+            saw_second_heading = true;
+        }
+        if line.contains("· external]") {
+            assert!(!in_fence, "timing footer is inside a fence: {text}");
+            footers += 1;
+        }
+    }
+    assert!(!in_fence, "unclosed fence: {text}");
+    assert_eq!(fence_lines, 2, "{text}");
+    assert_eq!(footers, 2, "{text}");
+    assert!(saw_second_heading, "{text}");
+    assert!(text.contains("normal output"), "{text}");
 }
 
 #[test]
