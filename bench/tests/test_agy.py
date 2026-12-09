@@ -35,7 +35,8 @@ class AgyTests(unittest.TestCase):
         (rawdir/'agy-A-1.jsonl').write_text(raw_text)
         result=results/'agy-A-1.json'; result.write_text(json.dumps(initial or {'tool':'agy','task':'A','exit_code':0,'timed_out':False,'grade':{'pass':True}}))
         subprocess.run(['python3','-I',str(ROOT/'bench/summarize.py'),'reparse','baseline','--raw-dir',str(rawdir),'--results-dir',str(results)],check=True)
-        return td,json.loads(result.read_text())
+        output=result.read_text(); parsed=json.loads(output,parse_constant=lambda value: (_ for _ in ()).throw(ValueError(value)))
+        return td,parsed
     def run_events(self, toolsteps, extra=None):
         es=[{'event':'init','init':{'model':'reported-model'}}]
         es += [{'event':'step_update','step_update':s} for s in toolsteps]
@@ -119,10 +120,9 @@ class AgyTests(unittest.TestCase):
             td,o=self.parse(ev) if mode=='parse' else self.reparse(raw); self.addCleanup(td.cleanup); self.assertTrue(o['terminal_ok']); self.assertTrue(o['completed']); self.assertIn('malformed agy tool_info',o['parse_warnings']); self.assertIn('malformed mcp_tool_call tool',o['parse_warnings'])
     def test_r015_nonfinite_usage_is_not_serialized(self):
         raw='{"event":"result","result":{"status":"SUCCESS","usage":{"input_tokens":1e999}}}'
-        for mode in ('parse','reparse'):
-            if mode=='parse': td,o=self.parse(raw)
-            else: td,o=self.reparse(raw)
-            self.addCleanup(td.cleanup); encoded=json.dumps(o,allow_nan=False); self.assertNotIn('Infinity',encoded); self.assertIsNone(o['tokens']['input']); self.assertIsNone(o['tokens']['input_total']); self.assertIn('invalid agy usage field',o['parse_warnings'])
+        td,o=self.parse(raw); self.addCleanup(td.cleanup); encoded=json.dumps(o,allow_nan=False); self.assertNotIn('Infinity',encoded); self.assertIsNone(o['tokens']['input']); self.assertIsNone(o['tokens']['input_total']); self.assertIn('invalid agy usage field',o['parse_warnings'])
+        measured={'input':23,'output':11,'cache_read':5,'cache_write':None,'input_total':28}
+        td,o=self.reparse(raw,{'tool':'agy','task':'A','exit_code':0,'timed_out':False,'grade':{'pass':True},'tokens':measured}); self.addCleanup(td.cleanup); self.assertEqual(o['tokens'],measured); self.assertNotIn('Infinity',json.dumps(o,allow_nan=False))
     def test_malformed_tool_names_and_models_are_redacted(self):
         steps=[{'step_type':'tool','step_index':1,'state':'DONE','tool_name':'/'+'Users/SECRET-PATH/x'}, {'step_type':'tool','step_index':2,'state':'DONE','tool_name':123}]
         events=self.run_events(steps,[{'event':'result','result':{'status':'SUCCESS'}}]); raw=''.join(json.dumps(e)+'\n' for e in events)

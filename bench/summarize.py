@@ -442,10 +442,6 @@ def main():
                 obj=json.loads(path.read_text()); events,result=raw_events(raw)
                 ok=terminal_ok(obj.get("tool"),events,result)
                 fields=extract_fields(events,result,obj.get("tool"),obj.get("task"))
-                if obj.get("tool")=="agy":
-                    usage_tokens,usage_warnings=agy_usage(result)
-                    obj["tokens"]=usage_tokens
-                    fields["malformed_warnings"].extend(w for w in usage_warnings if w not in fields["malformed_warnings"])
                 for warning in fields.pop("malformed_warnings",[]):
                     if not isinstance(obj.get("parse_warnings"),list): obj["parse_warnings"]=[]
                     if warning not in obj["parse_warnings"]: obj["parse_warnings"].append(warning)
