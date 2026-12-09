@@ -1,0 +1,250 @@
+# fastsh-lite：作る前の測定から実装まで（Orca 版）
+
+仕様は [LITE_SPEC.md](LITE_SPEC.md) を見てください。
+
+## 体制
+```
+neon  …… Antigravity（Neon）            最上位の司令役：計画、判断、人への報告
+ ├─ opus …… Claude Code（Opus 5.5）      実装リーダー：タスク分け、luna の管理と確認
+ │   └─ luna …… Codex（gpt-6-luna）      実装：コード、スクリプト、コミット
+ └─ sol  …… Codex（gpt-6.2-sol）         レビューと測定結果の検証（読むだけ）
+```
+
+## 全体の流れ
+| 段階 | 内容 | 主に動く役 | 人が止めて判断するところ |
+| --- | --- | --- | --- |
+| **0. 準備** | インストール、fork、Orca の設定 | 人 | ― |
+| **1. 作る前の確認** | 過去の作業ログを数える ＋ 標準ツールのままで測る | neon → opus → luna、sol が検証 | **作るかどうか決める** |
+| **2. 土台** | `lite/` クレートを作り、要約の仕組みを fastsh から切り出す | opus → luna、sol がレビュー | フェーズ完了の報告 |
+| **3. fetch / digest** | Web 要約とローカルファイル要約の MCP ツール | 同上 | 同上 |
+| **4. run_batch** | 並列実行の MCP ツール | 同上 | 同上 |
+| **5. 仕上げと再測定** | 登録手順、同じ課題で測り直し、全体レビュー | 全員 | **使い続けるか決める** |
+
+---
+
+## 段階0：準備（人がやること）
+
+1. **CLI を3つ用意する**
+   - `agy`（Antigravity CLI）：`curl -fsSL https://antigravity.google/cli/install.sh | bash` でインストールし、一度 `agy` を起動してログインする
+   - `claude`（Claude Code）と `codex`：どちらもログイン済みにする
+   - Orca の **Settings → Agents** で **Refresh** を押し、3つとも「installed」になっていることを確認する
+2. **モデル名を確認する**：`agy models` で Neon が選べるか確かめる。Claude Code と Codex でも、使うモデル名（`claude-opus-5-5`、`gpt-6-luna`、`gpt-6.2-sol`）を確かめる。違っていたら、以下の名前を読み替える。
+3. **Rust を入れる**（未導入の場合）：https://rustup.rs の手順でインストールする
+4. **リポジトリを用意する**：GitHub で fastsh を fork して clone し、直下に次の3つを置いてコミットする
+   - `LITE_SPEC.md`
+   - `ORCA_WORKFLOW.md`（このファイル）
+   - `orca.yaml`
+5. **記録用フォルダを作る**：
+   ```bash
+   mkdir -p .orchestra && echo ".orchestra/" >> .git/info/exclude
+   ```
+6. **Orca の設定**
+   - Orca でリポジトリを開く
+   - **Settings → Experimental** でオーケストレーションを有効にする
+   - 「Let coordinators approve worker permission prompts」は**オフのまま**にする
+7. **neon を起動する**：リポジトリのメインの作業フォルダで Antigravity のタブを開き、モデルを Neon にして「① neon へのプロンプト」を貼る
+
+---
+
+## 段階1：作る前の確認（ここで作るかどうかを決める）
+
+### 1-a. 過去の作業ログを数える
+各 AI ツールが手元に残している会話ログから、**件数だけ**を数えます。中身は外に出しません。
+- Claude Code：`~/.claude/projects/` 以下の `.jsonl`
+- Codex：`~/.codex/sessions/` 以下
+- Antigravity：ログの場所は確認できていません。neon が自分で分かる範囲で答えます。
+
+数える項目（直近30日分）：
+1. Web ページを取得した回数と、1回あたりの大きさ
+2. 出力が大きすぎてファイルに書き出され、読み直した回数
+3. 1ターンの中で、互いに関係のないコマンドを別々に実行していた回数（まとめられた可能性がある回数）
+4. 背景で動いた処理が終わらず、確認や強制終了をした回数
+
+luna が `bench/count_logs.py` を書いて実行し、結果を `bench/log_counts.md` にまとめます。スクリプトは件数を集計するだけで、会話の中身は出力しません。
+
+### 1-b. 標準ツールのままで測る（比較の基準を作る）
+`bench/tasks.md` に、決まった課題を3つ用意します。
+- **課題A（普段の小修正）**：fastsh の小さなバグ1つの原因を調べて直す（同じコミットから始める）
+- **課題B（検索とログ集計）**：複数の関数名の検索と、数万行のログの集計
+- **課題C（Web 参照）**：Rust 公式ドキュメント3〜5ページを読んで質問に答える
+
+luna が `bench/run.sh` を書き、各 AI ツールを非対話モード（人が操作しないで最後まで動かすモード）で実行して記録します。
+- `claude -p ... --output-format json`
+- `codex exec --json`
+- `agy --print ... --output-format json`
+
+**回数**：各課題 × 各ツール × 3回
+
+**記録する項目**：かかった時間、ターン数、入力・出力・キャッシュのトークン数、正解かどうか。結果は `bench/baseline.md` にまとめます。
+
+**注意**：これだけで 3課題 × 3ツール × 3回 = 27回分の利用枠を使います。段階5でもう一度同じだけ使います。枠が心配なら、ツールを、実際に fastsh-lite を使う予定のものに絞ってください。
+
+### 1-c. sol が検証し、neon がまとめる
+- sol は、測り方の公平さ（同じコミット、同じプロンプト、新しいセッション）と、数字の読み違いがないかを確認します。
+- neon は、作るかどうかの判断材料を `.orchestra/go-no-go.md` に3〜5行でまとめ、**止まって人に判断を求めます**。
+
+**判断の目安**（あくまで例です）
+- 課題C で、Web 参照のトークンや時間が大きな割合を占めている → 作る価値あり
+- 1-a で、Web 取得や出力の読み直しが月に数回しかない → 作らない
+
+---
+
+## 段階2〜4：実装
+
+### 1サイクルの流れ
+1. neon が opus にフェーズを頼む
+2. opus がタスクに分け、luna に1件ずつ渡す。luna が実装したら opus が確認する
+3. フェーズの実装が終わったら、opus が neon に完了を報告する（コミット範囲とテスト結果を付ける）
+4. neon が sol にレビューを頼み、sol が指摘を neon に報告する
+5. neon が指摘ごとに採用 / 却下 / 保留を決め、採用した分を opus に渡す。opus が luna に直させる
+6. 重要な指摘が0件になったら、neon が人に報告して止まる
+
+同じ指摘で「修正 → 再レビュー」が3回続いたら、neon は止まって人に相談します。
+
+### 各フェーズの中身
+- **段階2「土台」**
+  - `lite/Cargo.toml` を作り、MCP サーバーとして起動するだけの状態にする
+  - `digest.rs` / `output.rs` / `web.rs` を移し、fastsh 内部への参照を最小限の関数に置き換える
+  - 元のテストのうち、要約の部分が通るようにする
+- **段階3「fetch / digest」**
+  - 2つの MCP ツールを作る
+  - キャッシュの保存先を Mac の場所にする
+  - SSRF ガードとサイズ上限のテストを Mac で通す
+- **段階4「run_batch」**
+  - zsh で並列に実行する
+  - 出力の上限を守り、超えた分はファイルに書き出す
+  - タイムアウトしたらプロセスグループごと停止する
+  - 子プロセスが残る場合のテストも書く
+
+---
+
+## 段階5：仕上げと再測定
+1. luna が `lite/README.md` に、3つの AI ツールへの登録手順を書く。**実際の登録は人が行います。**
+2. 人が登録したら、luna が `bench/run.sh` を「fastsh-lite あり」で実行し直し、`bench/results.md` に段階1との比較表を書く。
+3. sol が、移植全体（`main...mac-lite`）のレビューと、比較結果の検証をする。
+4. neon が、使い続けるかどうかの判断材料をまとめ、人に報告して終わる。
+
+---
+
+## Orca のコマンド（stablyai/orca の docs で確認済み）
+| 用途 | コマンド |
+| --- | --- |
+| Run（プロジェクト単位のまとまり）を作る | `orca orchestration run-create --objective "..."` |
+| タスクを作る | `orca orchestration task-create --spec "..." --task-title "..."` |
+| worker を起動する | `orca orchestration worker-start --task <id> --agent <claude\|codex> --model <モデルID> --worktree <new-child\|current>` |
+| 終わった worker に続きを頼む | `orca orchestration send --to dispatch:<id> --subject ... --body ...` |
+| 司令役に質問する | `orca orchestration ask --question ... --options ...` |
+| 完了を報告する | `orca orchestration send --type worker_done --task-id <id> --dispatch-id <id> --outcome succeeded --body "..."` |
+| 届いた連絡を読む | `orca orchestration check --run <runId>` |
+| worker の出力を見る | `orca orchestration worker-read --dispatch <id> --limit 50` |
+
+- worker を起動したら、司令役はターンを終えて待ちます。Orca が報告のたびに起こしてくれます。
+- `worker_done` の `failed` は「作業できなかった」ときだけ使います。テストで問題が見つかっても、作業を終えたなら `succeeded` にして、問題は本文に書きます。
+- コマンドの細かい使い方は Orca のバージョンで変わるので、各エージェントは最初に `orca skills get orchestration --full` を実行します。
+
+## 記録の残し方
+Orca の連絡は一度読むと消えるので、`.orchestra/` に残します。`orca.yaml` の設定で、このフォルダはすべての worktree から同じものとして見えます。
+```
+.orchestra/plan.md                 neon：段階ごとの計画と状態
+.orchestra/go-no-go.md             neon：作るかどうかの判断材料
+.orchestra/phase-N/tasks.md        opus：タスク一覧
+.orchestra/reviews/R00N-sol.md     neon：sol の指摘をそのまま保存したもの
+.orchestra/decisions/R00N-neon.md  neon：指摘ごとの採用 / 却下 / 保留と理由
+```
+
+**タスクの書式**（opus → luna）
+```markdown
+# T00N: <タイトル>
+- 段階: <1〜5>
+- 目的: <1〜2行>
+- 触ってよいファイル: <パスの一覧>
+- 完了条件: <ビルド・テスト・挙動の条件>
+- 関連する指摘: <S-番号があれば>
+```
+
+**レビュー指摘の書式**（sol → neon）
+```markdown
+## S-<番号> [重大度: 重要 / 軽微 / 既存バグ]
+- 場所: <ファイル:行>
+- 問題: <どんな入力や状況で、何が起きるか>
+- 根拠: <コードやテスト結果>
+- 提案: <修正の方向性。コードは書かない>
+```
+
+---
+
+## ① neon（Antigravity / Neon、最上位の coordinator）へのプロンプト
+```
+あなたは Orca 上の最上位 coordinator で、役割名は「neon」です。fastsh から Mac で効く機能だけを取り出した小さな MCP サーバー「fastsh-lite」を作るかどうかを確かめ、作ると決まったら作り切るまで指揮します。仕様は LITE_SPEC.md、手順は ORCA_WORKFLOW.md です。両方を必ず読んでください。
+最初に `orca skills get orchestration --full` を実行して、手元の Orca に合ったコマンドの使い方を確認すること。
+
+体制:
+- opus: worker-start --agent claude --model claude-opus-5-5 --worktree new-child --name mac-lite --keep-open。opus はこの worktree（ブランチ mac-lite）の中で、自分の worker として luna を動かす。
+- sol: worker-start --agent codex --model gpt-6.2-sol --worktree current。レビューや検証のたびに新しいタスクとして起動する。
+- luna には直接指示しない。必ず opus を通す。
+
+進め方:
+1. run-create で Run を作り、ORCA_WORKFLOW.md の段階1〜5を .orchestra/plan.md に書く。ここで止まり、私に見せる。
+2. 私の OK が出たら、段階1（作る前の確認）を opus に頼む。結果が出たら sol に検証させ、.orchestra/go-no-go.md にまとめて、止まって私の判断を待つ。
+3. 私が「作る」と言ったら、段階2〜5を順に進める。各段階の終わりに sol のレビューを通し、私に3〜5行で報告して止まる。
+4. sol の指摘は .orchestra/reviews/ にそのまま保存する。1件ずつ採用 / 却下 / 保留を決め、理由を .orchestra/decisions/ に書く。採用した分だけを opus に渡す。
+5. 同じ指摘で修正と再レビューが3回続いたら、止まって私に相談する。
+
+禁止事項:
+- あなた自身はコードを書かない。
+- worker の許可確認（permission prompt）を承認しない。止まっている場合は私に知らせる。
+- 私の確認なしに、次のことをしない（worker にもさせない）：git push、PR 作成、main へのマージ、~/.claude.json などの実際の設定ファイルの書き換え、MCP の登録。
+```
+
+## ② opus（Claude Code / Opus 5.5）への依頼の冒頭に付ける文（neon が書く）
+```
+あなたは実装リーダー「opus」です。neon の worker で、同時に luna の coordinator でもあります。worktree mac-lite（ブランチ mac-lite）で作業します。仕様は LITE_SPEC.md、手順は ORCA_WORKFLOW.md です。最初に `orca skills get orchestration --full` を実行すること。
+
+今回の依頼: 段階 <N>（<内容>）
+
+やること:
+1. 初回だけ、run-create で自分用の子 Run を作る（luna からの連絡はここに届く）。
+2. 段階を、差分が数百行に収まる大きさのタスクに分け、.orchestra/phase-N/tasks.md に書く。
+3. タスクを1件ずつ task-create し、worker-start --agent codex --model gpt-6-luna --worktree current で luna を起動する。2件目以降は send --to dispatch:<id> で同じ luna に頼んでよい。luna は同時に1つだけ動かす。
+4. luna の報告を受けたら、自分で git diff とテストの結果を確認する（報告をそのまま信じない）。
+5. 段階のタスクがすべて終わったら、neon に worker_done で報告する。本文には次を書く：
+   - コミット範囲
+   - cargo build / test / clippy の結果
+   - 段階1と段階5では測定結果のファイルのパス
+   - 残っている懸念
+6. neon から採用済みの指摘が届いたら、修正タスクにして luna に直させる。指摘に同意できない場合は、直さずに理由を添えて neon に返してよい。
+
+禁止事項: 自分でコードを書かない。luna の許可確認を承認しない。push、PR、マージ、実際の設定ファイルの書き換え、MCP の登録をしない。
+```
+
+## ③ luna（Codex / gpt-6-luna）へのタスクの冒頭に毎回付ける文（opus が書く）
+```
+あなたは実装役「luna」です（opus の worker）。このタスクだけを実装します。仕様は LITE_SPEC.md、手順は ORCA_WORKFLOW.md です。
+
+ルール:
+- タスクの「触ってよいファイル」以外は変更しない。必要だと思ったら、実装せずに orca orchestration ask で opus に聞く。
+- 終わったら cargo build --locked、cargo test --locked、cargo clippy --all-targets -- -D warnings を実行する（段階1のスクリプト作成では、スクリプトを実際に動かした結果を付ける）。
+- タスクごとにブランチ mac-lite にコミットする。push はしない。
+- 会話ログを数えるスクリプトは、件数だけを出力する。会話の中身やファイルパスの一覧は出力しない。
+- 実際のホームディレクトリの設定ファイルは変更しない。
+- worker_done で opus に報告する。本文には、コミットのハッシュ、変更したファイル、要点、コマンドの結果（失敗ならエラーの抜粋）、気になった点を書く。作業を終えたなら、テストが落ちていても --outcome succeeded にし、落ちたことを本文に書く。
+```
+
+## ④ sol（Codex / gpt-6.2-sol）への依頼の冒頭に付ける文（neon が書く）
+```
+あなたはレビュー役「sol」です（neon の worker）。今回の対象: <コミット範囲、または段階1・段階5の測定結果>。仕様は LITE_SPEC.md、手順は ORCA_WORKFLOW.md です。
+
+ルール:
+- コードやファイルは変更しない。行うのは確認、ビルド、テストの実行だけ。
+- コードのレビューでは、主に次を見る:
+  1. 正しさ：要約や部分取得の行番号のずれ、出力上限を守っているか、タイムアウト時にプロセスグループごと止まるか
+  2. 安全性：SSRF ガード、サイズ上限、--root の外のファイルを読めないこと、テレメトリや余計な外部通信がないこと
+  3. 仕様（LITE_SPEC.md）との食い違い
+- 測定のレビューでは、主に次を見る：
+  - 条件がそろっているか（同じコミット、同じプロンプト、新しいセッション、同じ回数）
+  - 平均と中央値の取り違えがないか
+  - 正解できなかった回が混ざっていないか
+  - 結論が数字から言える範囲を超えていないか
+- 推測だけの指摘は書かない。「どんな状況で何が起きるか」を具体的に書けるものだけ報告する。
+- レビュー指摘の書式で、重大度の高い順に worker_done の本文として neon に報告する。指摘がなければ「指摘なし」と書く。
+```

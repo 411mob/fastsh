@@ -1,0 +1,17 @@
+# fastsh リポジトリの直下に置く。Orca が新しい worktree を作るときの準備を決めるファイル。
+# エージェントの役割やモデルはここではなく、orca orchestration worker-start のオプションで決まる。
+scripts:
+  setup: |
+    . "$HOME/.cargo/env" 2>/dev/null || true
+    rustup show active-toolchain || true
+    cargo fetch --locked || cargo fetch
+setupAgentStartupPolicy: wait-for-setup
+defaultTabs:
+  - title: Agent
+  - title: Git status
+    command: git status --short
+worktree:
+  sharedDirectories:
+    # 計画やレビューの記録をすべての worktree で共有する。
+    # メインの作業フォルダに .orchestra が存在し、git の管理対象外になっている必要がある。
+    - .orchestra
