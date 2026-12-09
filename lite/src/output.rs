@@ -722,7 +722,20 @@ fn scan_unclosed_fence(s: &str) -> Option<(usize, String)> {
     let mut ft = digest::FenceTracker::default();
     let mut open_byte_start: Option<usize> = None;
     let mut offset = 0usize;
-    for seg in s.split_inclusive(['\n', '\r']) {
+    let mut start = 0usize;
+    while start < s.len() {
+        let rest = &s[start..];
+        let end = rest
+            .char_indices()
+            .find_map(|(i, c)| matches!(c, '\n' | '\r').then_some(i + c.len_utf8()))
+            .unwrap_or(rest.len());
+        let mut end = end;
+        if rest.as_bytes().get(end.wrapping_sub(1)) == Some(&b'\r')
+            && rest.as_bytes().get(end) == Some(&b'\n')
+        {
+            end += 1;
+        }
+        let seg = &rest[..end];
         let line = seg.trim_end_matches(['\n', '\r']);
         let was_active = ft.closing_fence().is_some();
         ft.feed_line(line);
@@ -733,6 +746,7 @@ fn scan_unclosed_fence(s: &str) -> Option<(usize, String)> {
             open_byte_start = None;
         }
         offset += seg.len();
+        start += seg.len();
     }
     ft.closing_fence()
         .map(|close| (open_byte_start.unwrap_or(0), close))
@@ -1930,6 +1944,27 @@ mod tests {
         let path = rest.split(']').next().unwrap().trim();
         assert!(std::path::Path::new(path).exists(), "{path}");
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn batch_lone_cr_fence_closes_before_next_job_header() {
+        let jobs = batch_test_jobs(2);
+        let first = "intro\r~~~text\r日本語\r";
+        assert!(scan_unclosed_fence(first).is_some());
+        assert!(scan_unclosed_fence("a\r\n```\r\nb\r\n```\r\n").is_none());
+        let batch = BatchOutput {
+            results: vec![Ok(mk_run(first)), Ok(mk_run("NORMAL"))],
+            total_elapsed_ms: 10,
+        };
+        let rendered = format_budgeted_batch(&batch, &jobs, 0, false);
+        let job_two = rendered.find("=== [2]").unwrap();
+        let closing = rendered[..job_two].rfind("~~~").unwrap();
+        assert!(rendered[..job_two].contains("~~~text"));
+        assert!(closing > rendered.find("~~~text").unwrap());
+        assert!(!rendered[closing..job_two].contains("=== [1]"));
+        let second_job_and_footer = &rendered[job_two..];
+        assert!(second_job_and_footer.starts_with("=== [2]"));
+        assert_eq!(scan_unclosed_fence(second_job_and_footer), None);
     }
 
     #[test]

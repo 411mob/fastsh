@@ -224,7 +224,7 @@ pub fn structural_digest_if_needed(
     }
     let mut s = digest::smart_digest(&sanitized, target, Some("md"), 0, &JumpHint::None);
     if max_chars > 0 {
-        s = apply_max_chars(output::strip_ansi(&s), max_chars);
+        s = apply_max_chars(s, max_chars);
     }
     Some(s)
 }
@@ -2504,7 +2504,7 @@ fn format_fetched_body_checked(
                 return Ok(summary);
             }
         }
-        Ok(apply_max_chars(md, opts.max_chars))
+        Ok(apply_max_chars(output::strip_ansi(&md), opts.max_chars))
     } else {
         Ok(md)
     }
@@ -2759,6 +2759,35 @@ mod tests {
         let sec = extract_section_md(md, "Real Section").unwrap();
         assert!(sec.0.contains("Body line"));
         assert!(extract_section_md(md, "FakeHeading").is_none());
+    }
+
+    #[test]
+    fn max_chars_strips_ansi_before_applying_character_limit() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let previous = std::env::var_os("FASTSH_MAX_OUTPUT_BYTES");
+        std::env::set_var("FASTSH_MAX_OUTPUT_BYTES", "6000");
+        let body = format!("\x1b[31m{}\x1b[0m", "a".repeat(6000));
+        let opts = FetchOptions {
+            url: "https://example.test".into(),
+            raw: true,
+            fresh: false,
+            keep_links: false,
+            max_chars: 6000,
+            lines: None,
+            find: None,
+            section: None,
+            query: None,
+            timeout_ms: None,
+            out_file: None,
+        };
+        let result = format_fetched_body(body, &opts);
+        if let Some(value) = previous {
+            std::env::set_var("FASTSH_MAX_OUTPUT_BYTES", value);
+        } else {
+            std::env::remove_var("FASTSH_MAX_OUTPUT_BYTES");
+        }
+        assert!(!result.contains("truncated"));
+        assert_eq!(result, "a".repeat(6000));
     }
 
     #[test]
