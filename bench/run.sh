@@ -24,7 +24,7 @@ if [[ $TOOL == agy && ${BENCH_AGY_ALLOW_GLOBAL_MCP:-0} != 1 ]]; then
   if ! python3 -I -c 'import json,os,sys; p=sys.argv[1]; ok=not os.path.exists(p) or os.path.getsize(p)==0
 if not ok:
  try:
-  d=json.load(open(p)); ok="mcpServers" not in d or d["mcpServers"]=={}
+  d=json.load(open(p)); ok=isinstance(d,dict) and ("mcpServers" not in d or d["mcpServers"]=={})
  except Exception: ok=False
 sys.exit(0 if ok else 1)' "$GLOBAL_MCP_CONFIG"; then
     echo "agy: global MCP config is not empty; set BENCH_AGY_ALLOW_GLOBAL_MCP=1 to override" >&2
@@ -89,8 +89,9 @@ if [[ $LABEL == lite ]]; then
   else
     AGY_NEW_DIR=0 AGY_NEW_CFG=0
     [[ -d $WS/.agents ]] || AGY_NEW_DIR=1
-    [[ -e $WS/.agents/mcp_config.json ]] || AGY_NEW_CFG=1
-    if (( ! AGY_NEW_CFG )); then cp "$WS/.agents/mcp_config.json" "$TMPROOT/orig-mcp-config.json"; fi
+    C="$WS/.agents/mcp_config.json"
+    [[ -e $C || -L $C ]] || AGY_NEW_CFG=1
+    if (( ! AGY_NEW_CFG )); then mv "$C" "$TMPROOT/orig-mcp-config.json"; fi
     mkdir -p "$WS/.agents"
     python3 -I -c 'import json,sys; json.dump({"mcpServers":{"fastsh-lite":{"command":sys.argv[1],"args":["--root",sys.argv[2]],"env":{"FASTSH_LITE_CACHE_DIR":sys.argv[3]}}}},open(sys.argv[4],"w"))' "$BIN" "$WS" "$TMPROOT/web-cache" "$WS/.agents/mcp_config.json"
     if ((AGY_NEW_CFG)); then printf '/.agents/mcp_config.json\n' >> "$WS/.git/info/exclude"; fi
@@ -137,8 +138,8 @@ WALL_END=$(python3 -c 'import time;print(time.time())')
 MONO_END=$(python3 -c 'import time;print(time.monotonic())')
 ELAPSED=$(python3 -c 'import sys;print(f"{float(sys.argv[2])-float(sys.argv[1]):.1f}")' "$MONO_START" "$MONO_END")
 if [[ $TOOL == agy && $LABEL == lite ]]; then
-  if [[ -f $TMPROOT/orig-mcp-config.json ]]; then cp "$TMPROOT/orig-mcp-config.json" "$WS/.agents/mcp_config.json"
-  else rm -f "$WS/.agents/mcp_config.json"; if ((AGY_NEW_DIR)); then rmdir "$WS/.agents" 2>/dev/null || true; fi
+  if [[ -e $TMPROOT/orig-mcp-config.json || -L $TMPROOT/orig-mcp-config.json ]]; then rm -f "$C" && mv "$TMPROOT/orig-mcp-config.json" "$C"
+  else rm -f "$C"; if ((AGY_NEW_DIR)); then rmdir "$WS/.agents" 2>/dev/null || true; fi
   fi
 fi
 CLI_VERSION=null

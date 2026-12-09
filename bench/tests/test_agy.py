@@ -16,7 +16,7 @@ class AgyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             home=pathlib.Path(t); cfg=home/'.gemini/config/mcp_config.json'; cfg.parent.mkdir(parents=True)
             args=['--tool','agy','--task','A','--trial','1','--label','baseline','--dry-run']
-            for content,expected in [('not-json',5),('{"mcpServers":{"global":{"command":"x"}}}',5),('',0),('{"mcpServers":{}}',0),('{"mcpServers":{"global":{}}}',0)]:
+            for content,expected in [('not-json',5),('[]',5),('"other"',5),('1',5),('null',5),('{"mcpServers":{"global":{"command":"x"}}}',5),('',0),('{"mcpServers":{}}',0),('{"mcpServers":{"global":{}}}',0)]:
                 cfg.write_text(content); env={'BENCH_AGY_ALLOW_GLOBAL_MCP':'1'} if expected==0 and content.startswith('{"mcpServers":{"global"') else {}
                 r=self.run_runner(ROOT,args,home,env); self.assertEqual(r.returncode,expected,r.stderr)
             cfg.write_text('{"mcpServers":{"global":{}}}'); r=self.run_runner(ROOT,args,home); self.assertEqual(r.returncode,5); self.assertIn('global MCP config is not empty',r.stderr)
@@ -92,6 +92,21 @@ class AgyTests(unittest.TestCase):
             p=self.run_runner(ROOT,['--tool','agy','--task','A','--trial','1','--label','lite','--keep'],home,env)
             self.assertEqual(p.returncode,0,p.stderr); ws=pathlib.Path(p.stderr.split('kept workspace: ',1)[1].strip()); self.addCleanup(shutil.rmtree,ws.parent,ignore_errors=True)
             self.assertFalse((ws/'.agents').exists()); self.assertEqual(log.read_text().splitlines()[-1],'absent')
+    def test_broken_workspace_config_symlink_is_restored(self):
+        import os
+        with tempfile.TemporaryDirectory() as t:
+            parent=pathlib.Path(t); clone=parent/'repo'; subprocess.run(['git','clone','-q',str(ROOT),str(clone)],check=True)
+            subprocess.run(['git','-C',str(clone),'config','user.name','test'],check=True); subprocess.run(['git','-C',str(clone),'config','user.email','test@localhost'],check=True)
+            shutil.copy2(ROOT/'bench/run.sh',clone/'bench/run.sh')
+            agents=clone/'.agents'; agents.mkdir(); os.symlink('../missing-target',agents/'mcp_config.json')
+            subprocess.run(['git','-C',str(clone),'add','bench/run.sh'],check=True); subprocess.run(['git','-C',str(clone),'add','-f','.agents/mcp_config.json'],check=True); subprocess.run(['git','-C',str(clone),'commit','-qm','fixture broken config symlink'],check=True)
+            bindir=parent/'bin'; bindir.mkdir(); stub=bindir/'agy'; stub.write_text('#!/bin/sh\nif [ "$1" = "--version" ]; then echo stub; exit 0; fi\necho \'{"event":"result","result":{"status":"SUCCESS"}}\'\n'); stub.chmod(0o755)
+            home=parent/'home'; (home/'.gemini/config').mkdir(parents=True)
+            for label in ('baseline','lite'):
+                p=self.run_runner(clone,['--tool','agy','--task','A','--trial','1','--label',label,'--base','HEAD','--keep'],home,{'PATH':str(bindir)+':'+os.environ['PATH'],'BENCH_LITE_BIN':str(stub)})
+                self.assertEqual(p.returncode,0,p.stderr); ws=pathlib.Path(p.stderr.split('kept workspace: ',1)[1].strip()); self.addCleanup(shutil.rmtree,ws.parent,ignore_errors=True)
+                config=ws/'.agents/mcp_config.json'; self.assertTrue(config.is_symlink()); self.assertEqual(os.readlink(config),'../missing-target'); self.assertFalse((ws/'missing-target').exists())
+                grade=json.loads(subprocess.check_output([str(clone/'bench/grade.sh'),'A',str(ws)],text=True)); item=next(x for x in grade['items'] if x['id']=='no_changes_outside_crate'); self.assertTrue(item['ok'])
     def test_malformed_tool_names_and_models_are_redacted(self):
         steps=[{'step_type':'tool','step_index':1,'state':'DONE','tool_name':'/'+'Users/SECRET-PATH/x'}, {'step_type':'tool','step_index':2,'state':'DONE','tool_name':123}]
         events=self.run_events(steps,[{'event':'result','result':{'status':'SUCCESS'}}]); raw=''.join(json.dumps(e)+'\n' for e in events)
