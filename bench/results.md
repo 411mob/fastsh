@@ -154,7 +154,7 @@ n = 3 なので、1 回の外れ値で平均が大きく動く。比べるとき
 - **fastsh-lite を使ったのは課題 C の lite だけ。** 4 ページすべてを MCP `fetch` で 1 回ずつ取得した（`c_pages_opened` = 4/4）。Claude Code と同じく、毎回 `find`（`ok_or` / `swap_remove` / `default` / `binary`）を指定して該当箇所だけを取り、応答は 1 回 947〜1,555 文字と小さかった。課題 A / B の lite は MCP を 1 度も呼ばず、baseline と同じく組み込みの `run_command` などを使った。`digest` と `run_batch` は 6 回とも 0 回。
 - **課題 C の baseline は、指定ページを 1 つも開いていない。** `search_web` を 4 回（ページの URL と答えの語を含む検索）呼んだだけで正解した。検索結果の中身は `stream-json` に載らないため、答えを検索結果から得たのか学習済みの知識から得たのかは、記録からは分からない。lite はページを実際に開いて確かめた分、所要時間 29.7 → 31.0 秒（+4%）、入力合計 38,447 → 50,351（+31%）と **増えた**。取得の範囲が違う（baseline 0 ページ、lite 4 ページ）ので、この差を fastsh-lite の効率とは比べられない。Claude Code で見えた「WebFetch の内部要約がなくなって大きく減る」形は、`agy` では元の取得方法がそもそも違うため、再現の対象にならなかった。
 - **lite の 3 回とも、キャッシュなし入力が 8〜11k 増えた**（A 11,506 → 19,987、B 13,429 → 21,286、C 7,987 → 19,343）。MCP を呼ばなかった A / B でも増えているので、MCP ツールの定義・説明が毎回の入力に加わった分の可能性がある。ただしキャッシュ読みの量も回ごとに動いており（A 48,702 → 29,164 など）、n = 1 では切り分けられない。入力合計で見ると A −18%、B +1%、C +31%。
-- **課題 C の lite では、ツール定義の読み込みに 2 回の呼び出しを使った。** `agy` は MCP ツールの定義を `~/.gemini/antigravity-cli/mcp/fastsh-lite/` に書き出し、モデルは `read_file` でそれ（`fetch.json` と `instructions.md`）を読んでから `fetch` を呼んだ。Claude Code の `ToolSearch` に近い手順で、ツール呼び出し 7 回のうち 2 回はこの分。
+- **課題 C の lite では、ツール定義の読み込みに 2 回の呼び出しを使った。** `agy` は MCP ツールの定義を `~/.gemini/antigravity-cli/mcp/fastsh-lite/` に書き出す。モデルは `fetch` を呼ぶ前に `read_file` でそれを 2 回読もうとし、成功したのは `fetch.json` の 1 回だけだった（`instructions.md` はエラー）。Claude Code の `ToolSearch` に近い手順で、ツール呼び出し 7 回のうち 2 回はこの分（R014 S-07 で訂正）。
 
 ### 比較表（各 1 回、括弧内は baseline からの増減）
 
@@ -178,6 +178,7 @@ n = 3 なので、1 回の外れ値で平均が大きく動く。比べるとき
 | 実行日時 | 2026-12-09 19:07Z〜19:11Z（JST 12-10 04:07〜04:11） |
 | 取り直し | 0 回 |
 | ユーザー設定ファイル | `~/.gemini/config/mcp_config.json` と `~/.gemini/antigravity-cli/settings.json` の sha256 が、測定前・各回の後で変化なし |
+| ユーザー全体の MCP | `agy` にはユーザー全体の MCP 設定を読まないようにするオプションがないため、全体設定にサーバーがあれば両ラベルで起動する。測定時の `~/.gemini/config/mcp_config.json` は 0 バイト（登録 0 件）で、6 回とも fastsh-lite 以外の MCP は無かった。R014 S-01 以降の `bench/run.sh` は、全体設定にサーバーがあると起動前に終了コード 5 で止まる |
 | 集計 | `python3 -I bench/summarize.py baseline` / `lite` の出力に `agy` の行が加わる（`summarize.py` は段階 6 で `agy` の集計に対応した） |
 
 ### 限界

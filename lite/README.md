@@ -205,4 +205,4 @@ agy mcp remove fastsh-lite    # 取り消し
 
 ## 測定での使い方
 
-`bench/run.sh --label lite` は、上の「実行時の指定」だけで fastsh-lite を登録します。試行ごとに一時ディレクトリへ MCP 設定（Claude）、`-c` 引数（Codex）、または作業コピーの `.agents/mcp_config.json`（Antigravity。`agy` の終了後・採点前に削除）を作り、`--root` に作業コピー、`FASTSH_LITE_CACHE_DIR` に試行専用のキャッシュを指定します。ユーザー全体の設定には触れません。結果は [`bench/results.md`](../bench/results.md) にあります。
+`bench/run.sh --label lite` は、上の「実行時の指定」だけで fastsh-lite を登録します。試行ごとに一時ディレクトリへ MCP 設定（Claude）、`-c` 引数（Codex）、または作業コピーの `.agents/mcp_config.json`（Antigravity。元のファイルは退避し、`agy` の終了直後に元へ戻すか削除。ユーザー全体の MCP 設定にサーバーがあると起動前に止まる）を作り、`--root` に作業コピー、`FASTSH_LITE_CACHE_DIR` に試行専用のキャッシュを指定します。ユーザー全体の設定には触れません。結果は [`bench/results.md`](../bench/results.md) にあります。
