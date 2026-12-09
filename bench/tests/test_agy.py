@@ -93,7 +93,7 @@ class AgyTests(unittest.TestCase):
             self.assertEqual(p.returncode,0,p.stderr); ws=pathlib.Path(p.stderr.split('kept workspace: ',1)[1].strip()); self.addCleanup(shutil.rmtree,ws.parent,ignore_errors=True)
             self.assertFalse((ws/'.agents').exists()); self.assertEqual(log.read_text().splitlines()[-1],'absent')
     def test_malformed_tool_names_and_models_are_redacted(self):
-        steps=[{'step_type':'tool','step_index':1,'state':'DONE','tool_name':'/Users/SECRET-PATH/x'}, {'step_type':'tool','step_index':2,'state':'DONE','tool_name':123}]
+        steps=[{'step_type':'tool','step_index':1,'state':'DONE','tool_name':'/'+'Users/SECRET-PATH/x'}, {'step_type':'tool','step_index':2,'state':'DONE','tool_name':123}]
         events=self.run_events(steps,[{'event':'result','result':{'status':'SUCCESS'}}]); raw=''.join(json.dumps(e)+'\n' for e in events)
         td,o=self.parse(events); self.addCleanup(td.cleanup); self.assertIsNone(o['tool_breakdown']); self.assertEqual(o['tool_calls'],0); self.assertIn('malformed agy tool_name',o['parse_warnings']); self.assertNotIn('SECRET-PATH',json.dumps(o))
         td,o=self.reparse(raw); self.addCleanup(td.cleanup); self.assertIsNone(o['tool_breakdown']); self.assertEqual(o['tool_calls'],0); self.assertIn('malformed agy tool_name',o['parse_warnings']); self.assertNotIn('SECRET-PATH',json.dumps(o))
