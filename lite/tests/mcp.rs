@@ -22,6 +22,9 @@ fn temp() -> PathBuf {
 }
 use std::time::{SystemTime, UNIX_EPOCH};
 fn call_with_root(tool: &str, args: Value, root: &Path) -> Value {
+    call_with_root_env(tool, args, root, &[])
+}
+fn call_with_root_env(tool: &str, args: Value, root: &Path, envs: &[(&str, &str)]) -> Value {
     let mut c = Command::new(env!("CARGO_BIN_EXE_fastsh-lite"))
         .arg("--root")
         .arg(root)
@@ -29,6 +32,7 @@ fn call_with_root(tool: &str, args: Value, root: &Path) -> Value {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .env("FASTSH_LITE_CACHE_DIR", root.join("cache"))
+        .envs(envs.iter().copied())
         .spawn()
         .unwrap();
     let mut input = c.stdin.take().unwrap();
@@ -219,4 +223,158 @@ fn digest_long_unfiltered_document_returns_structural_digest() {
     assert!(body.len() > 16 * 1024);
     fs::write(root.join("long.md"), body).unwrap();
     assert_structural_digest(call_with_root("digest", json!({"path":"long.md"}), &root));
+}
+
+fn serve_markdown(body: String) -> (String, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0; 1024];
+        let _ = stream.read(&mut request);
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/markdown\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+    });
+    (format!("http://{addr}/"), handle)
+}
+#[test]
+fn max_chars_truncation_for_fetch_and_digest() {
+    let root = temp();
+    let doc = "x".repeat(264);
+    fs::write(root.join("doc.md"), &doc).unwrap();
+    let (url, server) = serve_markdown(doc.clone());
+    let r = call_with_root("fetch", json!({"url":url,"max_chars":32}), &root);
+    server.join().unwrap();
+    let text = r["content"][0]["text"].as_str().unwrap();
+    assert_ne!(r["isError"], true);
+    assert!(text.contains("[truncated"));
+    let before = text.split("\n\n[truncated").next().unwrap();
+    assert!(before.chars().count() <= 32 + 200, "{before}");
+    let (url, server) = serve_markdown(doc.clone());
+    let r = call_with_root("fetch", json!({"url":url,"max_chars":0}), &root);
+    server.join().unwrap();
+    assert!(r["content"][0]["text"].as_str().unwrap().contains(&doc));
+    let r = call_with_root("digest", json!({"path":"doc.md","max_chars":32}), &root);
+    let text = r["content"][0]["text"].as_str().unwrap();
+    assert_ne!(r["isError"], true);
+    assert!(text.contains("[truncated"));
+    let r = call_with_root("digest", json!({"path":"doc.md","max_chars":0}), &root);
+    assert!(r["content"][0]["text"].as_str().unwrap().contains(&doc));
+}
+#[test]
+fn configured_output_budget_keeps_structural_sections() {
+    let root = temp();
+    let body = (1..=360)
+        .map(|n| match n {
+            1 => "# Top".to_string(),
+            180 => "## Middle Part".to_string(),
+            354 => "## Tail Part".to_string(),
+            _ => format!("Line {n}: {}", "x".repeat(20)),
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (url, server) = serve_markdown(body);
+    let fetch = call_with_root_env(
+        "fetch",
+        json!({"url":url}),
+        &root,
+        &[("FASTSH_MAX_OUTPUT_BYTES", "6000")],
+    );
+    server.join().unwrap();
+    fs::write(
+        root.join("long.md"),
+        (1..=360)
+            .map(|n| match n {
+                1 => "# Top".to_string(),
+                180 => "## Middle Part".to_string(),
+                354 => "## Tail Part".to_string(),
+                _ => format!("Line {n}: {}", "x".repeat(20)),
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+    for r in [
+        fetch,
+        call_with_root_env(
+            "digest",
+            json!({"path":"long.md"}),
+            &root,
+            &[("FASTSH_MAX_OUTPUT_BYTES", "6000")],
+        ),
+    ] {
+        let t = r["content"][0]["text"].as_str().unwrap();
+        assert!(t.len() <= 6000);
+        for part in ["L180-353", "Middle Part", "L354-360", "Tail Part"] {
+            assert!(t.contains(part), "{part}: {t}");
+        }
+    }
+}
+#[test]
+fn fetch_section_line_ranges_report_and_clamp() {
+    let root = temp();
+    let body = (1..=10)
+        .map(|n| {
+            if n == 7 {
+                "## Real Section".to_string()
+            } else {
+                format!("Line {n}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    for (range, expected) in [
+        ("7-10", "[showing lines 7-10 of 10"),
+        ("12-13", "out of range"),
+        ("1-3", "out of range"),
+        ("5-8", "[showing lines 7-8 of 10"),
+    ] {
+        let (url, server) = serve_markdown(body.clone());
+        let r = call_with_root(
+            "fetch",
+            json!({"url":url,"section":"Real Section","lines":range}),
+            &root,
+        );
+        server.join().unwrap();
+        let t = r["content"][0]["text"].as_str().unwrap();
+        assert_ne!(r["isError"], true);
+        assert!(t.contains(expected), "{expected}: {t}");
+    }
+}
+#[test]
+fn digest_fifo_returns_error_without_blocking() {
+    let root = temp();
+    let name = std::ffi::CString::new(root.join("f.fifo").as_os_str().as_encoded_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    let r = root.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(call_with_root("digest", json!({"path":"f.fifo"}), &r));
+    });
+    assert!(err(rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap()));
+}
+#[test]
+fn digest_accepts_only_directory_parent_traversal() {
+    let root = temp();
+    fs::create_dir(root.join("sub")).unwrap();
+    fs::write(root.join("regular"), "x").unwrap();
+    fs::write(root.join("doc.md"), "doc").unwrap();
+    std::os::unix::fs::symlink("sub", root.join("link")).unwrap();
+    assert!(!err(call_with_root(
+        "digest",
+        json!({"path":"sub/../doc.md"}),
+        &root
+    )));
+    for path in [
+        "regular/../doc.md",
+        "link/../doc.md",
+        "missing/../doc.md",
+        "../outside",
+    ] {
+        assert!(
+            err(call_with_root("digest", json!({"path":path}), &root)),
+            "{path}"
+        );
+    }
 }
