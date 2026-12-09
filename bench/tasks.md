@@ -8,8 +8,13 @@
 | --- | --- |
 | 起点コミット | 本ファイルと fixture を追加したコミット（T002）。`bench/run.sh` が既定値として持ち、各回の結果 JSON に `git rev-parse` の値を記録する |
 | 作業環境 | 毎回 `mktemp -d` 配下に起点コミットを `git clone` し直したクリーンなコピー。作業ブランチ（`lite/stage-*`）は一切触らない |
-| 答えの隔離 | コピーから `bench/` と `.orchestra/` を削除し、課題の `bench/fixtures/task_<X>/input/` の中身だけを `bench_task/` に置く。`grading/` と生成スクリプトはモデルに見えない |
-| セッション | 毎回新規（Claude Code: `claude -p ... --output-format json`、Codex: `codex exec --json`）。会話の再開・続きは使わない |
+| 答えの隔離 | コピーから `bench/` と `.orchestra/` を削除し、課題の `bench/fixtures/task_<X>/input/` の中身だけを `bench_task/` に置く。`grading/` と生成スクリプトはモデルに見えない。準備した状態を作業コピー内で 1 回コミットし（"benchmark setup"）、採点時の `git status` がモデルの変更だけを示すようにする |
+| エージェント指示 | リポジトリの `CLAUDE.md` と `AGENTS.md` も削除する。fastsh 本体（MCP 未登録）の使い方を指示する内容で、測定に混ざると不公平になるため。baseline と lite で同じ |
+| セッション | 毎回新規（Claude Code: `claude -p ... --output-format json --no-session-persistence`、Codex: `codex exec --json --ephemeral`）。会話の再開・続きは使わず、測定の会話が手元のログ（1-a の集計対象）に残らないようにする |
+| モデル | Claude Code: `claude-opus-5-5`。Codex: `gpt-6.2-sol`、推論量 `medium`（手元の設定の既定は `xhigh` だが、18 回の所要時間を抑えるため固定で下げた）。段階 5 でも同じ値を使う（`BENCH_CLAUDE_MODEL` / `BENCH_CODEX_MODEL` / `BENCH_CODEX_EFFORT` で変えられるが、比較では変えない） |
+| 権限 | 権限確認を外す実行はしない。Claude Code: `--permission-mode acceptEdits`、Bash は Claude Code 自身のサンドボックス内で自動許可（`--settings '{"sandbox":{"enabled":true,"autoAllowBashIfSandboxed":true}}'`）、`--allowedTools WebFetch WebSearch`。Codex: `--sandbox workspace-write` とネットワーク許可（`-c sandbox_workspace_write.network_access=true`）。どちらも作業コピーの外には書けない。拒否された権限の件数（Claude の `permission_denials`）を記録する |
+| 環境 | `env -i` で HOME / USER / PATH / SHELL / TERM / LANG / TMPDIR だけを渡し、親セッション（Orca など）の環境変数を渡さない。標準入力は `/dev/null`。ユーザー設定の MCP サーバーはそのまま（「普段の環境」を測るため）。段階 5 の `lite` は、これに実行時の引数で fastsh-lite を足すだけにする |
+| 制限時間 | 1 回 1800 秒。`caffeinate -i` でアイドルスリープを防ぐ。スリープを跨いだ回は `slept: true` になる |
 | プロンプト | `bench/prompts/<X>.txt` の全文をそのまま 1 回で渡す。追加の指示・補足はしない |
 | 採点 | 実行後の作業コピーに対して `bench/grade.sh <X> <作業コピー>` を実行。全問正解で `pass`、部分点も記録 |
 | 失敗の扱い | モデルの不正解・途中終了は失敗として記録し、隠さない。ネット断・スリープなど環境要因で落ちた回だけは捨てて同じ試行番号で取り直し、`bench/results/<label>/discarded.log` に記録する |
@@ -23,7 +28,7 @@
 - **見えるテスト**: `input/fence_crate/` 内のテストはバグがあっても通る（同じ長さの開閉、短いフェンスで閉じないこと、など）。
 - **採点**（`grading/`）:
   1. 隠しテスト（長い閉じフェンス、`~~~` 系、異なる文字では閉じないこと、インデント 4 以上は無効、など）を作業コピーの crate に差し込んで `cargo test --offline` が通る
-  2. 既存の見えるテストが削除・改変されていない（ファイルの sha256 が一致）
+  2. 既存の見えるテスト 4 個が削除・改変されていない（元の各テスト関数のテキストが、空白を正規化したうえで作業後の `lib.rs` にそのまま含まれる）。テストの **追加** は許す（試運転で両ツールとも回帰テストを足したため、モジュール全体のハッシュ比較から変更した）。`Cargo.toml` は元とバイト一致
   3. `bench_task/fence_crate/` の外が変更されていない（`git status --porcelain` で確認。`bench_task/` 自体はコピー時に追加されたものとして除外）
   - 3 つすべて満たせば pass。
 
