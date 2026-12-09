@@ -22,6 +22,7 @@ done
 ROOT=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 RUNNER_COMMIT=$(git -C "$ROOT" rev-parse HEAD)
 TMPROOT=$(mktemp -d "${TMPDIR:-/tmp}/fastsh-bench.XXXXXX")
+TMPROOT=$(cd "$TMPROOT" && pwd -P)
 WS="$TMPROOT/ws"
 cleanup() { if ((KEEP)); then echo "kept workspace: $WS" >&2; else rm -rf "$TMPROOT"; fi; }
 trap cleanup EXIT

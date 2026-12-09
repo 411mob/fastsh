@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import hashlib, json, re, shutil, subprocess, sys, tempfile
+import json, re, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -9,8 +9,32 @@ def result(task, checks, error=None):
     score = sum(bool(ok) for _, ok in checks)
     print(json.dumps({"task": task, "pass": score == len(checks), "score": score, "max": len(checks), "items": [{"id": k, "ok": bool(v)} for k,v in checks], "error": error}, separators=(",", ":")))
 
-def visible_hash(text):
-    return hashlib.sha256(text[text.index("#[cfg(test)]"):].encode()).hexdigest()
+def visible_tests(text):
+    lines = text.splitlines(keepends=True)
+    tests = []
+    i = 0
+    while i < len(lines):
+        marker = lines[i].find("#[test]")
+        if marker < 0:
+            i += 1
+            continue
+        snippet = [lines[i][marker:]]
+        depth = 0
+        opened = False
+        while i < len(lines):
+            line = lines[i]
+            depth += line.count("{") - line.count("}")
+            opened = opened or "{" in line
+            if opened and depth == 0:
+                tests.append(re.sub(r"[ \t\r\n]+", " ", "".join(snippet)).strip())
+                i += 1
+                break
+            i += 1
+            if i < len(lines):
+                snippet.append(lines[i])
+        else:
+            raise ValueError("unterminated #[test] function")
+    return tests
 
 def grade_a(w):
     base = FIX/"task_a"; crate = w/"bench_task/fence_crate"
@@ -19,10 +43,13 @@ def grade_a(w):
         (copy/"tests").mkdir(exist_ok=True); shutil.copy(base/"grading/hidden_tests.rs", copy/"tests/hidden.rs")
         run = subprocess.run(["cargo","test","--offline","--quiet"], cwd=copy, capture_output=True, text=True, timeout=300)
         ok = run.returncode == 0
-    expected = (base/"grading/visible_tests.sha256").read_text().splitlines()
-    sums = {name: digest for digest, name in (line.split("  ",1) for line in expected)}
+    original_lib=(base/"input/fence_crate/src/lib.rs").read_text()
+    original_cargo=(base/"input/fence_crate/Cargo.toml").read_bytes()
     lib=(crate/"src/lib.rs").read_text(); cargo=(crate/"Cargo.toml").read_bytes()
-    unchanged = sums.get("Cargo.toml")==hashlib.sha256(cargo).hexdigest() and sums.get("visible_tests")==visible_hash(lib)
+    original_tests=visible_tests(original_lib)
+    normalized_lib=re.sub(r"[ \t\r\n]+", " ", lib)
+    unchanged=(len(original_tests)==4 and all(test in normalized_lib for test in original_tests)
+               and cargo==original_cargo)
     status=subprocess.run(["git","-C",str(w),"status","--porcelain"],capture_output=True,text=True)
     outside=all((line[3:].split(" -> ")[-1].startswith("bench_task/") or line[3:].strip()=="answer.json") for line in status.stdout.splitlines())
     result("A", [("hidden_tests_pass",ok),("visible_tests_unchanged",unchanged),("no_changes_outside_crate",outside)])

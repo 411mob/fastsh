@@ -116,7 +116,7 @@ def summarize(label, discarded):
     for title, subset in (("集計表（全回）",rows),("集計表（正解回のみ）",[r for r in rows if r.get("pass")])):
         print("\n### "+title+"\n")
         print("| ツール | 課題 | n | 正解数 | "+" | ".join(x+"中央値 | "+x+"平均" for x,_ in measures)+" |")
-        print("|---|---|---:|---:|"+"---:|"*(len(measures)*2)+"---:|")
+        print("|---|---|---:|---:|"+"---:|"*(len(measures)*2))
         for tool in ("claude","codex"):
             for task in "ABC":
                 group=[r for r in subset if r.get("tool")==tool and r.get("task")==task]
