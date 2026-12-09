@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 // Derived from fastsh (https://github.com/QwinkleTee/fastsh), MIT License. Source: src/web.rs
 
 use std::collections::{HashMap, HashSet};

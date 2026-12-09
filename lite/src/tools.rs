@@ -1,5 +1,7 @@
 use std::{fs, path::PathBuf};
 
+const DIGEST_MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
+
 use rmcp::{
     handler::server::wrapper::Parameters,
     model::{CallToolResult, ContentBlock},
@@ -9,6 +11,10 @@ use rmcp::{
 use serde::Deserialize;
 
 use crate::{output, web};
+
+fn user_error(msg: impl Into<String>) -> CallToolResult {
+    CallToolResult::error(vec![ContentBlock::text(msg.into())])
+}
 
 #[derive(Deserialize, JsonSchema)]
 pub struct FetchArgs {
@@ -46,12 +52,10 @@ impl super::Lite {
         &self,
         Parameters(a): Parameters<FetchArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        let lines = a
-            .lines
-            .as_deref()
-            .map(parse_lines)
-            .transpose()
-            .map_err(|e| ErrorData::invalid_params(e, None))?;
+        let lines = match a.lines.as_deref().map(parse_lines).transpose() {
+            Ok(v) => v,
+            Err(e) => return Ok(user_error(e)),
+        };
         let r = web::fetch_url_with_root(
             web::FetchOptions {
                 url: a.url,
@@ -73,11 +77,10 @@ impl super::Lite {
             format!("{}{}", r.stdout, r.stderr),
             output::configured_max_output_bytes(output::DEFAULT_RUN_MAX_OUTPUT_BYTES),
         );
-        Ok({
-            let mut out = CallToolResult::success(vec![ContentBlock::text(s)]);
-            out.is_error = Some(r.exit_code != 0);
-            out
-        })
+        if r.exit_code != 0 {
+            return Ok(user_error(s));
+        }
+        Ok(CallToolResult::success(vec![ContentBlock::text(s)]))
     }
 
     #[tool(description = "Digest a local text file")]
@@ -91,30 +94,36 @@ impl super::Lite {
         } else {
             self.root.join(p)
         };
-        let p = crate::compat::shell::check_path_within_root(&self.root, &p)
-            .map_err(|e| ErrorData::invalid_params(e, None))?;
-        let m = fs::metadata(&p).map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
-        if !m.is_file() || m.len() > 8 * 1024 * 1024 {
-            return Err(ErrorData::invalid_params("invalid file", None));
+        let p = match crate::compat::shell::check_path_within_root(&self.root, &p) {
+            Ok(p) => p,
+            Err(e) => return Ok(user_error(e)),
+        };
+        let m = match fs::metadata(&p) {
+            Ok(m) => m,
+            Err(e) => return Ok(user_error(e.to_string())),
+        };
+        if !m.is_file() || m.len() > DIGEST_MAX_FILE_BYTES {
+            return Ok(user_error("invalid file"));
         }
-        let text = String::from_utf8_lossy(
-            &fs::read(p).map_err(|e| ErrorData::invalid_params(e.to_string(), None))?,
-        )
-        .into_owned();
-        let lines = a
-            .lines
-            .as_deref()
-            .map(parse_lines)
-            .transpose()
-            .map_err(|e| ErrorData::invalid_params(e, None))?;
-        let s = web::digest_local_text(
+        let bytes = match fs::read(p) {
+            Ok(bytes) => bytes,
+            Err(e) => return Ok(user_error(e.to_string())),
+        };
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let lines = match a.lines.as_deref().map(parse_lines).transpose() {
+            Ok(v) => v,
+            Err(e) => return Ok(user_error(e)),
+        };
+        let s = match web::digest_local_text(
             text,
             &a.path,
             a.find,
             lines,
             a.max_chars.unwrap_or(web::DEFAULT_FETCH_MAX_CHARS),
-        )
-        .map_err(|e| ErrorData::invalid_params(e, None))?;
+        ) {
+            Ok(s) => s,
+            Err(e) => return Ok(user_error(e.to_string())),
+        };
         Ok(CallToolResult::success(vec![ContentBlock::text(
             output::cap_mcp_output(
                 s,
