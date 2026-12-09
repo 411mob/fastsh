@@ -60,8 +60,8 @@ if [[ $LABEL == lite ]]; then
   mkdir -p "$TMPROOT/web-cache"
   if [[ $TOOL == claude ]]; then
     python3 -I -c 'import json,sys; json.dump({"mcpServers":{"fastsh-lite":{"type":"stdio","command":sys.argv[1],"args":["--root",sys.argv[2]],"env":{"FASTSH_LITE_CACHE_DIR":sys.argv[3]}}}},open(sys.argv[4],"w"))' "$BIN" "$WS" "$TMPROOT/web-cache" "$TMPROOT/claude-mcp.json"
-    ARGS+=(--mcp-config "$TMPROOT/claude-mcp.json" --strict-mcp-config)
     ARGS+=(mcp__fastsh-lite__fetch mcp__fastsh-lite__digest mcp__fastsh-lite__run_batch)
+    ARGS+=(--mcp-config "$TMPROOT/claude-mcp.json" --strict-mcp-config)
   else
     toml() { python3 -I -c 'import json,sys;print(json.dumps(sys.argv[1]))' "$1"; }
     ARGS+=(-c "mcp_servers.fastsh-lite.command=$(toml "$BIN")")
