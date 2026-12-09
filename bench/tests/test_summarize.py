@@ -7,6 +7,16 @@ class ParseTests(unittest.TestCase):
         d=tempfile.TemporaryDirectory(); p=pathlib.Path(d.name); rawpath=p/'raw'; rawpath.write_text(raw); out=p/'out'
         cmd=["python3","-I",str(ROOT/'bench/summarize.py'),"parse","--raw",str(rawpath),"--out",str(out),"--grade",'{"pass":true,"score":5,"max":5}',"--tool",tool,"--task",task,"--trial","1","--label","x","--base","x","--runner","x","--model","x","--version","x","--permission-mode","x","--started","x","--ended","x","--elapsed","1","--exit-code",exit_code,"--timed-out","0","--dry-run","0","--command","","--wall-start","0","--wall-end","1","--workspace-mode","x"]
         subprocess.run(cmd,check=True); return d,json.loads(out.read_text())
+    def test_malformed_events_and_invalid_ipv6(self):
+        cases=[("claude",[{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"curl 'http://[::1'"}}]}},{"type":"result","is_error":False}]),("codex",[{"type":"item.completed","item":{"type":"command_execution","command":"curl 'http://[::1'","exit_code":0}},{"type":"item.completed","item":"x"},{"type":"turn.completed"}]),("claude",[{"type":"assistant","message":{"content":"broken"}},{"type":"result","is_error":False}])]
+        for tool,events in cases:
+            d,o=self.parse("".join(json.dumps(e)+"\n" for e in events),tool); self.addCleanup(d.cleanup); self.assertTrue((pathlib.Path(d.name)/"out").exists())
+    def test_mcp_breakdown_counts(self):
+        claude=[{"type":"assistant","message":{"content":[{"type":"tool_use","name":"mcp__fastsh-lite__fetch"},{"type":"tool_use","name":"mcp__fastsh-lite__fetch"},{"type":"tool_use","name":"mcp__fastsh-lite__run_batch"}] }},{"type":"result","is_error":False}]
+        _,o=self.parse("".join(json.dumps(e)+"\n" for e in claude),"claude"); self.assertEqual(o["mcp_breakdown"],{"fetch":2,"digest":0,"run_batch":1})
+        codex=[{"type":"item.completed","item":{"type":"mcp_tool_call","server":"fastsh-lite","tool":t}} for t in ("fetch","digest")]+[{"type":"turn.completed"}]
+        _,o=self.parse("".join(json.dumps(e)+"\n" for e in codex)); self.assertEqual(o["mcp_breakdown"],{"fetch":1,"digest":1,"run_batch":0})
+
     def test_terminal_failures_and_success(self):
         for tool,raw,expected in [("claude",'{"type":"system","subtype":"init"}\n',False),("codex",'{"type":"turn.failed","error":{"message":"x"}}\n',False),("claude",'{"type":"result","subtype":"success","is_error":false,"num_turns":1}\n',True)]:
             with tempfile.TemporaryDirectory() as td:

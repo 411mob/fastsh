@@ -34,7 +34,7 @@ def terminal_ok(tool, events, result):
     return any(e.get("type")=="turn.completed" for e in events) and not any(e.get("type")=="turn.failed" or e.get("type")=="error" for e in events)
 
 def extract_fields(events, result, tool, task, command=""):
-    breakdown={}; opened=[]; seen=[]; actions={}
+    breakdown={}; opened=[]; seen=[]; actions={}; mcp_counts={}
     def add(target, url):
         if isinstance(url,str) and url not in target: target.append(url)
     attempted=[]; seen=[]; opened=[]
@@ -114,7 +114,7 @@ def extract_fields(events, result, tool, task, command=""):
                     if item.get("exit_code")==0 and item.get("status")!="failed":
                         for url in shell(cmd): add(opened,url)
                 if typ=="mcp_tool_call" and "fastsh" in str(item.get("server","")):
-                    toolname=item.get("tool"); args=item.get("arguments") or {}; urls=[]
+                    toolname=item.get("tool"); mcp_counts[toolname]=mcp_counts.get(toolname,0)+1; args=item.get("arguments") or {}; urls=[]
                     if toolname=="fetch": urls=[args.get("url")]
                     elif toolname in ("run","run_batch"):
                         cmds=[args.get(k) for k in ("cmd","command") if isinstance(args.get(k),str)]
@@ -134,11 +134,14 @@ def extract_fields(events, result, tool, task, command=""):
     attempted,oa=filtered(attempted); opened,oo=filtered(opened); seen,os=filtered(seen)
     web_value={"attempted":attempted,"opened":opened,"seen_in_results":seen,"other_attempted":oa,"other_opened":oo,"other_seen":os} if attempted or opened or seen or oa or oo or os else None
     mcp={k:0 for k in ("fetch","digest","run_batch")}
-    for name,count in breakdown.items():
-        if tool=="claude" and name.startswith("mcp__fastsh"): key=name.rsplit("__",1)[-1]
-        elif tool=="codex": key=name
-        else: continue
-        if key in mcp: mcp[key]+=count
+    if tool=="claude":
+        for name,count in breakdown.items():
+            if name.startswith("mcp__fastsh"):
+                key=name.rsplit("__",1)[-1]
+                if key in mcp: mcp[key]+=count
+    else:
+        for key,count in mcp_counts.items():
+            if key in mcp: mcp[key]+=count
     fields={"tool_breakdown":breakdown_value,"web_targets":web_value,"mcp_breakdown":mcp if any(mcp.values()) else None}
     if tool=="codex": fields["web_search_actions"]=actions or None
     if task=="C":
@@ -208,7 +211,7 @@ def parse_result(args):
             tokens["cache_write"] = sum(cache_write_values) if cache_write_values else None
             if calls == 0 and not any(e.get("type") == "item.completed" for e in events): warnings.append("no item.completed events")
     except (ValueError, OSError, TypeError, AttributeError) as exc:
-        warnings.append("parse failed: " + str(exc))
+        warnings.append("raw output missing" if isinstance(exc, FileNotFoundError) else "parse failed: " + type(exc).__name__)
     if tokens["input_total"] is None and tokens["input"] is not None and tokens["cache_read"] is not None and tokens["cache_write"] is not None:
         tokens["input_total"] = tokens["input"] + tokens["cache_read"] + tokens["cache_write"]
     permission_denials = None
@@ -223,14 +226,20 @@ def parse_result(args):
         version = subprocess.check_output([str(osinfo), "-productVersion"], text=True).strip()
     except Exception:
         version = sys.platform
-    tok=terminal_ok(args.tool,events,result)
+    fields={}
+    try:
+        tok=terminal_ok(args.tool,events,result)
+        fields=extract_fields(events,result,args.tool,args.task,args.command)
+    except Exception as exc:
+        tok=False
+        warnings.append("parse failed: " + type(exc).__name__)
     completed = int(args.exit_code)==0 and args.timed_out=="0" and not cli_error and tok
     obj = {"label": args.label, "tool": args.tool, "task": args.task, "trial": int(args.trial), "base_commit": args.base, "runner_commit": args.runner,
            "cli_version": None if args.dry_run == "1" else (args.version or None), "model_requested": args.model, "model_reported": reported,
            "permission_mode": args.permission_mode, "permission_denials": permission_denials,
            "started_at": args.started, "ended_at": args.ended, "elapsed_s": float(args.elapsed), "exit_code": int(args.exit_code), "timed_out": args.timed_out == "1",
            "turns": turns, "tool_calls": calls, "tokens": tokens, "grade": grade, "pass": bool(grade.get("pass", False)), "completed": completed, "terminal_ok":tok, "os": version + " " + __import__("platform").machine(), "parse_warnings": warnings}
-    obj.update(extract_fields(events,result,args.tool,args.task,args.command))
+    obj.update(fields)
     obj["workspace_mode"]=args.workspace_mode
     if cli_error: obj["cli_error"] = True
     if float(args.wall_end) - float(args.wall_start) - float(args.elapsed) >= 60: obj["slept"] = True
@@ -301,8 +310,7 @@ def main():
         root=pathlib.Path(a.results_dir) if a.results_dir else pathlib.Path(__file__).resolve().parent / "results" / a.label
         for path in sorted(root.glob("*.json")):
             raw=pathlib.Path(a.raw_dir)/(path.stem+".jsonl")
-            if not raw.exists():
-                obj=json.loads(path.read_text()); obj["completed"]=False; obj.setdefault("parse_warnings",[]).append("raw output missing"); path.write_text(json.dumps(obj,ensure_ascii=False,indent=2)+"\n"); continue
+            if not raw.exists(): continue
             obj=json.loads(path.read_text()); events,result=raw_events(raw)
             fields=extract_fields(events,result,obj.get("tool"),obj.get("task"))
             obj.update(fields)
