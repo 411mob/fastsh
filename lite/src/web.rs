@@ -172,15 +172,41 @@ fn web_runtime() -> Result<&'static WebRuntime, String> {
 }
 
 fn default_cache_dir() -> PathBuf {
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        if !local.trim().is_empty() {
-            return PathBuf::from(local)
-                .join("fastsh")
-                .join("cache")
-                .join("web");
-        }
+    cache_dir_from(
+        std::env::var("FASTSH_LITE_CACHE_DIR").ok(),
+        std::env::var("HOME").ok(),
+    )
+}
+
+fn cache_dir_from(env_override: Option<String>, home: Option<String>) -> PathBuf {
+    if let Some(path) = env_override.filter(|s| !s.trim().is_empty()) {
+        return PathBuf::from(path);
     }
-    std::env::temp_dir().join("fastsh-web-cache")
+    home.map(|h| PathBuf::from(h).join("Library/Caches/fastsh-lite/web"))
+        .unwrap_or_else(|| std::env::temp_dir().join("fastsh-lite-web-cache"))
+}
+
+pub fn digest_local_text(
+    text: String,
+    label: &str,
+    find: Option<String>,
+    lines: Option<(usize, usize)>,
+    max_chars: usize,
+) -> Result<String, String> {
+    let opts = FetchOptions {
+        url: label.to_string(),
+        raw: false,
+        fresh: false,
+        keep_links: false,
+        max_chars,
+        lines,
+        find,
+        section: None,
+        query: None,
+        timeout_ms: None,
+        out_file: None,
+    };
+    format_fetched_body_checked(text, &opts, false, label, false, true).map_err(|(_, msg)| msg)
 }
 
 /// Pure-Rust 128-bit FNV-1a hex digest for compact cache keys without extra crates.
@@ -743,11 +769,8 @@ fn validate_out_target_pre_request(dst: &Path, root: Option<&Path>) -> Result<()
     if dst == Path::new(".")
         || dst == Path::new("..")
         || raw.ends_with('/')
-        || raw.ends_with('\\')
         || raw.ends_with("/.")
-        || raw.ends_with("\\.")
         || raw.ends_with("/..")
-        || raw.ends_with("\\..")
     {
         return Err(format!(
             "fetch: output target '{}' is a directory",
@@ -2904,6 +2927,93 @@ pub fn parse_provider_results(
 #[cfg(test)]
 mod tests {
     use super::*;
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn cache_dir_from_uses_override_home_and_temp_fallback() {
+        assert_eq!(
+            cache_dir_from(Some("/custom/cache".into()), Some("/home/u".into())),
+            PathBuf::from("/custom/cache")
+        );
+        assert_eq!(
+            cache_dir_from(None, Some("/home/u".into())),
+            PathBuf::from("/home/u/Library/Caches/fastsh-lite/web")
+        );
+        assert_eq!(
+            cache_dir_from(None, None),
+            std::env::temp_dir().join("fastsh-lite-web-cache")
+        );
+    }
+
+    #[test]
+    fn loopback_fetch_cache_fresh_and_line_maps() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let cache =
+            std::env::temp_dir().join(format!("fastsh_lite_cache_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&cache);
+        fs::create_dir_all(&cache).unwrap();
+        std::env::set_var("FASTSH_LITE_CACHE_DIR", &cache);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_hits = hits.clone();
+        let srv = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0; 2048];
+                let _ = sock.read(&mut buf).await;
+                server_hits.fetch_add(1, Ordering::SeqCst);
+                let body = "# Alpha\n\nintro needle\n\n## Beta\n\nbeta needle\n";
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/markdown\r\nContent-Length: {}\r\nConnection: close\r\n\n{}", body.len(), body);
+                let _ = sock.write_all(response.as_bytes()).await;
+            }
+        });
+        let url = format!("http://{addr}/doc");
+        let mk = |fresh, lines, find, section, query| FetchOptions {
+            url: url.clone(),
+            raw: false,
+            fresh,
+            keep_links: false,
+            max_chars: 0,
+            lines,
+            find,
+            section,
+            query,
+            timeout_ms: Some(3000),
+            out_file: None,
+        };
+        assert_eq!(
+            fetch_url(mk(false, None, None, None, None)).await.exit_code,
+            0
+        );
+        assert!(
+            fetch_url(mk(false, None, None, None, None))
+                .await
+                .from_cache
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(!fetch_url(mk(true, None, None, None, None)).await.from_cache);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        for opts in [
+            mk(false, Some((5, 6)), None, None, None),
+            mk(false, None, Some("beta needle".into()), None, None),
+            mk(false, None, None, Some("Beta".into()), None),
+            mk(false, None, None, None, Some("beta".into())),
+        ] {
+            let out = fetch_url(opts).await;
+            assert_eq!(out.exit_code, 0, "{}", out.stderr);
+            for line in out.stdout.lines().filter(|l| l.contains("[L")) {
+                assert!(line.contains("L5"), "{line}\n{}", out.stdout);
+            }
+        }
+        srv.abort();
+        let _ = fs::remove_dir_all(cache);
+        });
+    }
 
     #[test]
     fn distill_html_extracts_main_and_strips_chrome() {

@@ -195,11 +195,10 @@ pub fn check_path_within_root(root: &Path, candidate: &Path) -> Result<PathBuf, 
                 match fs::symlink_metadata(&cur) {
                     Ok(meta) => {
                         let is_sym = meta.file_type().is_symlink();
-                        if is_sym || meta.is_dir() || is_last {
-                            cur = canonicalize_clean(&cur).map_err(|_| blocked_root_err())?;
-                        } else {
-                            cur = canonicalize_clean(&cur).map_err(|_| blocked_root_err())?;
+                        if !is_last && !meta.is_dir() && !is_sym {
+                            return Err(blocked_root_err());
                         }
+                        cur = canonicalize_clean(&cur).map_err(|_| blocked_root_err())?;
                     }
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                     Err(_) => return Err(blocked_root_err()),
@@ -261,6 +260,15 @@ mod tests {
             check_path_within_root(&root, &f).unwrap(),
             f.canonicalize().unwrap()
         );
+        let _ = fs::remove_dir_all(b);
+    }
+    #[test]
+    fn rejects_parent_traversal_after_regular_file() {
+        let b = temp();
+        let root = b.join("root");
+        fs::create_dir_all(root.join("intended")).unwrap();
+        fs::write(root.join("regular"), b"file").unwrap();
+        assert!(check_path_within_root(&root, &root.join("regular/../intended/x")).is_err());
         let _ = fs::remove_dir_all(b);
     }
 }

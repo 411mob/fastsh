@@ -157,11 +157,8 @@ pub(crate) fn is_raw_dir_target(raw: &str) -> bool {
     trimmed == "."
         || trimmed == ".."
         || trimmed.ends_with('/')
-        || trimmed.ends_with('\\')
         || trimmed.ends_with("/.")
-        || trimmed.ends_with("\\.")
         || trimmed.ends_with("/..")
-        || trimmed.ends_with("\\..")
 }
 fn is_raw_dir_path(dst: &Path) -> bool {
     dst == Path::new(".") || dst == Path::new("..") || is_raw_dir_target(&dst.to_string_lossy())
@@ -257,12 +254,9 @@ mod tests {
             .expect("trailing slash path must fail");
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
 
-        let missing_trailing = PathBuf::from(format!("{}\\new_sub\\", dir.path.display()));
-        let err = SafeAtomicFile::create(&missing_trailing, None, false)
-            .err()
-            .expect("missing trailing backslash path must fail");
-        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-        assert!(!dir.path.join("new_sub").exists());
+        let backslash_name = dir.path.join("a\\");
+        write_atomic_safe(&backslash_name, b"value", None, false).unwrap();
+        assert_eq!(fs::read(backslash_name).unwrap(), b"value");
 
         assert_eq!(count_tmp_files(&dir.path), 0);
     }
