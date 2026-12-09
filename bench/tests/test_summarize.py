@@ -27,7 +27,9 @@ class ParseTests(unittest.TestCase):
     def test_missing_raw(self):
         with tempfile.TemporaryDirectory() as td:
             p=pathlib.Path(td); out=p/'out'; cmd=["python3","-I",str(ROOT/'bench/summarize.py'),"parse","--raw",str(p/'missing'),"--out",str(out),"--grade",'{"pass":true}',"--tool","claude","--task","A","--trial","1","--label","x","--base","x","--runner","x","--model","x","--version","x","--permission-mode","x","--started","x","--ended","x","--elapsed","1","--exit-code","0","--timed-out","0","--dry-run","0","--command","","--wall-start","0","--wall-end","1","--workspace-mode","x"]
-            subprocess.run(cmd,check=True); o=json.loads(out.read_text()); self.assertFalse(o['completed']); self.assertTrue(o['parse_warnings'])
+            result=subprocess.run(cmd,capture_output=True,text=True); self.assertEqual(result.returncode,0,result.stderr)
+            self.assertTrue(out.exists()); raw=out.read_text(); o=json.loads(raw)
+            self.assertEqual(o['parse_warnings'],['raw output missing']); self.assertFalse(o['completed']); self.assertNotIn(str(p),raw)
 
     def test_web_fetch_and_shell_cases(self):
         import importlib.util
