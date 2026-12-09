@@ -10,6 +10,7 @@ class AgyTests(unittest.TestCase):
         import os
         env={**os.environ,'HOME':str(home),'BENCH_OUT_DIR':str(home/'out')}
         if extra_env: env.update(extra_env)
+        if '--base' not in args: args=[*args,'--base','HEAD']
         return subprocess.run([str(root/'bench/run.sh'),*args],cwd=root,env=env,capture_output=True,text=True)
     def test_global_mcp_guard(self):
         with tempfile.TemporaryDirectory() as t:
@@ -66,7 +67,7 @@ class AgyTests(unittest.TestCase):
         for label in ('baseline','lite'):
             with tempfile.TemporaryDirectory() as out:
                 home=pathlib.Path(out)/'home'; (home/'.gemini/config').mkdir(parents=True)
-                p=subprocess.run([str(ROOT/'bench/run.sh'),'--tool','agy','--task','A','--trial','1','--label',label,'--dry-run','--keep'],env={**__import__('os').environ,'BENCH_OUT_DIR':out,'HOME':str(home)},capture_output=True,text=True,check=True)
+                p=subprocess.run([str(ROOT/'bench/run.sh'),'--tool','agy','--task','A','--trial','1','--label',label,'--base','HEAD','--dry-run','--keep'],env={**__import__('os').environ,'BENCH_OUT_DIR':out,'HOME':str(home)},capture_output=True,text=True,check=True)
                 ws=pathlib.Path(p.stderr.split('kept workspace: ',1)[1].strip()); self.addCleanup(shutil.rmtree,ws.parent,ignore_errors=True)
                 self.assertFalse((ws/'.agents').exists()); command=json.loads((pathlib.Path(out)/'agy-A-1.json').read_text())['command']
                 for flag in ('--sandbox','--mode accept-edits','stream-json'): self.assertIn(flag,command)
