@@ -26,9 +26,15 @@ class AgyTests(unittest.TestCase):
             r=self.run_runner(ROOT,common+['--dry-run'],home,{'BENCH_LITE_BIN':'/nonexistent'}); self.assertEqual(r.returncode,0,r.stderr)
             r=self.run_runner(ROOT,common,home,{'BENCH_LITE_BIN':'/nonexistent'}); self.assertEqual(r.returncode,4,r.stderr)
     def parse(self, events, task='A', tool='agy', exit_code='0'):
-        td=tempfile.TemporaryDirectory(); p=pathlib.Path(td.name); raw=p/'raw'; raw.write_text(''.join(json.dumps(e)+'\n' for e in events)); out=p/'out'
+        td=tempfile.TemporaryDirectory(); p=pathlib.Path(td.name); raw=p/'raw'; raw.write_text(events if isinstance(events,str) else ''.join(json.dumps(e)+'\n' for e in events)); out=p/'out'
         cmd=['python3','-I',str(ROOT/'bench/summarize.py'),'parse','--raw',str(raw),'--out',str(out),'--grade','{"pass":true}', '--tool',tool,'--task',task,'--trial','1','--label','label','--base','base','--runner','runner','--model','model','--version','version','--permission-mode','mode','--started','start','--ended','end','--elapsed','1','--exit-code',exit_code,'--timed-out','0','--dry-run','0','--command','','--wall-start','0','--wall-end','1','--workspace-mode','archive']
         subprocess.run(cmd,check=True,capture_output=True); return td,json.loads(out.read_text())
+    def reparse(self, raw_text):
+        td=tempfile.TemporaryDirectory(); p=pathlib.Path(td.name); rawdir=p/'raw'; rawdir.mkdir(); results=p/'results'; results.mkdir()
+        (rawdir/'agy-A-1.jsonl').write_text(raw_text)
+        result=results/'agy-A-1.json'; result.write_text(json.dumps({'tool':'agy','task':'A','exit_code':0,'timed_out':False,'grade':{'pass':True}}))
+        subprocess.run(['python3','-I',str(ROOT/'bench/summarize.py'),'reparse','baseline','--raw-dir',str(rawdir),'--results-dir',str(results)],check=True)
+        return td,json.loads(result.read_text())
     def run_events(self, toolsteps, extra=None):
         es=[{'event':'init','init':{'model':'reported-model'}}]
         es += [{'event':'step_update','step_update':s} for s in toolsteps]
@@ -85,3 +91,20 @@ class AgyTests(unittest.TestCase):
             p=self.run_runner(ROOT,['--tool','agy','--task','A','--trial','1','--label','lite','--keep'],home,env)
             self.assertEqual(p.returncode,0,p.stderr); ws=pathlib.Path(p.stderr.split('kept workspace: ',1)[1].strip()); self.addCleanup(shutil.rmtree,ws.parent,ignore_errors=True)
             self.assertFalse((ws/'.agents').exists()); self.assertEqual(log.read_text().splitlines()[-1],'absent')
+    def test_malformed_tool_names_and_models_are_redacted(self):
+        steps=[{'step_type':'tool','step_index':1,'state':'DONE','tool_name':'/Users/SECRET-PATH/x'}, {'step_type':'tool','step_index':2,'state':'DONE','tool_name':123}]
+        events=self.run_events(steps,[{'event':'result','result':{'status':'SUCCESS'}}]); raw=''.join(json.dumps(e)+'\n' for e in events)
+        td,o=self.parse(events); self.addCleanup(td.cleanup); self.assertIsNone(o['tool_breakdown']); self.assertEqual(o['tool_calls'],0); self.assertIn('malformed agy tool_name',o['parse_warnings']); self.assertNotIn('SECRET-PATH',json.dumps(o))
+        td,o=self.reparse(raw); self.addCleanup(td.cleanup); self.assertIsNone(o['tool_breakdown']); self.assertEqual(o['tool_calls'],0); self.assertIn('malformed agy tool_name',o['parse_warnings']); self.assertNotIn('SECRET-PATH',json.dumps(o))
+        for model,sentinel in [({'k':'SECRET-MODEL'},'SECRET-MODEL'),('a/b c','a/b c')]:
+            events=[{'event':'init','init':{'model':model}},{'event':'result','result':{'status':'SUCCESS'}}]; raw=''.join(json.dumps(e)+'\n' for e in events)
+            td,o=self.parse(events); self.addCleanup(td.cleanup); self.assertIsNone(o['model_reported']); self.assertIn('invalid agy model',o['parse_warnings']); self.assertNotIn(sentinel,json.dumps(o))
+            td,o=self.reparse(raw); self.addCleanup(td.cleanup); self.assertIsNone(o['model_reported']); self.assertIn('invalid agy model',o['parse_warnings']); self.assertNotIn(sentinel,json.dumps(o))
+    def test_single_object_result_and_missing_or_invalid_step_indices(self):
+        raw=json.dumps({'event':'result','result':{'status':'SUCCESS'}})
+        td,o=self.parse(raw); self.addCleanup(td.cleanup); self.assertTrue(o['terminal_ok']); self.assertTrue(o['completed'])
+        td,o=self.reparse(raw); self.addCleanup(td.cleanup); self.assertTrue(o['terminal_ok']); self.assertTrue(o['completed'])
+        steps=[{'step_type':'agent_response','state':'DONE'}, {'step_type':'agent_response','state':'DONE'}, {'step_type':'tool','tool_name':'run_command','state':'DONE'}, {'step_type':'tool','tool_name':'search_web','state':'DONE'}, {'step_type':'tool','step_index':[1],'tool_name':'read_file','state':'DONE'}]
+        events=self.run_events(steps,[{'event':'result','result':{'status':'SUCCESS'}}]); raw=''.join(json.dumps(e)+'\n' for e in events)
+        for parse in (self.parse,self.reparse):
+            td,o=parse(events if parse==self.parse else raw); self.addCleanup(td.cleanup); self.assertTrue(o['completed']); self.assertEqual(o['turns'],2); self.assertEqual(o['tool_calls'],2); self.assertIn('malformed agy step_index',o['parse_warnings'])

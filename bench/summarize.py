@@ -17,7 +17,9 @@ def raw_events(path):
     raw=pathlib.Path(path).read_text()
     try:
         obj=json.loads(raw)
-        if isinstance(obj,dict): return [obj], obj if obj.get("type")=="result" else None
+        if isinstance(obj,dict):
+            result=obj.get("result") if obj.get("event")=="result" else obj if obj.get("type")=="result" else None
+            return [obj],result
     except json.JSONDecodeError:
         pass
     for line in raw.splitlines():
@@ -29,6 +31,28 @@ def raw_events(path):
     result=next((e.get("result") for e in reversed(events) if e.get("event")=="result"),None)
     if result is None: result=next((e for e in reversed(events) if e.get("type")=="result"),None)
     return events,result
+
+def agy_steps(events):
+    agents={}; tools={}; warnings=[]; missing=0
+    def warn(message):
+        if message not in warnings: warnings.append(message)
+    for event in events:
+        step=event.get("step_update") if event.get("event")=="step_update" else None
+        if not isinstance(step,dict): continue
+        index=step.get("step_index")
+        if index is None:
+            key=("missing",missing); missing+=1
+        elif isinstance(index,int) and not isinstance(index,bool): key=index
+        else:
+            warn("malformed agy step_index"); continue
+        kind=step.get("step_type")
+        if kind=="agent_response": agents[key]=step
+        elif kind=="tool":
+            name=step.get("tool_name")
+            if not isinstance(name,str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}",name):
+                warn("malformed agy tool_name"); continue
+            tools[key]=step
+    return list(agents.values()),list(tools.values()),warnings
 
 def terminal_ok(tool, events, result):
     if tool=="claude": return isinstance(result,dict) and result.get("type")=="result" and result.get("is_error") is not True
@@ -104,11 +128,9 @@ def extract_fields(events, result, tool, task, command=""):
         breakdown_value=breakdown or None
         web_value=None
     elif tool == "agy":
-        tool_steps = {}
-        for e in events:
-            s = e.get("step_update") if e.get("event") == "step_update" else None
-            if isinstance(s, dict) and s.get("step_type") == "tool": tool_steps[s.get("step_index")] = s
-        for s in tool_steps.values():
+        _, tool_steps, step_warnings=agy_steps(events)
+        malformed.extend(step_warnings)
+        for s in tool_steps:
             name=s.get("tool_name")
             if name: breakdown[name]=breakdown.get(name,0)+1
             ok=s.get("state")=="DONE" and not s.get("error")
@@ -237,6 +259,9 @@ def parse_result(args):
             result = result if isinstance(result, dict) else {}
             init = next((e.get("init") for e in events if e.get("event") == "init" and isinstance(e.get("init"), dict)), {})
             reported = init.get("model")
+            if not isinstance(reported,str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}",reported):
+                reported=None
+                warnings.append("invalid agy model")
             usage = result.get("usage") if isinstance(result.get("usage"), dict) else {}
             for target, source in (("input", "input_tokens"), ("output", "output_tokens"), ("cache_read", "cache_read_tokens")):
                 value = usage.get(source)
@@ -246,12 +271,10 @@ def parse_result(args):
             value = usage.get("thinking_tokens")
             if isinstance(value, (int, float)) and not isinstance(value, bool): tokens["thinking"] = value
             elif value is not None and "invalid agy usage field" not in warnings: warnings.append("invalid agy usage field")
-            steps = [e.get("step_update", {}) for e in events if e.get("event") == "step_update" and isinstance(e.get("step_update"), dict)]
-            turns = len({s.get("step_index") for s in steps if s.get("step_type") == "agent_response" and s.get("state") == "DONE"})
-            tools = {}
-            for s in steps:
-                if s.get("step_type") == "tool": tools[s.get("step_index")] = s
-            calls = len(tools)
+            agent_steps, tool_steps, step_warnings=agy_steps(events)
+            turns = sum(s.get("state") == "DONE" for s in agent_steps)
+            calls = len(tool_steps)
+            warnings.extend(w for w in step_warnings if w not in warnings)
         else:
             events = []
             invalid_lines = 0
@@ -303,7 +326,7 @@ def parse_result(args):
     try:
         tok=terminal_ok(args.tool,events,result)
         fields=extract_fields(events,result,args.tool,args.task,args.command)
-        warnings.extend(fields.pop("malformed_warnings",[]))
+        warnings.extend(w for w in fields.pop("malformed_warnings",[]) if w not in warnings)
     except Exception as exc:
         tok=False
         warnings.append("parse failed: " + type(exc).__name__)
@@ -389,6 +412,17 @@ def main():
             try:
                 obj=json.loads(path.read_text()); events,result=raw_events(raw)
                 fields=extract_fields(events,result,obj.get("tool"),obj.get("task"))
+                if obj.get("tool")=="agy":
+                    agent_steps,tool_steps,step_warnings=agy_steps(events)
+                    obj["turns"]=sum(s.get("state")=="DONE" for s in agent_steps)
+                    obj["tool_calls"]=len(tool_steps)
+                    init=next((e.get("init") for e in events if e.get("event")=="init" and isinstance(e.get("init"),dict)),{})
+                    model=init.get("model")
+                    if isinstance(model,str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}",model): obj["model_reported"]=model
+                    else:
+                        obj["model_reported"]=None
+                        step_warnings.append("invalid agy model")
+                    fields["malformed_warnings"].extend(w for w in step_warnings if w not in fields["malformed_warnings"])
                 for warning in fields.pop("malformed_warnings",[]):
                     if not isinstance(obj.get("parse_warnings"),list): obj["parse_warnings"]=[]
                     if warning not in obj["parse_warnings"]: obj["parse_warnings"].append(warning)
