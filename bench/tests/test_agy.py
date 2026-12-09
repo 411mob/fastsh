@@ -6,6 +6,25 @@ summarize=importlib.util.module_from_spec(spec); spec.loader.exec_module(summari
 URL=summarize.C_URLS[0]
 
 class AgyTests(unittest.TestCase):
+    def run_runner(self, root, args, home, extra_env=None):
+        import os
+        env={**os.environ,'HOME':str(home),'BENCH_OUT_DIR':str(home/'out')}
+        if extra_env: env.update(extra_env)
+        return subprocess.run([str(root/'bench/run.sh'),*args],cwd=root,env=env,capture_output=True,text=True)
+    def test_global_mcp_guard(self):
+        with tempfile.TemporaryDirectory() as t:
+            home=pathlib.Path(t); cfg=home/'.gemini/config/mcp_config.json'; cfg.parent.mkdir(parents=True)
+            args=['--tool','agy','--task','A','--trial','1','--label','baseline','--dry-run']
+            for content,expected in [('not-json',5),('{"mcpServers":{"global":{"command":"x"}}}',5),('',0),('{"mcpServers":{}}',0),('{"mcpServers":{"global":{}}}',0)]:
+                cfg.write_text(content); env={'BENCH_AGY_ALLOW_GLOBAL_MCP':'1'} if expected==0 and content.startswith('{"mcpServers":{"global"') else {}
+                r=self.run_runner(ROOT,args,home,env); self.assertEqual(r.returncode,expected,r.stderr)
+            cfg.write_text('{"mcpServers":{"global":{}}}'); r=self.run_runner(ROOT,args,home); self.assertEqual(r.returncode,5); self.assertIn('global MCP config is not empty',r.stderr)
+    def test_lite_bin_override_dry_and_real(self):
+        with tempfile.TemporaryDirectory() as t:
+            home=pathlib.Path(t); (home/'.gemini/config').mkdir(parents=True)
+            common=['--tool','agy','--task','A','--trial','1','--label','lite']
+            r=self.run_runner(ROOT,common+['--dry-run'],home,{'BENCH_LITE_BIN':'/nonexistent'}); self.assertEqual(r.returncode,0,r.stderr)
+            r=self.run_runner(ROOT,common,home,{'BENCH_LITE_BIN':'/nonexistent'}); self.assertEqual(r.returncode,4,r.stderr)
     def parse(self, events, task='A', tool='agy', exit_code='0'):
         td=tempfile.TemporaryDirectory(); p=pathlib.Path(td.name); raw=p/'raw'; raw.write_text(''.join(json.dumps(e)+'\n' for e in events)); out=p/'out'
         cmd=['python3','-I',str(ROOT/'bench/summarize.py'),'parse','--raw',str(raw),'--out',str(out),'--grade','{"pass":true}', '--tool',tool,'--task',task,'--trial','1','--label','label','--base','base','--runner','runner','--model','model','--version','version','--permission-mode','mode','--started','start','--ended','end','--elapsed','1','--exit-code',exit_code,'--timed-out','0','--dry-run','0','--command','','--wall-start','0','--wall-end','1','--workspace-mode','archive']
@@ -40,8 +59,29 @@ class AgyTests(unittest.TestCase):
             self.assertIn('| agy | A |',b.getvalue())
         for label in ('baseline','lite'):
             with tempfile.TemporaryDirectory() as out:
-                p=subprocess.run([str(ROOT/'bench/run.sh'),'--tool','agy','--task','A','--trial','1','--label',label,'--dry-run','--keep'],env={**__import__('os').environ,'BENCH_OUT_DIR':out},capture_output=True,text=True,check=True)
+                home=pathlib.Path(out)/'home'; (home/'.gemini/config').mkdir(parents=True)
+                p=subprocess.run([str(ROOT/'bench/run.sh'),'--tool','agy','--task','A','--trial','1','--label',label,'--dry-run','--keep'],env={**__import__('os').environ,'BENCH_OUT_DIR':out,'HOME':str(home)},capture_output=True,text=True,check=True)
                 ws=pathlib.Path(p.stderr.split('kept workspace: ',1)[1].strip()); self.addCleanup(shutil.rmtree,ws.parent,ignore_errors=True)
                 self.assertFalse((ws/'.agents').exists()); command=json.loads((pathlib.Path(out)/'agy-A-1.json').read_text())['command']
                 for flag in ('--sandbox','--mode accept-edits','stream-json'): self.assertIn(flag,command)
                 if label=='lite': self.assertIn('mcp\\(fastsh-lite/run_batch\\)',command); self.assertIn('/.agents/mcp_config.json',(ws/'.git/info/exclude').read_text())
+    def test_preexisting_workspace_config_restore_and_normal_cleanup(self):
+        with tempfile.TemporaryDirectory() as t:
+            parent=pathlib.Path(t); clone=parent/'repo'; subprocess.run(['git','clone','-q',str(ROOT),str(clone)],check=True)
+            subprocess.run(['git','-C',str(clone),'config','user.name','test'],check=True); subprocess.run(['git','-C',str(clone),'config','user.email','test@localhost'],check=True)
+            shutil.copy2(ROOT/'bench/run.sh',clone/'bench/run.sh')
+            agents=clone/'.agents'; agents.mkdir(); (agents/'mcp_config.json').write_text('ORIG'); subprocess.run(['git','-C',str(clone),'add','bench/run.sh'],check=True); subprocess.run(['git','-C',str(clone),'add','-f','.agents/mcp_config.json'],check=True); subprocess.run(['git','-C',str(clone),'commit','-qm','fixture config'],check=True); self.assertIn('.agents/mcp_config.json',subprocess.check_output(['git','-C',str(clone),'ls-tree','-r','--name-only','HEAD'],text=True))
+            bindir=parent/'bin'; bindir.mkdir(); stub=bindir/'agy'; log=parent/'version.log'
+            stub.write_text('#!/bin/sh\nif [ "$1" = "--version" ]; then [ -f .agents/mcp_config.json ] && echo present >> "$AGY_VERSION_LOG" || echo absent >> "$AGY_VERSION_LOG"; echo stub; exit 0; fi\necho \'{"event":"result","result":{"status":"SUCCESS"}}\'\n'); stub.chmod(0o755)
+            home=parent/'home'; (home/'.gemini/config').mkdir(parents=True)
+            for label in ('baseline','lite'):
+                args=['--tool','agy','--task','A','--trial','1','--label',label,'--base','HEAD','--keep']
+                p=self.run_runner(clone,args,home,{'PATH':str(bindir)+':'+__import__('os').environ['PATH'],'AGY_VERSION_LOG':str(log),'BENCH_LITE_BIN':str(stub)})
+                self.assertEqual(p.returncode,0,p.stderr); ws=pathlib.Path(p.stderr.split('kept workspace: ',1)[1].strip()); self.addCleanup(shutil.rmtree,ws.parent,ignore_errors=True)
+                self.assertEqual((ws/'.agents/mcp_config.json').read_text(),'ORIG')
+            self.assertEqual(log.read_text().splitlines(),['present','present'])
+            # A normal archive without an existing .agents file is cleaned before --version.
+            env={'PATH':str(bindir)+':'+__import__('os').environ['PATH'],'AGY_VERSION_LOG':str(log),'BENCH_LITE_BIN':str(stub)}
+            p=self.run_runner(ROOT,['--tool','agy','--task','A','--trial','1','--label','lite','--keep'],home,env)
+            self.assertEqual(p.returncode,0,p.stderr); ws=pathlib.Path(p.stderr.split('kept workspace: ',1)[1].strip()); self.addCleanup(shutil.rmtree,ws.parent,ignore_errors=True)
+            self.assertFalse((ws/'.agents').exists()); self.assertEqual(log.read_text().splitlines()[-1],'absent')
