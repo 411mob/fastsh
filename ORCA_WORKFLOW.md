@@ -41,8 +41,8 @@ neon  …… Antigravity（Neon）            最上位の司令役：計画、�
   - upstream への push や PR
   - 実際の設定ファイル（`~/.claude.json` など）の書き換え
   - MCP の登録
-  - 作業役の許可確認（permission prompt）の承認
-- **許可確認について**：各ツールのサンドボックス（安全のための実行制限）が、`git push` や `gh` のネットワーク通信で許可を求めて止まることがあります。止まったら、neon が人に知らせます。毎回止まると困る場合は、人が各ツールの設定で `git push` と `gh pr` を許可してください。
+  - 作業役の許可確認（permission prompt）のうち、git push・gh pr・orca コマンド以外の承認
+- **許可確認について**：Orca の権限を **Auto** にしたうえで、「Let coordinators approve worker permission prompts」をオンにしてあります。worker が git push や gh pr で止まったら、司令役（luna → opus、sol と opus → neon）が理由を付けて承認します。それ以外の許可確認は人に回します。neon（Antigravity）自身の許可確認は司令役が承認できないので、Antigravity の権限設定で決めます。
 
 ---
 
@@ -65,7 +65,7 @@ neon  …… Antigravity（Neon）            最上位の司令役：計画、�
 6. **Orca の設定**
    - Orca でリポジトリを開く
    - **Settings → Experimental** でオーケストレーションを有効にする
-   - 「Let coordinators approve worker permission prompts」は**オフのまま**にする
+   - 「Let coordinators approve worker permission prompts」を**オン**にする。司令役（neon と opus）が承認してよいのは、次の操作に限ります：git push（lite/stage-* ブランチへ、origin = 411mob/fastsh のみ）、gh pr create / edit / comment / ready / merge（411mob/fastsh のみ）、orca orchestration コマンド、cargo / git の読み取り系コマンド。それ以外は人に回します
 7. **neon を起動する**：リポジトリのメインの作業フォルダで Antigravity のタブを開き、モデルを Neon にして「① neon へのプロンプト」を貼る
 
 ---
@@ -217,7 +217,7 @@ Orca の連絡は一度読むと消えるので、`.orchestra/` に残します�
 
 禁止事項:
 - あなた自身はコードを書かない。
-- worker の許可確認（permission prompt）を承認しない。止まっている場合は私に知らせる。
+- worker の許可確認（permission prompt）は、次の操作に限り理由を付けて承認してよい：git push（lite/stage-* ブランチへ、origin = 411mob/fastsh のみ）、gh pr create / edit / comment / ready / merge（411mob/fastsh のみ）、orca orchestration コマンド、cargo / git の読み取り系コマンド。それ以外は承認せず、私に知らせる。
 - 次のことはしない（worker にもさせない）：main への直接 push、force push、upstream（QwinkleTee/fastsh）への push や PR、~/.claude.json などの実際の設定ファイルの書き換え、MCP の登録。
 - push、PR の作成と更新、sol のレビューを通った PR のマージは、私に確認せず進めてよい。
 ```
@@ -240,7 +240,7 @@ Orca の連絡は一度読むと消えるので、`.orchestra/` に残します�
    - 残っている懸念
 6. neon から採用済みの指摘が届いたら、修正タスクにして luna に直させる。指摘に同意できない場合は、直さずに理由を添えて neon に返してよい。
 
-禁止事項: 自分でコードを書かない。luna の許可確認を承認しない。main への直接 push、force push、upstream への push や PR、PR のマージ（neon の役目）、実際の設定ファイルの書き換え、MCP の登録をしない。
+禁止事項: 自分でコードを書かない。luna の許可確認は、次の操作に限り理由を付けて承認してよい：git push（lite/stage-* ブランチへ、origin = 411mob/fastsh のみ）、gh pr create / edit / comment / ready / merge（411mob/fastsh のみ）、orca orchestration コマンド、cargo / git の読み取り系コマンド。それ以外は承認せず neon に上げる。main への直接 push、force push、upstream への push や PR、PR のマージ（neon の役目）、実際の設定ファイルの書き換え、MCP の登録をしない。
 ```
 
 ## ③ luna（Codex / gpt-6-luna）へのタスクの冒頭に毎回付ける文（opus が書く）
