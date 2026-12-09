@@ -2723,6 +2723,47 @@ mod tests {
         assert!(extract_section_md(md, "FakeHeading").is_none());
     }
 
+    #[test]
+    fn section_find_uses_original_line_numbers() {
+        let md = "one\ntwo\nthree\nsee ## Real Section\nneedle\nend\nseven\neight\nnine\nten\n## Real Section\nneedle\nend\n";
+        let opts = FetchOptions {
+            url: "https://example.test".into(),
+            raw: false,
+            fresh: false,
+            keep_links: false,
+            max_chars: 0,
+            lines: None,
+            find: Some("needle".into()),
+            section: Some("Real Section".into()),
+            query: None,
+            timeout_ms: None,
+            out_file: None,
+        };
+        let out = format_fetched_body(md.into(), &opts);
+        assert!(out.contains("L11"));
+        assert!(!out.contains("L4"));
+    }
+
+    #[test]
+    fn section_lines_use_original_line_numbers() {
+        let md = "one\ntwo\nthree\nfour\nfive\nsix\n## Real Section\na\nb\nc\n";
+        let opts = FetchOptions {
+            url: "https://example.test".into(),
+            raw: false,
+            fresh: false,
+            keep_links: false,
+            max_chars: 0,
+            lines: Some((7, 10)),
+            find: None,
+            section: Some("Real Section".into()),
+            query: None,
+            timeout_ms: None,
+            out_file: None,
+        };
+        let out = format_fetched_body(md.into(), &opts);
+        assert!(out.contains("## Real Section\na\nb\nc"));
+    }
+
     #[tokio::test]
     async fn ssrf_guard_blocks_private_targets_on_redirect_and_allows_direct_loopback() {
         assert!(validate_url_ssrf("http://127.0.0.1:8080/health", true)
