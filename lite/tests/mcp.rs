@@ -172,3 +172,51 @@ fn fetch_blocks_private_ips_and_allows_loopback() {
     t.join().unwrap();
     assert_ne!(v["isError"], true);
 }
+
+fn long_markdown() -> String {
+    (1..=360)
+        .map(|line| match line {
+            1 => "# Top\n".to_string(),
+            180 => "## Middle Part\n".to_string(),
+            354 => "## Tail Part\n".to_string(),
+            _ => format!("Line {line}: {}\n", "x".repeat(60)),
+        })
+        .collect()
+}
+
+fn assert_structural_digest(result: Value) {
+    let text = result["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("Middle Part"), "{text}");
+    assert!(text.contains("Tail Part"), "{text}");
+    assert!(text.contains("180"), "{text}");
+    assert!(text.contains("354"), "{text}");
+    assert!(text.contains('L'), "{text}");
+    assert!(text.len() <= 16_384, "{} bytes", text.len());
+}
+
+#[test]
+fn fetch_long_unfiltered_document_returns_structural_digest() {
+    let root = temp();
+    let body = long_markdown();
+    assert!(body.len() > 16 * 1024);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let t = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0; 1024];
+        let _ = stream.read(&mut request);
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/markdown\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+    });
+    let result = call_with_root("fetch", json!({"url":format!("http://{addr}/")}), &root);
+    t.join().unwrap();
+    assert_structural_digest(result);
+}
+
+#[test]
+fn digest_long_unfiltered_document_returns_structural_digest() {
+    let root = temp();
+    let body = long_markdown();
+    assert!(body.len() > 16 * 1024);
+    fs::write(root.join("long.md"), body).unwrap();
+    assert_structural_digest(call_with_root("digest", json!({"path":"long.md"}), &root));
+}
