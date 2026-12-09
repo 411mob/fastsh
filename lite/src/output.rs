@@ -11,14 +11,8 @@ use crate::digest::{self, JumpHint};
 use crate::web;
 
 pub const DEFAULT_RUN_MAX_OUTPUT_BYTES: usize = 16_384;
-// used by run_batch (stage 4)
-#[allow(dead_code)]
 pub const DEFAULT_BATCH_MAX_OUTPUT_BYTES: usize = 8_800;
-// used by run_batch (stage 4)
-#[allow(dead_code)]
 const MAX_CMD_HEADER_CHARS: usize = 72;
-// used by run_batch (stage 4)
-#[allow(dead_code)]
 const COMPACT_CMD_HEADER_CHARS: usize = 28;
 const OVERFLOW_RETENTION_SECS: u64 = 6 * 3600;
 const OVERFLOW_MAX_FILES: usize = 256;
@@ -510,7 +504,7 @@ fn is_structured_error_line_lower(trimmed: &str, lower: &str) -> bool {
         || lower.contains("]: error")
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn is_structured_error_line(trimmed: &str) -> bool {
     if trimmed.is_empty() {
         return false;
@@ -658,8 +652,6 @@ pub fn fold_compact(input: &str) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CutMode {
     Head,
-    // used by run_batch (stage 4)
-    #[allow(dead_code)]
     HeadTail,
 }
 
@@ -671,14 +663,6 @@ pub(crate) struct BudgetFrame<'a> {
 }
 
 impl<'a> BudgetFrame<'a> {
-    #[allow(dead_code)]
-    pub(crate) fn body_budget(&self, max_bytes: usize) -> usize {
-        if max_bytes == 0 {
-            return 0;
-        }
-        max_bytes.saturating_sub(self.header.len() + self.footer.len())
-    }
-
     pub(crate) fn render(&self, max_bytes: usize, mode: CutMode) -> String {
         self.render_with_note(max_bytes, mode, "")
     }
@@ -829,8 +813,6 @@ fn fit_head_utf8_fence_safe(text: &str, max_bytes: usize) -> String {
     fallback.to_string()
 }
 
-// used by run_batch (stage 4)
-#[allow(dead_code)]
 pub fn truncate_cmd_header(cmd: &str, max_chars: usize) -> String {
     let single_line: String = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
     let count = single_line.chars().count();
@@ -1021,15 +1003,11 @@ pub fn cap_mcp_output(text: String, max_bytes: usize) -> String {
 }
 
 #[derive(Debug, Clone)]
-// used by run_batch (stage 4)
-#[allow(dead_code)]
 pub(crate) struct StreamBody {
     pub stdout: String,
     pub stderr: String,
 }
 
-// used by run_batch (stage 4)
-#[allow(dead_code)]
 impl StreamBody {
     pub(crate) fn from_run(out: &RunOutput, compact: bool) -> Self {
         let clean_stream = |raw: &str| -> String {
@@ -1056,6 +1034,7 @@ impl StreamBody {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.stdout.is_empty() && self.stderr.is_empty()
     }
@@ -1064,6 +1043,7 @@ impl StreamBody {
         !self.stdout.is_empty() && !self.stderr.is_empty()
     }
 
+    #[cfg(test)]
     pub(crate) fn ends_with_newline(&self) -> bool {
         !self.is_empty()
     }
@@ -1120,8 +1100,6 @@ impl StreamBody {
     }
 }
 
-// used by run_batch (stage 4)
-#[allow(dead_code)]
 pub(crate) fn render_source_ref(src: &SourceRef, body: &str, budget: usize) -> String {
     let hint = JumpHint::Web {
         url: src.url.clone(),
@@ -1154,19 +1132,8 @@ pub(crate) fn render_source_ref(src: &SourceRef, body: &str, budget: usize) -> S
     }
 }
 
-// used by run_batch (stage 4)
-#[allow(dead_code)]
 pub struct FormattedOutput {
     pub text: String,
-    // used by run_batch (stage 4)
-    #[allow(dead_code)]
-    pub raw_bytes: usize,
-    // used by run_batch (stage 4)
-    #[allow(dead_code)]
-    pub sent_bytes: usize,
-    // used by run_batch (stage 4)
-    #[allow(dead_code)]
-    pub spilled: bool,
 }
 
 #[cfg(test)]
@@ -1174,8 +1141,7 @@ pub fn format_capped_run(out: &RunOutput, max_bytes: usize, compact: bool) -> St
     format_capped_run_measured(out, max_bytes, compact).text
 }
 
-// used by run_batch (stage 4)
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn format_capped_run_measured(
     out: &RunOutput,
     max_bytes: usize,
@@ -1193,16 +1159,9 @@ pub fn format_capped_run_measured(
             text.push('\n');
         }
         text.push_str(&timing_footer);
-        let sent_bytes = text.len();
-        return FormattedOutput {
-            text,
-            raw_bytes,
-            sent_bytes,
-            spilled: false,
-        };
+        return FormattedOutput { text };
     }
 
-    let is_web_source = out.source_ref.is_some();
     let reserved_footer = if streams.is_empty() {
         timing_footer.clone()
     } else {
@@ -1245,17 +1204,9 @@ pub fn format_capped_run_measured(
         .render(max_bytes, CutMode::HeadTail)
     };
 
-    let sent_bytes = text.len();
-    FormattedOutput {
-        text,
-        raw_bytes,
-        sent_bytes,
-        spilled: !is_web_source,
-    }
+    FormattedOutput { text }
 }
 
-// used by run_batch (stage 4)
-#[allow(dead_code)]
 fn digest_local_output(
     streams: &StreamBody,
     exit_failed: bool,
@@ -1363,8 +1314,7 @@ fn digest_local_output(
     }
 }
 
-// used by run_batch (stage 4)
-#[allow(dead_code)]
+#[cfg(test)]
 fn digest_for_run(out: &RunOutput, streams: &StreamBody, body_budget: usize) -> String {
     if body_budget == 0 {
         return String::new();
@@ -1403,8 +1353,6 @@ pub fn format_budgeted_batch(
     format_budgeted_batch_measured(batch, jobs, total_budget, compact).text
 }
 
-// used by run_batch (stage 4)
-#[allow(dead_code)]
 pub fn format_budgeted_batch_measured(
     batch: &BatchOutput,
     jobs: &[BatchJob],
@@ -1523,13 +1471,7 @@ pub fn format_budgeted_batch_measured(
     if total_budget == 0 || raw_len <= total_budget {
         let bodies: Vec<String> = streams_list.iter().map(|s| s.render_combined()).collect();
         let text = assemble_with(&headers, &bodies, None);
-        let len = text.len();
-        return FormattedOutput {
-            text,
-            raw_bytes: len,
-            sent_bytes: len,
-            spilled: false,
-        };
+        return FormattedOutput { text };
     }
 
     // Build complete raw output once AND record exact 0-based line offset for each job body
@@ -1550,7 +1492,6 @@ pub fn format_budgeted_batch_measured(
     }
     raw_full.push_str(&batch_footer);
 
-    let raw_full_bytes = raw_full.len();
     let spill_path = save_overflow_file(&raw_full);
     let (spill_path_str, spill_note) = match &spill_path {
         Ok(p) => {
@@ -1632,13 +1573,7 @@ pub fn format_budgeted_batch_measured(
 
     let assembled = assemble_with(&headers, &capped_bodies, Some(&footer_hint));
     if assembled.len() <= total_budget {
-        let sent_bytes = assembled.len();
-        return FormattedOutput {
-            text: assembled,
-            raw_bytes: raw_full_bytes,
-            sent_bytes,
-            spilled: true,
-        };
+        return FormattedOutput { text: assembled };
     }
 
     // Tight budget fallback: preserve short jobs (alloc[i].is_some()) and only shrink oversized bodies
@@ -1657,22 +1592,10 @@ pub fn format_budgeted_batch_measured(
         .collect();
     let retry = assemble_with(&headers, &compacted_bodies, Some(&footer_hint));
     if retry.len() <= total_budget {
-        let sent_bytes = retry.len();
-        return FormattedOutput {
-            text: retry,
-            raw_bytes: raw_full_bytes,
-            sent_bytes,
-            spilled: true,
-        };
+        return FormattedOutput { text: retry };
     }
     let text = truncate_head_tail_strict(&assembled, total_budget, &spill_note);
-    let sent_bytes = text.len();
-    FormattedOutput {
-        text,
-        raw_bytes: raw_full_bytes,
-        sent_bytes,
-        spilled: true,
-    }
+    FormattedOutput { text }
 }
 
 #[cfg(test)]
@@ -1693,9 +1616,6 @@ mod tests {
             web_tag: None,
             hint: None,
             source_ref: None,
-            web_raw_bytes: 0,
-            web_hits: 0,
-            web_cached_hits: 0,
         }
     }
 
@@ -1760,26 +1680,14 @@ mod tests {
             BatchJob {
                 id: None,
                 cmd: "short_one".into(),
-                cwd: None,
-                timeout_ms: None,
-                after: vec![],
-                after_any: vec![],
             },
             BatchJob {
                 id: None,
                 cmd: "huge_one".into(),
-                cwd: None,
-                timeout_ms: None,
-                after: vec![],
-                after_any: vec![],
             },
             BatchJob {
                 id: None,
                 cmd: "short_two".into(),
-                cwd: None,
-                timeout_ms: None,
-                after: vec![],
-                after_any: vec![],
             },
         ];
         let huge = (0..1000)
@@ -1874,10 +1782,6 @@ mod tests {
             jobs.push(BatchJob {
                 id: Some(format!("s{i:02}")),
                 cmd,
-                cwd: None,
-                timeout_ms: None,
-                after: vec![],
-                after_any: vec![],
             });
             results.push(Ok(mk_run(&body)));
         }
@@ -1891,10 +1795,6 @@ mod tests {
         jobs.push(BatchJob {
             id: Some("bld".into()),
             cmd: "cargo build".into(),
-            cwd: None,
-            timeout_ms: None,
-            after: vec![],
-            after_any: vec![],
         });
         results.push(Ok(mk_run(&build_log)));
 
@@ -1906,10 +1806,6 @@ mod tests {
         jobs.push(BatchJob {
             id: Some("md".into()),
             cmd: "cat spec.md".into(),
-            cwd: None,
-            timeout_ms: None,
-            after: vec![],
-            after_any: vec![],
         });
         results.push(Ok(mk_run(&local_md)));
 
@@ -1924,10 +1820,6 @@ mod tests {
         jobs.push(BatchJob {
             id: Some("rs".into()),
             cmd: "cat src/engine.rs".into(),
-            cwd: None,
-            timeout_ms: None,
-            after: vec![],
-            after_any: vec![],
         });
         results.push(Ok(mk_run(&local_rs)));
 
@@ -1955,10 +1847,6 @@ mod tests {
         jobs.push(BatchJob {
             id: Some("wa".into()),
             cmd: format!("fetch {long_url_a}"),
-            cwd: None,
-            timeout_ms: None,
-            after: vec![],
-            after_any: vec![],
         });
         results.push(Ok(run_web_a));
 
@@ -1985,10 +1873,6 @@ mod tests {
         jobs.push(BatchJob {
             id: Some("wb".into()),
             cmd: format!("fetch {long_url_b} --query watcher"),
-            cwd: None,
-            timeout_ms: None,
-            after: vec![],
-            after_any: vec![],
         });
         results.push(Ok(run_web_b));
 
@@ -2068,10 +1952,6 @@ mod tests {
             .map(|i| BatchJob {
                 id: Some(format!("j{i}")),
                 cmd: format!("echo {i}"),
-                cwd: None,
-                timeout_ms: None,
-                after: vec![],
-                after_any: vec![],
             })
             .collect();
         let batch = BatchOutput {
@@ -2151,10 +2031,6 @@ mod tests {
             batch_jobs.push(BatchJob {
                 id: Some(format!("j{i}")),
                 cmd: format!("echo big_{i}"),
-                cwd: None,
-                timeout_ms: None,
-                after: vec![],
-                after_any: vec![],
             });
             let big = (0..120)
                 .map(|k| format!("job {i} regular output line {k:03} filler content\n"))
@@ -2171,10 +2047,6 @@ mod tests {
         batch_jobs.push(BatchJob {
             id: Some("fail".into()),
             cmd: "cargo check".into(),
-            cwd: None,
-            timeout_ms: None,
-            after: vec![],
-            after_any: vec![],
         });
         batch_results.push(Ok(fail_run));
 

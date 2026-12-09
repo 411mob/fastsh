@@ -270,10 +270,6 @@ impl super::Lite {
             .map(|cmd| BatchJob {
                 id: None,
                 cmd: cmd.clone(),
-                cwd: None,
-                timeout_ms: None,
-                after: vec![],
-                after_any: vec![],
             })
             .collect();
         let text = output::cap_mcp_output(

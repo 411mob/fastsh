@@ -1196,16 +1196,9 @@ fn find_chunk_breadcrumb(chunks: &[Chunk], line_1based: usize) -> Option<&str> {
 
 #[derive(Debug, Clone)]
 pub enum JumpHint {
-    Web {
-        url: String,
-        compact_only: bool,
-    },
+    Web { url: String, compact_only: bool },
     // kept from fastsh
-    #[allow(dead_code)]
-    SpillFile {
-        path: String,
-        is_batch: bool,
-    },
+    SpillFile { path: String, is_batch: bool },
     None,
 }
 

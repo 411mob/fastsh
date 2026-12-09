@@ -14,12 +14,10 @@ use rmcp::{
 use std::{env, fs, os::fd::OwnedFd, path::PathBuf, sync::Arc};
 
 struct Lite {
-    #[allow(dead_code)]
+    #[allow(dead_code)] // read by rmcp tool_handler macro
     tool_router: ToolRouter<Self>,
     root: PathBuf,
-    #[allow(dead_code)]
     raw_root: PathBuf,
-    #[allow(dead_code)]
     root_fd: Arc<OwnedFd>,
 }
 

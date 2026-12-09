@@ -10,7 +10,6 @@ use std::{
 
 const LIMIT: usize = 8 * 1024 * 1024;
 
-#[allow(dead_code)]
 pub(crate) fn run_one(cmd: &str, dir_fd: RawFd, timeout: Duration) -> RunOutput {
     let start = Instant::now();
     let mut c = Command::new("/bin/zsh");
@@ -110,12 +109,8 @@ fn output(
         web_tag: None,
         hint: None,
         source_ref: None,
-        web_raw_bytes: 0,
-        web_hits: 0,
-        web_cached_hits: 0,
     }
 }
-#[allow(dead_code)]
 pub(crate) async fn run_all(cmds: &[String], dir_fd: RawFd, timeout: Duration) -> BatchOutput {
     let start = Instant::now();
     let tasks = cmds.iter().map(|cmd| {
