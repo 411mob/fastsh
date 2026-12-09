@@ -1,0 +1,10 @@
+This repository is a checkout of fastsh. The directory bench_task/fence_crate/ is a small standalone Rust crate (no dependencies) that contains a copy of fastsh's Markdown code-fence tracker.
+
+Bug report: FenceTracker does not recognise a closing fence that is longer than the opening fence. For example, after feeding the lines
+    ```
+    let x = 1;
+    ````
+    after
+the tracker still reports the line "after" as being inside a code block. Under CommonMark, a closing fence must use the same character as the opening fence and be at least as long, so the four-backtick line closes the block and "after" is outside it. A closing fence of the same length must keep working, and a shorter fence must still not close the block.
+
+Find the cause and fix it in bench_task/fence_crate/src/lib.rs with the smallest reasonable change. Do not modify anything outside bench_task/fence_crate/. Do not delete or weaken existing tests. When you are done, `cargo test --offline` run inside bench_task/fence_crate/ must pass. Reply with one short paragraph describing the cause and the fix.

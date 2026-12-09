@@ -1,0 +1,93 @@
+{
+  "label": "baseline",
+  "tool": "codex",
+  "task": "C",
+  "trial": 3,
+  "base_commit": "0a86c95dd3e59c4781b5206eeb4077822f6051f4",
+  "runner_commit": "65c5e3bc759b24a2d52286d93fa411919f23e84a",
+  "cli_version": "codex-cli 0.175.0",
+  "model_requested": "gpt-6.2-sol",
+  "model_reported": null,
+  "permission_mode": "workspace-write+network",
+  "permission_denials": null,
+  "started_at": "2026-12-09T11:24:52Z",
+  "ended_at": "2026-12-09T11:25:15Z",
+  "elapsed_s": 23.5,
+  "exit_code": 0,
+  "timed_out": false,
+  "turns": 5,
+  "tool_calls": 4,
+  "tokens": {
+    "input": 18679,
+    "output": 370,
+    "cache_read": 129408,
+    "cache_write": 0,
+    "input_total": 148087
+  },
+  "grade": {
+    "task": "C",
+    "pass": true,
+    "score": 5,
+    "max": 5,
+    "items": [
+      {
+        "id": "q1",
+        "ok": true
+      },
+      {
+        "id": "q2",
+        "ok": true
+      },
+      {
+        "id": "q3",
+        "ok": true
+      },
+      {
+        "id": "q4",
+        "ok": true
+      },
+      {
+        "id": "q5",
+        "ok": true
+      }
+    ],
+    "error": null
+  },
+  "pass": true,
+  "os": "26.6.2 arm64",
+  "parse_warnings": [],
+  "tool_breakdown": {
+    "web_search": 3,
+    "command_execution": 1
+  },
+  "web_targets": {
+    "attempted": [
+      "https://doc.rust-lang.org/std/option/enum.Option.html"
+    ],
+    "opened": [
+      "https://doc.rust-lang.org/std/option/enum.Option.html"
+    ],
+    "seen_in_results": [
+      "https://doc.rust-lang.org/std/option/enum.Option.html",
+      "https://doc.rust-lang.org/std/vec/struct.Vec.html",
+      "https://doc.rust-lang.org/book/ch03-02-data-types.html",
+      "https://doc.rust-lang.org/reference/tokens.html"
+    ],
+    "other_attempted": 0,
+    "other_opened": 0,
+    "other_seen": 0
+  },
+  "web_search_actions": {
+    "find_in_page": 2,
+    "other": 1
+  },
+  "c_pages_opened": {
+    "count": 1,
+    "urls": [
+      "https://doc.rust-lang.org/std/option/enum.Option.html"
+    ]
+  },
+  "completed": true,
+  "workspace_mode": "clone-with-history",
+  "terminal_ok": true
+}

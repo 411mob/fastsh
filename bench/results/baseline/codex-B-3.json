@@ -1,0 +1,87 @@
+{
+  "label": "baseline",
+  "tool": "codex",
+  "task": "B",
+  "trial": 3,
+  "base_commit": "0a86c95dd3e59c4781b5206eeb4077822f6051f4",
+  "runner_commit": "65c5e3bc759b24a2d52286d93fa411919f23e84a",
+  "cli_version": "codex-cli 0.175.0",
+  "model_requested": "gpt-6.2-sol",
+  "model_reported": null,
+  "permission_mode": "workspace-write+network",
+  "permission_denials": null,
+  "started_at": "2026-12-09T11:23:59Z",
+  "ended_at": "2026-12-09T11:24:24Z",
+  "elapsed_s": 24.5,
+  "exit_code": 0,
+  "timed_out": false,
+  "turns": 4,
+  "tool_calls": 3,
+  "tokens": {
+    "input": 9270,
+    "output": 827,
+    "cache_read": 62592,
+    "cache_write": 0,
+    "input_total": 71862
+  },
+  "grade": {
+    "task": "B",
+    "pass": true,
+    "score": 10,
+    "max": 10,
+    "items": [
+      {
+        "id": "functions.fence_marker",
+        "ok": true
+      },
+      {
+        "id": "functions.truncate_utf8_fence_safe",
+        "ok": true
+      },
+      {
+        "id": "functions.classify_doc",
+        "ok": true
+      },
+      {
+        "id": "functions.check_path_within_root",
+        "ok": true
+      },
+      {
+        "id": "functions.fit_utf8_fence_safe",
+        "ok": true
+      },
+      {
+        "id": "log.fail_count",
+        "ok": true
+      },
+      {
+        "id": "log.top_error_code",
+        "ok": true
+      },
+      {
+        "id": "log.pass_total_ms",
+        "ok": true
+      },
+      {
+        "id": "log.slowest3",
+        "ok": true
+      },
+      {
+        "id": "log.flaky_count",
+        "ok": true
+      }
+    ],
+    "error": null
+  },
+  "pass": true,
+  "os": "26.6.2 arm64",
+  "parse_warnings": [],
+  "tool_breakdown": {
+    "command_execution": 3
+  },
+  "web_targets": null,
+  "web_search_actions": null,
+  "completed": true,
+  "workspace_mode": "clone-with-history",
+  "terminal_ok": true
+}

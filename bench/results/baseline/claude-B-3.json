@@ -1,0 +1,84 @@
+{
+  "label": "baseline",
+  "tool": "claude",
+  "task": "B",
+  "trial": 3,
+  "base_commit": "0a86c95dd3e59c4781b5206eeb4077822f6051f4",
+  "runner_commit": "65c5e3bc759b24a2d52286d93fa411919f23e84a",
+  "cli_version": "2.1.340 (Claude Code)",
+  "model_requested": "claude-opus-5-5",
+  "model_reported": "claude-opus-5-5",
+  "permission_mode": "acceptEdits+sandbox",
+  "permission_denials": 3,
+  "started_at": "2026-12-09T11:23:29Z",
+  "ended_at": "2026-12-09T11:23:58Z",
+  "elapsed_s": 28.8,
+  "exit_code": 0,
+  "timed_out": false,
+  "turns": 8,
+  "tool_calls": null,
+  "tokens": {
+    "input": 14,
+    "output": 3083,
+    "cache_read": 174849,
+    "cache_write": 19908,
+    "input_total": 194771
+  },
+  "grade": {
+    "task": "B",
+    "pass": true,
+    "score": 10,
+    "max": 10,
+    "items": [
+      {
+        "id": "functions.fence_marker",
+        "ok": true
+      },
+      {
+        "id": "functions.truncate_utf8_fence_safe",
+        "ok": true
+      },
+      {
+        "id": "functions.classify_doc",
+        "ok": true
+      },
+      {
+        "id": "functions.check_path_within_root",
+        "ok": true
+      },
+      {
+        "id": "functions.fit_utf8_fence_safe",
+        "ok": true
+      },
+      {
+        "id": "log.fail_count",
+        "ok": true
+      },
+      {
+        "id": "log.top_error_code",
+        "ok": true
+      },
+      {
+        "id": "log.pass_total_ms",
+        "ok": true
+      },
+      {
+        "id": "log.slowest3",
+        "ok": true
+      },
+      {
+        "id": "log.flaky_count",
+        "ok": true
+      }
+    ],
+    "error": null
+  },
+  "pass": true,
+  "os": "26.6.2 arm64",
+  "parse_warnings": [],
+  "tool_breakdown": null,
+  "web_targets": null,
+  "completed": true,
+  "workspace_mode": "clone-with-history",
+  "terminal_ok": true
+}

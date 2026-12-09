@@ -1,0 +1,61 @@
+{
+  "label": "baseline",
+  "tool": "codex",
+  "task": "C",
+  "trial": 1,
+  "base_commit": "0a86c95dd3e59c4781b5206eeb4077822f6051f4",
+  "runner_commit": "65c5e3bc759b24a2d52286d93fa411919f23e84a",
+  "cli_version": "codex-cli 0.175.0",
+  "model_requested": "gpt-6.2-sol",
+  "model_reported": null,
+  "permission_mode": "workspace-write+network",
+  "permission_denials": null,
+  "started_at": "2026-12-09T10:56:27Z",
+  "ended_at": "2026-12-09T10:57:06Z",
+  "elapsed_s": 18.9,
+  "exit_code": 1,
+  "timed_out": false,
+  "turns": null,
+  "tool_calls": 1,
+  "tokens": {
+    "input": null,
+    "output": null,
+    "cache_read": null,
+    "cache_write": null,
+    "input_total": null
+  },
+  "grade": {
+    "task": "C",
+    "pass": false,
+    "score": 0,
+    "max": 5,
+    "items": [
+      {
+        "id": "q1",
+        "ok": false
+      },
+      {
+        "id": "q2",
+        "ok": false
+      },
+      {
+        "id": "q3",
+        "ok": false
+      },
+      {
+        "id": "q4",
+        "ok": false
+      },
+      {
+        "id": "q5",
+        "ok": false
+      }
+    ],
+    "error": "missing_answer"
+  },
+  "pass": false,
+  "os": "26.6.2 arm64",
+  "parse_warnings": [
+    "no turn.completed usage events"
+  ]
+}

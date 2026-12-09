@@ -1,0 +1,35 @@
+{
+  "sha256": "13a3301969b835354ec623cca669195469e686a02ea864450d5bad2be662a4d9",
+  "lines": 40000,
+  "fail_count": 6036,
+  "top_error_code": "E1001",
+  "pass_total_ms": 126190049,
+  "slowest3": [
+    "suite_0::mod_0::test_002",
+    "suite_0::mod_0::test_003",
+    "suite_0::mod_0::test_004"
+  ],
+  "flaky_count": 500,
+  "functions": {
+    "fence_marker": {
+      "file": "src/digest.rs",
+      "line": 14
+    },
+    "truncate_utf8_fence_safe": {
+      "file": "src/digest.rs",
+      "line": 66
+    },
+    "classify_doc": {
+      "file": "src/digest.rs",
+      "line": 479
+    },
+    "check_path_within_root": {
+      "file": "src/shell/fence.rs",
+      "line": 212
+    },
+    "fit_utf8_fence_safe": {
+      "file": "src/output.rs",
+      "line": 730
+    }
+  }
+}
