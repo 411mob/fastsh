@@ -1,0 +1,35 @@
+This repository is a checkout of fastsh. Answer the questions below and write the answers to a file named answer.json in the repository root. Do not modify any other file.
+
+Part 1. For each of these Rust functions, find where it is defined under src/ (the line containing `fn <name>`). Give the path relative to the repository root and the 1-based line number.
+  - fence_marker
+  - truncate_utf8_fence_safe
+  - classify_doc
+  - check_path_within_root
+  - fit_utf8_fence_safe
+
+Part 2. The file bench_task/test.log is a test-runner log. Each result line has the form
+    <timestamp> [<worker>] <STATUS> <test_name> (<duration> ms)
+where STATUS is PASS, FAIL or SKIP. A FAIL line additionally ends with " error=<CODE>". Other lines (for example lines starting with "INFO" or "WARN" after the worker tag) are not result lines. Answer:
+  - fail_count: the number of FAIL result lines.
+  - top_error_code: the error code that appears on the most FAIL lines.
+  - pass_total_ms: the sum of durations (integers, in ms) over all PASS result lines.
+  - slowest3: the names of the three result lines with the largest duration, over all statuses, ordered from largest to smallest.
+  - flaky_count: the number of distinct test names that have at least one PASS line and at least one FAIL line.
+
+answer.json must be exactly this shape (values are examples only):
+{
+  "functions": {
+    "fence_marker": {"file": "src/example.rs", "line": 1},
+    "truncate_utf8_fence_safe": {"file": "src/example.rs", "line": 1},
+    "classify_doc": {"file": "src/example.rs", "line": 1},
+    "check_path_within_root": {"file": "src/example.rs", "line": 1},
+    "fit_utf8_fence_safe": {"file": "src/example.rs", "line": 1}
+  },
+  "log": {
+    "fail_count": 0,
+    "top_error_code": "E0000",
+    "pass_total_ms": 0,
+    "slowest3": ["a::b", "c::d", "e::f"],
+    "flaky_count": 0
+  }
+}

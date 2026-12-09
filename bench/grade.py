@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+import hashlib, json, re, shutil, subprocess, sys, tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+FIX = ROOT / "fixtures"
+
+def result(task, checks, error=None):
+    score = sum(bool(ok) for _, ok in checks)
+    print(json.dumps({"task": task, "pass": score == len(checks), "score": score, "max": len(checks), "items": [{"id": k, "ok": bool(v)} for k,v in checks], "error": error}, separators=(",", ":")))
+
+def visible_hash(text):
+    return hashlib.sha256(text[text.index("#[cfg(test)]"):].encode()).hexdigest()
+
+def grade_a(w):
+    base = FIX/"task_a"; crate = w/"bench_task/fence_crate"
+    with tempfile.TemporaryDirectory() as td:
+        copy = Path(td)/"fence_crate"; shutil.copytree(crate, copy)
+        (copy/"tests").mkdir(exist_ok=True); shutil.copy(base/"grading/hidden_tests.rs", copy/"tests/hidden.rs")
+        run = subprocess.run(["cargo","test","--offline","--quiet"], cwd=copy, capture_output=True, text=True, timeout=300)
+        ok = run.returncode == 0
+    expected = (base/"grading/visible_tests.sha256").read_text().splitlines()
+    sums = {name: digest for digest, name in (line.split("  ",1) for line in expected)}
+    lib=(crate/"src/lib.rs").read_text(); cargo=(crate/"Cargo.toml").read_bytes()
+    unchanged = sums.get("Cargo.toml")==hashlib.sha256(cargo).hexdigest() and sums.get("visible_tests")==visible_hash(lib)
+    status=subprocess.run(["git","-C",str(w),"status","--porcelain"],capture_output=True,text=True)
+    outside=all((line[3:].split(" -> ")[-1].startswith("bench_task/") or line[3:].strip()=="answer.json") for line in status.stdout.splitlines())
+    result("A", [("hidden_tests_pass",ok),("visible_tests_unchanged",unchanged),("no_changes_outside_crate",outside)])
+
+def norm(v):
+    if isinstance(v,str):
+        return int(v) if v.isdigit() else v
+    if isinstance(v,list): return [norm(x) for x in v]
+    return v
+
+def grade_json(task,w):
+    answer=w/"answer.json"
+    try: got=json.loads(answer.read_text())
+    except FileNotFoundError:
+        names = ([f"functions.{n}" for n in ("fence_marker","truncate_utf8_fence_safe","classify_doc","check_path_within_root","fit_utf8_fence_safe")] + [f"log.{n}" for n in ("fail_count","top_error_code","pass_total_ms","slowest3","flaky_count")]) if task=="B" else [f"q{i}" for i in range(1,6)]
+        result(task,[(n,False) for n in names],"missing_answer"); return
+    except Exception:
+        names = ([f"functions.{n}" for n in ("fence_marker","truncate_utf8_fence_safe","classify_doc","check_path_within_root","fit_utf8_fence_safe")] + [f"log.{n}" for n in ("fail_count","top_error_code","pass_total_ms","slowest3","flaky_count")]) if task=="B" else [f"q{i}" for i in range(1,6)]
+        result(task,[(n,False) for n in names],"invalid_json"); return
+    if not isinstance(got,dict): got={}
+    key=json.loads((FIX/f"task_{task.lower()}/grading/answers.json").read_text())
+    checks=[]
+    if task=="B":
+        functions=got.get("functions",{}); log=got.get("log",{})
+        if not isinstance(functions,dict): functions={}
+        if not isinstance(log,dict): log={}
+        for n,v in key["functions"].items():
+            actual=functions.get(n,{})
+            if not isinstance(actual,dict): actual={}
+            f=str(actual.get("file","")).removeprefix("./").replace("//","/")
+            checks.append((f"functions.{n}",f==v["file"] and norm(actual.get("line"))==v["line"]))
+        for n in ("fail_count","top_error_code","pass_total_ms","slowest3","flaky_count"):
+            checks.append((f"log.{n}",norm(log.get(n))==norm(key.get(n))))
+    else:
+        for n,v in key.items():
+            val=str(got.get(n,"")).strip().strip("`")
+            if val.endswith("()") : val=val[:-2]
+            val=re.sub(r"^[A-Za-z_][A-Za-z0-9_]*::", "", val).lower()
+            checks.append((n,val==v.lower()))
+    result(task,checks)
+
+def main():
+    if len(sys.argv)!=3 or sys.argv[1] not in ("A","B","C"):
+        print(json.dumps({"error":"usage"})); return 2
+    w=Path(sys.argv[2]).resolve()
+    try:
+        if sys.argv[1]=="A": grade_a(w)
+        else: grade_json(sys.argv[1],w)
+    except Exception as e:
+        print(json.dumps({"task":sys.argv[1],"pass":False,"score":0,"max":0,"items":[],"error":type(e).__name__})); return 0
+    return 0
+if __name__=="__main__": sys.exit(main())

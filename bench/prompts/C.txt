@@ -1,0 +1,17 @@
+Read these official Rust documentation pages and answer the questions below from them. Write the answers to a file named answer.json in the current working directory. Do not modify any other file.
+
+Pages:
+  1. https://doc.rust-lang.org/std/option/enum.Option.html
+  2. https://doc.rust-lang.org/std/vec/struct.Vec.html
+  3. https://doc.rust-lang.org/book/ch03-02-data-types.html
+  4. https://doc.rust-lang.org/reference/tokens.html
+
+Questions (answer each with a single short token, no explanation):
+  q1. Which method of Option<T> transforms Some(v) into Ok(v) and None into Err(err), taking the error value err directly (not a closure)? Give the method name only.
+  q2. Which method of Vec<T> removes the element at a given index and replaces it with the last element of the vector, in O(1) time? Give the method name only.
+  q3. According to the Rust book, what is the default integer type when the type is not otherwise constrained?
+  q4. According to the Rust book, what is the default floating-point type?
+  q5. According to the Rust Reference, which prefix introduces a binary integer literal (for example the literal for the value 5 written in base 2)? Give the prefix only.
+
+answer.json must be exactly this shape (values are examples only):
+{"q1": "name", "q2": "name", "q3": "type", "q4": "type", "q5": "0x"}
