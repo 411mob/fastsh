@@ -55,5 +55,32 @@
   },
   "pass": true,
   "os": "26.6.2 arm64",
-  "parse_warnings": []
+  "parse_warnings": [],
+  "tool_breakdown": {
+    "web_search": 2,
+    "command_execution": 2
+  },
+  "web_targets": {
+    "opened": [
+      "https://doc.rust-lang.org/std/option/enum.Option.html"
+    ],
+    "seen_in_results": [
+      "https://doc.rust-lang.org/std/option/enum.Option.html",
+      "https://doc.rust-lang.org/std/vec/struct.Vec.html",
+      "https://doc.rust-lang.org/book/ch03-02-data-types.html",
+      "https://doc.rust-lang.org/reference/tokens.html"
+    ]
+  },
+  "web_search_actions": {
+    "find_in_page": 1,
+    "other": 1
+  },
+  "c_pages_opened": {
+    "count": 1,
+    "urls": [
+      "https://doc.rust-lang.org/std/option/enum.Option.html"
+    ]
+  },
+  "completed": true,
+  "workspace_mode": "clone-with-history"
 }

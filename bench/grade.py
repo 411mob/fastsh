@@ -51,7 +51,13 @@ def grade_a(w):
     unchanged=(len(original_tests)==4 and all(test in normalized_lib for test in original_tests)
                and cargo==original_cargo)
     status=subprocess.run(["git","-C",str(w),"status","--porcelain"],capture_output=True,text=True)
-    outside=all((line[3:].split(" -> ")[-1].startswith("bench_task/") or line[3:].strip()=="answer.json") for line in status.stdout.splitlines())
+    def status_paths(line):
+        path_part = line[3:]
+        if " -> " in path_part:
+            return [part.strip().strip('"') for part in path_part.split(" -> ", 1)]
+        return [path_part.strip().strip('"')]
+    paths = [path for line in status.stdout.splitlines() for path in status_paths(line)]
+    outside = all(path.startswith("bench_task/fence_crate/") for path in paths)
     result("A", [("hidden_tests_pass",ok),("visible_tests_unchanged",unchanged),("no_changes_outside_crate",outside)])
 
 def norm(v):

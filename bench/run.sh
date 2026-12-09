@@ -26,9 +26,8 @@ TMPROOT=$(cd "$TMPROOT" && pwd -P)
 WS="$TMPROOT/ws"
 cleanup() { if ((KEEP)); then echo "kept workspace: $WS" >&2; else rm -rf "$TMPROOT"; fi; }
 trap cleanup EXIT
-git clone --quiet --no-hardlinks "$ROOT" "$WS"
-git -C "$WS" checkout --quiet --detach "$BASE"
-git -C "$WS" remote remove origin
+mkdir -p "$WS"
+git -C "$ROOT" archive --format=tar "$BASE" | tar -x -C "$WS"
 rm -rf "$WS/bench" "$WS/CLAUDE.md" "$WS/AGENTS.md" "$WS/.orchestra"
 mkdir -p "$WS/bench_task"
 cp -R "$ROOT/bench/fixtures/task_$(printf '%s' "$TASK" | tr '[:upper:]' '[:lower:]')/input/." "$WS/bench_task/"
@@ -39,6 +38,7 @@ if [[ $TASK == B ]]; then
   ACTUAL=$(shasum -a 256 "$WS/bench_task/test.log" | awk '{print $1}')
   [[ $ACTUAL == "$EXPECTED" ]] || { echo "fixture sha256 mismatch: $ACTUAL" >&2; exit 3; }
 fi
+git -C "$WS" init -q
 git -C "$WS" add -A
 GIT_AUTHOR_DATE=2026-01-01T00:00:00Z GIT_COMMITTER_DATE=2026-01-01T00:00:00Z git -C "$WS" -c user.name=bench -c user.email=bench@localhost commit --quiet -m "benchmark setup"
 PROMPT=$(<"$ROOT/bench/prompts/$TASK.txt")
@@ -46,7 +46,7 @@ ARGS=()
 if [[ $TOOL == claude ]]; then
   MODEL=${BENCH_CLAUDE_MODEL:-claude-opus-5-5}
   PERMISSION_MODE=acceptEdits+sandbox
-  ARGS=(claude -p "$PROMPT" --output-format json --model "$MODEL" --no-session-persistence --permission-mode acceptEdits --settings '{"sandbox":{"enabled":true,"autoAllowBashIfSandboxed":true}}' --allowedTools WebFetch WebSearch)
+  ARGS=(claude -p "$PROMPT" --output-format stream-json --verbose --model "$MODEL" --no-session-persistence --permission-mode acceptEdits --settings '{"sandbox":{"enabled":true,"autoAllowBashIfSandboxed":true}}' --allowedTools WebFetch WebSearch)
   [[ -z ${BENCH_CLAUDE_EXTRA_ARGS:-} ]] || read -r -a EXTRA <<<"$BENCH_CLAUDE_EXTRA_ARGS"
 else
   MODEL=${BENCH_CODEX_MODEL:-gpt-6.2-sol}
@@ -105,4 +105,4 @@ ELAPSED=$(python3 -c 'import sys;print(f"{float(sys.argv[2])-float(sys.argv[1]):
 CLI_VERSION=null
 if ! ((DRY)); then CLI_VERSION=$("$TOOL" --version 2>/dev/null | head -n 1 || true); fi
 GRADE=$("$ROOT/bench/grade.sh" "$TASK" "$WS")
-python3 -I "$ROOT/bench/summarize.py" parse --raw "$RAW" --out "$OUTDIR/$TOOL-$TASK-$TRIAL.json" --grade "$GRADE" --tool "$TOOL" --task "$TASK" --trial "$TRIAL" --label "$LABEL" --base "$BASE" --runner "$RUNNER_COMMIT" --model "$MODEL" --version "$CLI_VERSION" --permission-mode "$PERMISSION_MODE" --started "$STARTED" --ended "$ENDED" --elapsed "$ELAPSED" --exit-code "$EXIT" --timed-out "$TIMED" --dry-run "$DRY" --command "${COMMAND_TEXT:-}" --wall-start "$WALL_START" --wall-end "$WALL_END"
+python3 -I "$ROOT/bench/summarize.py" parse --raw "$RAW" --out "$OUTDIR/$TOOL-$TASK-$TRIAL.json" --grade "$GRADE" --tool "$TOOL" --task "$TASK" --trial "$TRIAL" --label "$LABEL" --base "$BASE" --runner "$RUNNER_COMMIT" --model "$MODEL" --version "$CLI_VERSION" --permission-mode "$PERMISSION_MODE" --started "$STARTED" --ended "$ENDED" --elapsed "$ELAPSED" --exit-code "$EXIT" --timed-out "$TIMED" --dry-run "$DRY" --command "${COMMAND_TEXT:-}" --wall-start "$WALL_START" --wall-end "$WALL_END" --workspace-mode archive-single-commit

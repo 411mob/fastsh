@@ -75,5 +75,12 @@
   },
   "pass": true,
   "os": "26.6.2 arm64",
-  "parse_warnings": []
+  "parse_warnings": [],
+  "tool_breakdown": {
+    "command_execution": 4
+  },
+  "web_targets": null,
+  "web_search_actions": null,
+  "completed": true,
+  "workspace_mode": "clone-with-history"
 }
