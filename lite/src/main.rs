@@ -5,7 +5,9 @@ mod tools;
 mod web;
 
 use rmcp::{
-    handler::server::tool::ToolRouter, model::ServerConfig, tool_handler, ServerHandler, ServiceExt,
+    handler::server::tool::ToolRouter,
+    model::{ServerCapabilities, ServerConfig},
+    tool_handler, ServerHandler, ServiceExt,
 };
 use std::{env, path::PathBuf};
 
@@ -18,10 +20,9 @@ struct Lite {
 #[tool_handler]
 impl ServerHandler for Lite {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::default().with_server_info(rmcp::model::Implementation::new(
-            "fastsh-lite",
-            env!("CARGO_PKG_VERSION"),
-        ))
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_server_info(
+            rmcp::model::Implementation::new("fastsh-lite", env!("CARGO_PKG_VERSION")),
+        )
     }
 }
 
@@ -31,7 +32,13 @@ async fn main() -> anyhow::Result<()> {
     let mut root = None;
     while let Some(a) = args.next() {
         if a == "--root" {
-            root = args.next().map(PathBuf::from);
+            match args.next() {
+                Some(value) if !value.is_empty() => root = Some(PathBuf::from(value)),
+                _ => {
+                    eprintln!("--root requires a non-empty value");
+                    std::process::exit(2);
+                }
+            }
         }
     }
     let p = root

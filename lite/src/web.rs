@@ -2373,7 +2373,7 @@ fn strip_doc_links_for_display(
     })
 }
 
-fn extract_section_md(md: &str, query: &str) -> Option<String> {
+fn extract_section_md(md: &str, query: &str) -> Option<(String, usize)> {
     let q_low = query.to_ascii_lowercase();
     let chunks = digest::parse_chunks(md, DocKind::Markdown);
     let idx = chunks.iter().position(|c| {
@@ -2388,7 +2388,8 @@ fn extract_section_md(md: &str, query: &str) -> Option<String> {
             break;
         }
     }
-    Some(md[byte_start..byte_end].trim_end().to_string())
+    let line_offset = md[..byte_start].lines().count();
+    Some((md[byte_start..byte_end].trim_end().to_string(), line_offset))
 }
 
 fn format_fetched_body_checked(
@@ -2406,9 +2407,8 @@ fn format_fetched_body_checked(
     let mut section_line_offset = 0usize;
     if let Some(ref sec) = opts.section {
         if is_markdown {
-            if let Some(extracted) = extract_section_md(&md, sec) {
-                let before_bytes = md.find(&extracted).unwrap_or(0);
-                section_line_offset = md[..before_bytes].lines().count();
+            if let Some((extracted, line_offset)) = extract_section_md(&md, sec) {
+                section_line_offset = line_offset;
                 md = extracted;
             } else {
                 return Err((1, format!("fetch: section '{sec}' not found")));
@@ -2445,14 +2445,16 @@ fn format_fetched_body_checked(
     if let Some((start_l, end_l)) = opts.lines {
         if start_l > 0 && end_l >= start_l {
             let all_lines: Vec<&str> = md.lines().collect();
-            let total_lines = all_lines.len();
-            let s_idx = start_l.saturating_sub(1);
+            let total_lines = all_lines.len() + section_line_offset;
+            let s_idx = start_l.saturating_sub(section_line_offset + 1);
             if s_idx >= total_lines {
                 md = format!(
                     "[lines {start_l}-{end_l} out of range (document has {total_lines} lines)]"
                 );
             } else {
-                let e_idx = end_l.min(total_lines);
+                let e_idx = end_l
+                    .saturating_sub(section_line_offset)
+                    .min(all_lines.len());
                 let mut sliced = all_lines[s_idx..e_idx].join("\n");
                 if start_l > 1 || e_idx < total_lines {
                     sliced.push_str(&format!(
@@ -2717,7 +2719,7 @@ mod tests {
         assert!(stripped.contains("and drop."));
 
         let sec = extract_section_md(md, "Real Section").unwrap();
-        assert!(sec.contains("Body line"));
+        assert!(sec.0.contains("Body line"));
         assert!(extract_section_md(md, "FakeHeading").is_none());
     }
 

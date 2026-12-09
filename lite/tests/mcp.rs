@@ -84,11 +84,13 @@ fn tools_list_has_only_two_flat_tools() {
     drop(i);
     let out = std::io::read_to_string(c.stdout.take().unwrap()).unwrap();
     let _ = c.wait();
-    let row: Value = out
+    let messages: Vec<Value> = out
         .lines()
         .filter_map(|s| serde_json::from_str::<Value>(s).ok())
-        .find(|v| v["id"] == 2)
-        .unwrap();
+        .collect();
+    let initialize = messages.iter().find(|v| v["id"] == 1).unwrap();
+    assert!(initialize["result"]["capabilities"]["tools"].is_object());
+    let row = messages.iter().find(|v| v["id"] == 2).unwrap();
     let mut names: Vec<_> = row["result"]["tools"]
         .as_array()
         .unwrap()
