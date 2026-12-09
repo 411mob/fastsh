@@ -44,11 +44,13 @@ PROMPT=$(<"$ROOT/bench/prompts/$TASK.txt")
 ARGS=()
 if [[ $TOOL == claude ]]; then
   MODEL=${BENCH_CLAUDE_MODEL:-claude-opus-5-5}
-  ARGS=(claude -p "$PROMPT" --output-format json --model "$MODEL" --permission-mode bypassPermissions --no-session-persistence)
+  PERMISSION_MODE=acceptEdits+sandbox
+  ARGS=(claude -p "$PROMPT" --output-format json --model "$MODEL" --no-session-persistence --permission-mode acceptEdits --settings '{"sandbox":{"enabled":true,"autoAllowBashIfSandboxed":true}}' --allowedTools WebFetch WebSearch)
   [[ -z ${BENCH_CLAUDE_EXTRA_ARGS:-} ]] || read -r -a EXTRA <<<"$BENCH_CLAUDE_EXTRA_ARGS"
 else
   MODEL=${BENCH_CODEX_MODEL:-gpt-6.2-sol}
-  ARGS=(codex exec --json --ephemeral --skip-git-repo-check -m "$MODEL" -c "model_reasoning_effort=${BENCH_CODEX_EFFORT:-medium}" --dangerously-bypass-approvals-and-sandbox -C "$WS")
+  PERMISSION_MODE=workspace-write+network
+  ARGS=(codex exec --json --ephemeral --skip-git-repo-check -m "$MODEL" -c "model_reasoning_effort=${BENCH_CODEX_EFFORT:-medium}" --sandbox workspace-write -c sandbox_workspace_write.network_access=true -C "$WS")
   [[ -z ${BENCH_CODEX_EXTRA_ARGS:-} ]] || read -r -a EXTRA <<<"$BENCH_CODEX_EXTRA_ARGS"
 fi
 if [[ $LABEL == lite ]]; then
@@ -60,14 +62,21 @@ if [[ $LABEL == lite ]]; then
     while IFS= read -r arg; do [[ -z $arg ]] || ARGS+=("$arg"); done <"$ROOT/bench/mcp/codex.args"
   fi
 fi
-if [[ $TOOL == codex ]]; then ARGS+=("$PROMPT"); fi
-if [[ -n ${EXTRA+x} ]]; then ARGS+=("${EXTRA[@]}"); fi
+if [[ $TOOL == codex ]]; then
+  if [[ -n ${EXTRA+x} ]]; then ARGS+=("${EXTRA[@]}"); fi
+  ARGS+=("$PROMPT")
+elif [[ -n ${EXTRA+x} ]]; then
+  ARGS+=("${EXTRA[@]}")
+fi
 CMD=();
 if [[ $TOOL == claude ]]; then CMD=("${ARGS[@]}"); fi
 if [[ $TOOL == codex ]]; then CMD=("${ARGS[@]}"); fi
 if ((DRY)); then
-  COMMAND_TEXT=$(printf '%q ' env -i "HOME=$HOME" "USER=${USER:-}" "LOGNAME=${LOGNAME:-}" "PATH=$PATH" "SHELL=${SHELL:-}" "TERM=${TERM:-xterm-256color}" "LANG=${LANG:-en_US.UTF-8}" "TMPDIR=${TMPDIR:-/tmp}" "${CMD[@]}")
-  COMMAND_TEXT=${COMMAND_TEXT//\$PROMPT/<prompt:$TASK>}
+  DISPLAY_CMD=()
+  for arg in "${CMD[@]}"; do
+    if [[ $arg == "$PROMPT" ]]; then DISPLAY_CMD+=("<prompt:$TASK>"); else DISPLAY_CMD+=("$arg"); fi
+  done
+  COMMAND_TEXT=$(printf '%q ' env -i "HOME=$HOME" "USER=${USER:-}" "LOGNAME=${LOGNAME:-}" "PATH=$PATH" "SHELL=${SHELL:-}" "TERM=${TERM:-xterm-256color}" "LANG=${LANG:-en_US.UTF-8}" "TMPDIR=${TMPDIR:-/tmp}" "${DISPLAY_CMD[@]}")
 else
   COMMAND_TEXT=
 fi
@@ -85,7 +94,7 @@ if ((DRY)); then
 else
   WRAP=(perl -e 'alarm shift; exec @ARGV' 1800)
   command -v caffeinate >/dev/null 2>&1 && WRAP=(caffeinate -i "${WRAP[@]}")
-  (cd "$WS" && env -i "HOME=$HOME" "USER=${USER:-}" "LOGNAME=${LOGNAME:-}" "PATH=$PATH" "SHELL=${SHELL:-}" "TERM=${TERM:-xterm-256color}" "LANG=${LANG:-en_US.UTF-8}" "TMPDIR=${TMPDIR:-/tmp}" "${WRAP[@]}" "${CMD[@]}") >"$RAW" 2>"$ERR" || EXIT=$?
+  (cd "$WS" && env -i "HOME=$HOME" "USER=${USER:-}" "LOGNAME=${LOGNAME:-}" "PATH=$PATH" "SHELL=${SHELL:-}" "TERM=${TERM:-xterm-256color}" "LANG=${LANG:-en_US.UTF-8}" "TMPDIR=${TMPDIR:-/tmp}" "${WRAP[@]}" "${CMD[@]}") </dev/null >"$RAW" 2>"$ERR" || EXIT=$?
   [[ $EXIT != 142 && $EXIT != 13 ]] || TIMED=1
 fi
 ENDED=$(date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -95,4 +104,4 @@ ELAPSED=$(python3 -c 'import sys;print(f"{float(sys.argv[2])-float(sys.argv[1]):
 CLI_VERSION=null
 if ! ((DRY)); then CLI_VERSION=$("$TOOL" --version 2>/dev/null | head -n 1 || true); fi
 GRADE=$("$ROOT/bench/grade.sh" "$TASK" "$WS")
-python3 -I "$ROOT/bench/summarize.py" parse --raw "$RAW" --out "$OUTDIR/$TOOL-$TASK-$TRIAL.json" --grade "$GRADE" --tool "$TOOL" --task "$TASK" --trial "$TRIAL" --label "$LABEL" --base "$BASE" --runner "$RUNNER_COMMIT" --model "$MODEL" --version "$CLI_VERSION" --started "$STARTED" --ended "$ENDED" --elapsed "$ELAPSED" --exit-code "$EXIT" --timed-out "$TIMED" --dry-run "$DRY" --command "${COMMAND_TEXT:-}" --wall-start "$WALL_START" --wall-end "$WALL_END"
+python3 -I "$ROOT/bench/summarize.py" parse --raw "$RAW" --out "$OUTDIR/$TOOL-$TASK-$TRIAL.json" --grade "$GRADE" --tool "$TOOL" --task "$TASK" --trial "$TRIAL" --label "$LABEL" --base "$BASE" --runner "$RUNNER_COMMIT" --model "$MODEL" --version "$CLI_VERSION" --permission-mode "$PERMISSION_MODE" --started "$STARTED" --ended "$ENDED" --elapsed "$ELAPSED" --exit-code "$EXIT" --timed-out "$TIMED" --dry-run "$DRY" --command "${COMMAND_TEXT:-}" --wall-start "$WALL_START" --wall-end "$WALL_END"
