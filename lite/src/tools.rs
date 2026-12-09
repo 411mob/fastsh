@@ -2,12 +2,23 @@ use std::{
     ffi::CString,
     fs::File,
     io::Read,
+    os::fd::AsRawFd,
     os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd},
+        fd::{FromRawFd, OwnedFd},
         unix::ffi::OsStrExt,
     },
     path::{Component, Path, PathBuf},
+    time::Duration,
 };
+
+fn dup_cloexec(fd: &OwnedFd) -> std::io::Result<OwnedFd> {
+    let raw_fd = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+    if raw_fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: fcntl returned a new descriptor owned by this function.
+    Ok(unsafe { OwnedFd::from_raw_fd(raw_fd) })
+}
 
 pub(crate) fn open_root_dir(p: &Path) -> std::io::Result<OwnedFd> {
     let name = CString::new(p.as_os_str().as_bytes())
@@ -31,19 +42,17 @@ const DIGEST_MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 fn open_digest_file(root_fd: &OwnedFd, rel: &Path) -> std::io::Result<File> {
     let components: Vec<_> = rel.components().collect();
     let mut stack: Vec<OwnedFd> = Vec::new();
-    let mut previous_normal = false;
     for (index, component) in components.iter().enumerate() {
         let last = index + 1 == components.len();
         match component {
-            Component::CurDir => previous_normal = false,
+            Component::CurDir => {}
             Component::RootDir | Component::Prefix(_) => {
                 return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
             }
             Component::ParentDir => {
-                if !previous_normal || stack.pop().is_none() {
+                if stack.pop().is_none() {
                     return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
                 }
-                previous_normal = false;
             }
             Component::Normal(name) => {
                 let name = CString::new(name.as_bytes())
@@ -68,11 +77,46 @@ fn open_digest_file(root_fd: &OwnedFd, rel: &Path) -> std::io::Result<File> {
                     return Ok(File::from(owned));
                 }
                 stack.push(owned);
-                previous_normal = true;
             }
         }
     }
     Err(std::io::Error::from(std::io::ErrorKind::InvalidInput))
+}
+
+fn open_dir_at(root_fd: &OwnedFd, rel: &Path) -> std::io::Result<OwnedFd> {
+    if rel.as_os_str().is_empty() {
+        return dup_cloexec(root_fd);
+    }
+    let mut stack: Vec<OwnedFd> = Vec::new();
+    for component in rel.components() {
+        match component {
+            Component::CurDir => {}
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            }
+            Component::ParentDir => {
+                if stack.pop().is_none() {
+                    return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+                }
+            }
+            Component::Normal(name) => {
+                let name = CString::new(name.as_bytes())
+                    .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+                let fd = unsafe {
+                    libc::openat(
+                        stack.last().unwrap_or(root_fd).as_raw_fd(),
+                        name.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                if fd < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                stack.push(unsafe { OwnedFd::from_raw_fd(fd) });
+            }
+        }
+    }
+    stack.pop().map(Ok).unwrap_or_else(|| dup_cloexec(root_fd))
 }
 
 fn read_digest_file(mut file: File) -> Result<Vec<u8>, String> {
@@ -102,7 +146,7 @@ use rmcp::{
 };
 use serde::Deserialize;
 
-use crate::{output, web};
+use crate::{batch, compat::shell::BatchJob, output, web};
 
 fn user_error(msg: impl Into<String>) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(msg.into())])
@@ -117,6 +161,14 @@ pub struct FetchArgs {
     lines: Option<String>,
     fresh: Option<bool>,
     max_chars: Option<usize>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct RunBatchArgs {
+    cmds: Vec<String>,
+    cwd: Option<String>,
+    timeout_ms: Option<u64>,
+    max_output_bytes: Option<usize>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -175,6 +227,70 @@ impl super::Lite {
         Ok(CallToolResult::success(vec![ContentBlock::text(s)]))
     }
 
+    #[tool(description = "Run shell commands in parallel")]
+    async fn run_batch(
+        &self,
+        Parameters(a): Parameters<RunBatchArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        if a.cmds.is_empty()
+            || a.cmds.iter().any(|c| c.trim().is_empty())
+            || a.timeout_ms == Some(0)
+            || a.max_output_bytes == Some(0)
+        {
+            return Ok(user_error("invalid batch arguments"));
+        }
+        let configured =
+            output::configured_max_output_bytes(output::DEFAULT_BATCH_MAX_OUTPUT_BYTES);
+        let configured = if configured == 0 {
+            output::DEFAULT_BATCH_MAX_OUTPUT_BYTES
+        } else {
+            configured
+        };
+        let budget = a
+            .max_output_bytes
+            .unwrap_or(output::DEFAULT_BATCH_MAX_OUTPUT_BYTES)
+            .min(configured)
+            .min(output::DEFAULT_BATCH_MAX_OUTPUT_BYTES);
+        let minimum = 256usize.max(std::env::temp_dir().to_string_lossy().len() + 192);
+        if budget < minimum {
+            return Ok(user_error("invalid batch output budget"));
+        }
+        let path = a.cwd.as_deref().map(PathBuf::from).unwrap_or_default();
+        let rel = if path.is_absolute() {
+            path.strip_prefix(&self.root)
+                .or_else(|_| path.strip_prefix(&self.raw_root))
+        } else {
+            Ok(path.as_path())
+        };
+        let rel = match rel {
+            Ok(p) => p,
+            Err(_) => return Ok(user_error("[blocked by --root: path escapes allowed root]")),
+        };
+        let dir = match open_dir_at(&self.root_fd, rel) {
+            Ok(d) => d,
+            Err(e) => return Ok(user_error(e.to_string())),
+        };
+        let batch = batch::run_all(
+            &a.cmds,
+            dir,
+            Duration::from_millis(a.timeout_ms.unwrap_or(30_000)),
+        )
+        .await;
+        let jobs: Vec<_> = a
+            .cmds
+            .iter()
+            .map(|cmd| BatchJob {
+                id: None,
+                cmd: cmd.clone(),
+            })
+            .collect();
+        let text = output::cap_mcp_output(
+            output::format_budgeted_batch_measured(&batch, &jobs, budget, false).text,
+            budget,
+        );
+        Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+    }
+
     #[tool(description = "Digest a local text file")]
     async fn digest(
         &self,
@@ -230,6 +346,21 @@ mod tests {
     fn lines() {
         assert_eq!(super::parse_lines("12-40").unwrap(), (12, 40));
         assert!(super::parse_lines("0-2").is_err());
+    }
+
+    #[test]
+    fn open_dir_at_root_results_are_cloexec() {
+        use std::os::fd::AsRawFd;
+        let root = temp_root();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        let fd = super::open_root_dir(&root).unwrap();
+        for path in ["", ".", "sub/.."] {
+            let opened = super::open_dir_at(&fd, std::path::Path::new(path)).unwrap();
+            let flags = unsafe { libc::fcntl(opened.as_raw_fd(), libc::F_GETFD) };
+            assert!(flags >= 0, "{path}");
+            assert_ne!(flags & libc::FD_CLOEXEC, 0, "{path}");
+        }
+        let _ = std::fs::remove_dir_all(root);
     }
 
     use std::{

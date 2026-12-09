@@ -209,7 +209,9 @@ pub fn structural_digest_if_needed(
     max_chars: usize,
     output_budget: usize,
 ) -> Option<String> {
-    let need = (max_chars > 0 && text.chars().count() > max_chars) || text.len() > output_budget;
+    let sanitized = output::strip_ansi(text);
+    let need =
+        (max_chars > 0 && sanitized.chars().count() > max_chars) || sanitized.len() > output_budget;
     if !need {
         return None;
     }
@@ -220,7 +222,7 @@ pub fn structural_digest_if_needed(
     if target < 512 {
         return None;
     }
-    let mut s = digest::smart_digest(text, target, Some("md"), 0, &JumpHint::None);
+    let mut s = digest::smart_digest(&sanitized, target, Some("md"), 0, &JumpHint::None);
     if max_chars > 0 {
         s = apply_max_chars(s, max_chars);
     }

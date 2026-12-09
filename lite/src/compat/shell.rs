@@ -12,7 +12,7 @@ pub struct SourceRef {
     pub keep_links: bool,
     pub filtered: bool,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct RunOutput {
     pub stdout: String,
     pub stderr: String,
@@ -26,9 +26,26 @@ pub struct RunOutput {
     pub web_tag: Option<String>,
     pub hint: Option<String>,
     pub source_ref: Option<SourceRef>,
-    pub web_raw_bytes: usize,
-    pub web_hits: usize,
-    pub web_cached_hits: usize,
+    pub stdout_spill: Option<StreamSpill>,
+    pub stderr_spill: Option<StreamSpill>,
+    pub capture_error: Option<String>,
+}
+#[derive(Debug)]
+pub struct StreamSpill {
+    pub(crate) path: PathBuf,
+    pub total_bytes: u64,
+    pub newline_count: u64,
+    pub ends_in_newline: bool,
+}
+impl Drop for StreamSpill {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+impl StreamSpill {
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
 }
 impl RunOutput {
     pub fn timing_footer(&self) -> String {
@@ -61,84 +78,16 @@ impl RunOutput {
         }
         format!("[{}]", p.join(" · "))
     }
-    pub fn format_output(&self) -> String {
-        let mut o = String::new();
-        if !self.stdout.is_empty() {
-            o.push_str(&self.stdout);
-            if !o.ends_with('\n') {
-                o.push('\n')
-            }
-        }
-        if !self.stderr.is_empty() {
-            if !o.is_empty() {
-                o.push_str("[stderr]\n")
-            }
-            o.push_str(&self.stderr);
-            if !o.ends_with('\n') {
-                o.push('\n')
-            }
-        }
-        o.push_str(&self.timing_footer());
-        o
-    }
 }
 #[derive(Debug, Clone)]
 pub struct BatchJob {
     pub id: Option<String>,
     pub cmd: String,
-    pub cwd: Option<String>,
-    pub timeout_ms: Option<u64>,
-    pub after: Vec<String>,
-    pub after_any: Vec<String>,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct BatchOutput {
     pub results: Vec<Result<RunOutput, String>>,
     pub total_elapsed_ms: u128,
-}
-impl BatchOutput {
-    pub fn format_output(&self, cmds: &[BatchJob]) -> String {
-        let (mut o, mut b, mut x, mut e) = (String::new(), 0usize, 0usize, 0usize);
-        for (i, (j, r)) in cmds.iter().zip(self.results.iter()).enumerate() {
-            if i > 0 {
-                o.push_str("\n\n")
-            }
-            o.push_str(&format!("=== [{}] {} ===\n", i + 1, j.cmd));
-            match r {
-                Ok(run) => {
-                    if run.used_external {
-                        x += 1
-                    } else {
-                        b += 1
-                    }
-                    if run.exit_code != 0 || run.timed_out {
-                        e += 1
-                    }
-                    o.push_str(&run.format_output())
-                }
-                Err(err) => {
-                    e += 1;
-                    o.push_str(&format!("error: {err}\n[0ms · error]"))
-                }
-            }
-        }
-        let mut p = vec![
-            format!("{}ms", self.total_elapsed_ms),
-            format!("{} jobs", self.results.len()),
-        ];
-        if x == 0 {
-            p.push(format!("{b} built-in"))
-        } else if b == 0 {
-            p.push(format!("{x} external"))
-        } else {
-            p.push(format!("{b} built-in, {x} external"))
-        }
-        if e > 0 {
-            p.push(format!("{e} failed"))
-        }
-        o.push_str(&format!("\n\n[{}]", p.join(" · ")));
-        o
-    }
 }
 
 // Derived from fastsh (https://github.com/QwinkleTee/fastsh), MIT License. Source: src/shell/fence.rs
@@ -191,25 +140,28 @@ pub fn check_path_within_root(
     };
     if access == PathAccess::Read {
         let mut cur = PathBuf::new();
-        let mut previous_normal = false;
+        let mut verified_depth = 0usize;
         for component in abs.components() {
             match component {
                 Component::RootDir => {
                     cur.push(component.as_os_str());
-                    previous_normal = false;
+                    verified_depth = 0;
                 }
-                Component::CurDir => previous_normal = false,
+                Component::CurDir => {}
                 Component::Normal(segment) => {
                     cur.push(segment);
-                    previous_normal = true;
+                    verified_depth += 1;
                 }
                 Component::ParentDir => {
+                    if verified_depth == 0 {
+                        return Err(blocked_root_err());
+                    }
                     let meta = fs::symlink_metadata(&cur).map_err(|_| blocked_root_err())?;
-                    if !previous_normal || !meta.is_dir() || meta.file_type().is_symlink() {
+                    if !meta.is_dir() || meta.file_type().is_symlink() {
                         return Err(blocked_root_err());
                     }
                     cur.pop();
-                    previous_normal = false;
+                    verified_depth -= 1;
                 }
                 Component::Prefix(_) => return Err(blocked_root_err()),
             }
@@ -325,13 +277,16 @@ mod tests {
     fn read_allows_parent_only_after_real_directory() {
         let b = temp();
         let root = b.join("root");
-        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::create_dir_all(root.join("sub/nested")).unwrap();
         fs::write(root.join("regular"), b"file").unwrap();
         fs::write(root.join("doc.md"), b"doc").unwrap();
         std::os::unix::fs::symlink("sub", root.join("link")).unwrap();
-        assert!(
-            check_path_within_root(&root, &root.join("sub/../doc.md"), PathAccess::Read).is_ok()
-        );
+        assert!(check_path_within_root(
+            &root,
+            &root.join("sub/nested/../../doc.md"),
+            PathAccess::Read
+        )
+        .is_ok());
         for path in [
             "regular/../doc.md",
             "link/../doc.md",

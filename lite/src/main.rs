@@ -1,3 +1,5 @@
+mod batch;
+
 mod compat;
 mod digest;
 mod output;
@@ -12,12 +14,10 @@ use rmcp::{
 use std::{env, fs, os::fd::OwnedFd, path::PathBuf, sync::Arc};
 
 struct Lite {
-    #[allow(dead_code)]
+    #[allow(dead_code)] // read by rmcp tool_handler macro
     tool_router: ToolRouter<Self>,
     root: PathBuf,
-    #[allow(dead_code)]
     raw_root: PathBuf,
-    #[allow(dead_code)]
     root_fd: Arc<OwnedFd>,
 }
 
@@ -46,8 +46,13 @@ async fn main() -> anyhow::Result<()> {
         }
     }
     let cwd = env::current_dir()?;
+    let env_root = env::var_os("FASTSH_ROOT").filter(|value| !value.is_empty());
+    if env::var_os("FASTSH_ROOT").is_some() && env_root.is_none() {
+        eprintln!("--root requires a non-empty value");
+        std::process::exit(2);
+    }
     let raw_root = root
-        .or_else(|| env::var_os("FASTSH_ROOT").map(PathBuf::from))
+        .or_else(|| env_root.map(PathBuf::from))
         .unwrap_or_else(|| cwd.clone());
     let raw_root = if raw_root.is_absolute() {
         raw_root

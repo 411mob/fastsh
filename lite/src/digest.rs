@@ -65,6 +65,16 @@ impl FenceTracker {
     }
 }
 
+pub(crate) fn fence_state_at(text: &str, offset: usize) -> FenceTracker {
+    let offset = output::floor_char_boundary(text, offset.min(text.len()));
+    let complete_end = text[..offset].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let mut tracker = FenceTracker::default();
+    for line in text[..complete_end].lines() {
+        tracker.feed_line(line);
+    }
+    tracker
+}
+
 pub(crate) fn truncate_utf8_fence_safe(text: &str, max_bytes: usize) -> String {
     if max_bytes == 0 {
         return String::new();
@@ -1196,16 +1206,9 @@ fn find_chunk_breadcrumb(chunks: &[Chunk], line_1based: usize) -> Option<&str> {
 
 #[derive(Debug, Clone)]
 pub enum JumpHint {
-    Web {
-        url: String,
-        compact_only: bool,
-    },
+    Web { url: String, compact_only: bool },
     // kept from fastsh
-    #[allow(dead_code)]
-    SpillFile {
-        path: String,
-        is_batch: bool,
-    },
+    SpillFile { path: String, is_batch: bool },
     None,
 }
 
@@ -2631,16 +2634,29 @@ fn digest_flat_thread_with_profile(
         out.push_str(&format!(
             "\n--- closing (L{tail_start_line}-L{tail_end_line}) ---\n"
         ));
-        out.push_str(&truncate_utf8_fence_safe(
-            tail_slice,
-            budget_bytes.saturating_sub(out.len() + jump.len() + 4),
+        let state = crate::digest::fence_state_at(text, tail_start);
+        let tail = if let Some((marker, length)) = state.active {
+            format!(
+                "{}\n{tail_slice}",
+                (marker as char).to_string().repeat(length)
+            )
+        } else {
+            tail_slice.to_string()
+        };
+        let tail_budget = budget_bytes.saturating_sub(out.len() + jump.len() + 4);
+        out.push_str(&output::fit_utf8_fence_safe(
+            &tail,
+            tail_budget,
+            output::CutMode::Head,
         ));
     }
+    let body_budget = budget_bytes.saturating_sub(jump.len() + 2);
+    out = output::fit_utf8_fence_safe(&out, body_budget, output::CutMode::Head);
     if !jump.is_empty() && out.len() + jump.len() + 2 <= budget_bytes {
         out.push('\n');
         out.push_str(&jump);
     }
-    truncate_utf8_fence_safe(&out, budget_bytes)
+    out
 }
 
 fn compact_landmarks(
