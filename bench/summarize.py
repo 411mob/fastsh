@@ -26,11 +26,13 @@ def raw_events(path):
             if isinstance(event,dict): events.append(event)
         except json.JSONDecodeError:
             continue
-    result=next((e for e in reversed(events) if e.get("type")=="result"),None)
+    result=next((e.get("result") for e in reversed(events) if e.get("event")=="result"),None)
+    if result is None: result=next((e for e in reversed(events) if e.get("type")=="result"),None)
     return events,result
 
 def terminal_ok(tool, events, result):
     if tool=="claude": return isinstance(result,dict) and result.get("type")=="result" and result.get("is_error") is not True
+    if tool=="agy": return isinstance(result,dict) and result.get("status")=="SUCCESS"
     return any(e.get("type")=="turn.completed" for e in events) and not any(e.get("type")=="turn.failed" or e.get("type")=="error" for e in events)
 
 def extract_fields(events, result, tool, task, command=""):
@@ -99,6 +101,44 @@ def extract_fields(events, result, tool, task, command=""):
                     for u in urls:
                         add(attempted,u)
                         if results.get(item.get("id")): add(opened,u)
+        breakdown_value=breakdown or None
+        web_value=None
+    elif tool == "agy":
+        tool_steps = {}
+        for e in events:
+            s = e.get("step_update") if e.get("event") == "step_update" else None
+            if isinstance(s, dict) and s.get("step_type") == "tool": tool_steps[s.get("step_index")] = s
+        for s in tool_steps.values():
+            name=s.get("tool_name")
+            if name: breakdown[name]=breakdown.get(name,0)+1
+            ok=s.get("state")=="DONE" and not s.get("error")
+            info=s.get("tool_info") if isinstance(s.get("tool_info"),dict) else {}
+            p=info.get("parameters") if isinstance(info.get("parameters"),dict) else {}
+            out=info.get("output") or ""
+            if name=="run_command":
+                urls=shell(p.get("CommandLine"));
+                for u in urls: add(attempted,u)
+                if ok and re.match(r"^Command exited with code 0\\.",out):
+                    for u in urls: add(opened,u)
+            elif name=="search_web":
+                actions["search_web"]=actions.get("search_web",0)+1
+                for u in re.findall(r"https?://\\S+",out): add(seen,u)
+            elif name in ("read_url_content","open_browser_url"):
+                u=p.get("Url") or p.get("url"); add(attempted,u)
+                if ok: add(opened,u)
+            elif name=="call_mcp_tool" and "fastsh" in str(p.get("ServerName")):
+                toolname=p.get("ToolName"); mcp_counts[toolname]=mcp_counts.get(toolname,0)+1
+                args=p.get("Arguments"); urls=[]
+                if not isinstance(args,dict):
+                    if "malformed mcp_tool_call arguments" not in malformed: malformed.append("malformed mcp_tool_call arguments")
+                    args={}
+                if toolname=="fetch": urls=[args.get("url")]
+                elif toolname in ("run","run_batch"):
+                    cmds=[args.get(k) for k in ("cmd","command") if isinstance(args.get(k),str)]
+                    cmds += [x for x in args.get("cmds",[]) if isinstance(x,str)] if isinstance(args.get("cmds"),list) else []
+                    cmds += [j.get("cmd") for j in args.get("jobs",[]) if isinstance(j,dict)] if isinstance(args.get("jobs"),list) else []
+                    urls=[u for c in cmds for u in shell(c)]
+                for u in urls: add(attempted,u); add(opened,u) if ok else None
         breakdown_value=breakdown or None
         web_value=None
     else:
@@ -193,6 +233,25 @@ def parse_result(args):
                     if isinstance(value, (int, float)) and not isinstance(value, bool): tokens[target] = value
                     elif value is not None: warnings.append("invalid usage field: " + key)
             calls = None
+        elif args.tool == "agy":
+            result = result if isinstance(result, dict) else {}
+            init = next((e.get("init") for e in events if e.get("event") == "init" and isinstance(e.get("init"), dict)), {})
+            reported = init.get("model")
+            usage = result.get("usage") if isinstance(result.get("usage"), dict) else {}
+            for target, source in (("input", "input_tokens"), ("output", "output_tokens"), ("cache_read", "cache_read_tokens")):
+                value = usage.get(source)
+                if isinstance(value, (int, float)) and not isinstance(value, bool): tokens[target] = value
+                elif value is not None and "invalid agy usage field" not in warnings: warnings.append("invalid agy usage field")
+            tokens["input_total"] = tokens["input"] + (tokens["cache_read"] or 0) if tokens["input"] is not None else None
+            value = usage.get("thinking_tokens")
+            if isinstance(value, (int, float)) and not isinstance(value, bool): tokens["thinking"] = value
+            elif value is not None and "invalid agy usage field" not in warnings: warnings.append("invalid agy usage field")
+            steps = [e.get("step_update", {}) for e in events if e.get("event") == "step_update" and isinstance(e.get("step_update"), dict)]
+            turns = len({s.get("step_index") for s in steps if s.get("step_type") == "agent_response" and s.get("state") == "DONE"})
+            tools = {}
+            for s in steps:
+                if s.get("step_type") == "tool": tools[s.get("step_index")] = s
+            calls = len(tools)
         else:
             events = []
             invalid_lines = 0
@@ -227,6 +286,8 @@ def parse_result(args):
     if tokens["input_total"] is None and tokens["input"] is not None and tokens["cache_read"] is not None and tokens["cache_write"] is not None:
         tokens["input_total"] = tokens["input"] + tokens["cache_read"] + tokens["cache_write"]
     permission_denials = None
+    if args.tool == "agy":
+        permission_denials = len(result["denied_actions"]) if isinstance(locals().get("result"), dict) and isinstance(result.get("denied_actions"), list) else 0
     if args.tool == "claude" and isinstance(locals().get("result"), dict):
         denials = result.get("permission_denials")
         if isinstance(denials, list):
@@ -286,7 +347,7 @@ def summarize(label, discarded, directory=None):
         print("\n### "+title+"\n")
         print("| ツール | 課題 | n | 正解数 | "+" | ".join(x+"中央値 | "+x+"平均" for x,_ in measures)+" |")
         print("|---|---|---:|---:|"+"---:|"*(len(measures)*2))
-        for tool in ("claude","codex"):
+        for tool in ("claude","codex","agy"):
             for task in "ABC":
                 group=[r for r in subset if r.get("tool")==tool and r.get("task")==task]
                 if not group: continue
