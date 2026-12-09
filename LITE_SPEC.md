@@ -32,7 +32,7 @@ AI ツールへの登録は、手順書に書いて人が行う。
 - キャッシュは `~/Library/Caches/fastsh-lite/`、一時ファイルは `std::env::temp_dir()` に置く。
 - `cargo build --release --locked`、`cargo test --locked`、`cargo clippy --all-targets -- -D warnings` がすべて通ること。
 - 新しい依存クレートを足すときは、理由を書く。
-- 実際の `~/.claude.json` などの設定ファイルには触らない。push、PR 作成、main へのマージは人の確認後に行う。
+- 実際の `~/.claude.json` などの設定ファイルには触らない。push、PR、マージは ORCA_WORKFLOW.md の「git の運用」に従い、AI が自分で進める。
 
 ## 完成の条件
 - 上の3つのビルドとテストのコマンドがすべて通る

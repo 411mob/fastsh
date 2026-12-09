@@ -15,10 +15,34 @@ neon  …… Antigravity（Neon）            最上位の司令役：計画、�
 | --- | --- | --- | --- |
 | **0. 準備** | インストール、fork、Orca の設定 | 人 | ― |
 | **1. 作る前の確認** | 過去の作業ログを数える ＋ 標準ツールのままで測る | neon → opus → luna、sol が検証 | **作るかどうか決める** |
-| **2. 土台** | `lite/` クレートを作り、要約の仕組みを fastsh から切り出す | opus → luna、sol がレビュー | フェーズ完了の報告 |
+| **2. 土台** | `lite/` クレートを作り、要約の仕組みを fastsh から切り出す | opus → luna、sol がレビュー | なし（報告だけして自動で次へ進む） |
 | **3. fetch / digest** | Web 要約とローカルファイル要約の MCP ツール | 同上 | 同上 |
 | **4. run_batch** | 並列実行の MCP ツール | 同上 | 同上 |
-| **5. 仕上げと再測定** | 登録手順、同じ課題で測り直し、全体レビュー | 全員 | **使い続けるか決める** |
+| **5. 仕上げと再測定** | 登録手順、同じ課題で測り直し、全体レビュー | 全員 | **MCP の登録**と**使い続けるかの判断** |
+
+人が止めて判断するのは、表の太字のところと、同じ指摘で3回往復したときだけです。それ以外は、コミット、push、PR、マージまで AI が自分で進めます。
+
+## git の運用（AI が自分で進める）
+- **push 先は fork（`411mob/fastsh`）だけ**にする。元のリポジトリ（`upstream` = QwinkleTee/fastsh）には push も PR もしない。
+- **段階ごとにブランチを1本作る**：`lite/stage-N`。opus が段階の始めに、最新の `origin/main` から作る。
+- **luna**：タスクごとにコミットして、`git push -u origin HEAD` まで行う。
+- **opus**：段階の最初の push のあと、下書き（draft）の PR を作る。
+  ```bash
+  gh pr create --repo 411mob/fastsh --base main --draft --title "Stage N: <内容>" --body "<タスク一覧>"
+  ```
+  タスクが進むたびに、PR の本文のタスク一覧を更新する。
+- **neon**
+  - sol のレビュー結果の要約を PR にコメントする
+  - 重要な指摘が0件になったら、`gh pr ready` で下書きを外し、`gh pr merge --merge --delete-branch` でマージする
+  - 次の段階は、マージ後の `main` から始める
+- **やらないこと**
+  - `main` への直接 push
+  - force push
+  - upstream への push や PR
+  - 実際の設定ファイル（`~/.claude.json` など）の書き換え
+  - MCP の登録
+  - 作業役の許可確認（permission prompt）の承認
+- **許可確認について**：各ツールのサンドボックス（安全のための実行制限）が、`git push` や `gh` のネットワーク通信で許可を求めて止まることがあります。止まったら、neon が人に知らせます。毎回止まると困る場合は、人が各ツールの設定で `git push` と `gh pr` を許可してください。
 
 ---
 
@@ -97,7 +121,7 @@ luna が `bench/run.sh` を書き、各 AI ツールを非対話モード（人�
 3. フェーズの実装が終わったら、opus が neon に完了を報告する（コミット範囲とテスト結果を付ける）
 4. neon が sol にレビューを頼み、sol が指摘を neon に報告する
 5. neon が指摘ごとに採用 / 却下 / 保留を決め、採用した分を opus に渡す。opus が luna に直させる
-6. 重要な指摘が0件になったら、neon が人に報告して止まる
+6. 重要な指摘が0件になったら、neon が PR をマージし、人に3〜5行で報告して（止まらずに）次の段階へ進む
 
 同じ指摘で「修正 → 再レビュー」が3回続いたら、neon は止まって人に相談します。
 
@@ -121,7 +145,7 @@ luna が `bench/run.sh` を書き、各 AI ツールを非対話モード（人�
 ## 段階5：仕上げと再測定
 1. luna が `lite/README.md` に、3つの AI ツールへの登録手順を書く。**実際の登録は人が行います。**
 2. 人が登録したら、luna が `bench/run.sh` を「fastsh-lite あり」で実行し直し、`bench/results.md` に段階1との比較表を書く。
-3. sol が、移植全体（`main...mac-lite`）のレビューと、比較結果の検証をする。
+3. sol が、fastsh-lite 全体（段階1以降のすべての変更）のレビューと、比較結果の検証をする。
 4. neon が、使い続けるかどうかの判断材料をまとめ、人に報告して終わる。
 
 ---
@@ -179,42 +203,44 @@ Orca の連絡は一度読むと消えるので、`.orchestra/` に残します�
 最初に `orca skills get orchestration --full` を実行して、手元の Orca に合ったコマンドの使い方を確認すること。
 
 体制:
-- opus: worker-start --agent claude --model claude-opus-5-5 --worktree new-child --name mac-lite --keep-open。opus はこの worktree（ブランチ mac-lite）の中で、自分の worker として luna を動かす。
+- opus: worker-start --agent claude --model claude-opus-5-5 --worktree new-child --name mac-lite --keep-open。opus はこの worktree の中で、段階ごとのブランチ lite/stage-N を切り替えながら、自分の worker として luna を動かす。
 - sol: worker-start --agent codex --model gpt-6.2-sol --worktree current。レビューや検証のたびに新しいタスクとして起動する。
 - luna には直接指示しない。必ず opus を通す。
 
 進め方:
 1. run-create で Run を作り、ORCA_WORKFLOW.md の段階1〜5を .orchestra/plan.md に書く。ここで止まり、私に見せる。
 2. 私の OK が出たら、段階1（作る前の確認）を opus に頼む。結果が出たら sol に検証させ、.orchestra/go-no-go.md にまとめて、止まって私の判断を待つ。
-3. 私が「作る」と言ったら、段階2〜5を順に進める。各段階の終わりに sol のレビューを通し、私に3〜5行で報告して止まる。
-4. sol の指摘は .orchestra/reviews/ にそのまま保存する。1件ずつ採用 / 却下 / 保留を決め、理由を .orchestra/decisions/ に書く。採用した分だけを opus に渡す。
+3. 私が「作る」と言ったら、段階2〜5を順に進める。各段階の終わりに sol のレビューを通し、PR をマージし、私に3〜5行で報告して、止まらずに次の段階へ進む。段階5では、MCP の登録が必要になったところで止まって私に頼む。
+4. sol の指摘は .orchestra/reviews/ にそのまま保存する。1件ずつ採用 / 却下 / 保留を決め、理由を .orchestra/decisions/ に書く。要約を PR にコメントし、採用した分だけを opus に渡す。
+6. git の扱いは ORCA_WORKFLOW.md の「git の運用」に従う。重要な指摘が0件になったら、gh pr ready のあと gh pr merge --merge --delete-branch でマージする。
 5. 同じ指摘で修正と再レビューが3回続いたら、止まって私に相談する。
 
 禁止事項:
 - あなた自身はコードを書かない。
 - worker の許可確認（permission prompt）を承認しない。止まっている場合は私に知らせる。
-- 私の確認なしに、次のことをしない（worker にもさせない）：git push、PR 作成、main へのマージ、~/.claude.json などの実際の設定ファイルの書き換え、MCP の登録。
+- 次のことはしない（worker にもさせない）：main への直接 push、force push、upstream（QwinkleTee/fastsh）への push や PR、~/.claude.json などの実際の設定ファイルの書き換え、MCP の登録。
+- push、PR の作成と更新、sol のレビューを通った PR のマージは、私に確認せず進めてよい。
 ```
 
 ## ② opus（Claude Code / Opus 5.5）への依頼の冒頭に付ける文（neon が書く）
 ```
-あなたは実装リーダー「opus」です。neon の worker で、同時に luna の coordinator でもあります。worktree mac-lite（ブランチ mac-lite）で作業します。仕様は LITE_SPEC.md、手順は ORCA_WORKFLOW.md です。最初に `orca skills get orchestration --full` を実行すること。
+あなたは実装リーダー「opus」です。neon の worker で、同時に luna の coordinator でもあります。worktree mac-lite で、段階ごとのブランチ lite/stage-N を使って作業します。仕様は LITE_SPEC.md、手順は ORCA_WORKFLOW.md です。最初に `orca skills get orchestration --full` を実行すること。
 
 今回の依頼: 段階 <N>（<内容>）
 
 やること:
-1. 初回だけ、run-create で自分用の子 Run を作る（luna からの連絡はここに届く）。
+1. 初回だけ、run-create で自分用の子 Run を作る（luna からの連絡はここに届く）。段階の始めに、git fetch origin && git switch -c lite/stage-<N> origin/main でブランチを作る。
 2. 段階を、差分が数百行に収まる大きさのタスクに分け、.orchestra/phase-N/tasks.md に書く。
 3. タスクを1件ずつ task-create し、worker-start --agent codex --model gpt-6-luna --worktree current で luna を起動する。2件目以降は send --to dispatch:<id> で同じ luna に頼んでよい。luna は同時に1つだけ動かす。
-4. luna の報告を受けたら、自分で git diff とテストの結果を確認する（報告をそのまま信じない）。
+4. luna の報告を受けたら、自分で git diff とテストの結果を確認する（報告をそのまま信じない）。段階の最初の push のあと、gh pr create --repo 411mob/fastsh --base main --draft で PR を作り、以降はタスクが進むたびに PR 本文のタスク一覧を更新する。
 5. 段階のタスクがすべて終わったら、neon に worker_done で報告する。本文には次を書く：
-   - コミット範囲
+   - PR の URL とコミット範囲
    - cargo build / test / clippy の結果
    - 段階1と段階5では測定結果のファイルのパス
    - 残っている懸念
 6. neon から採用済みの指摘が届いたら、修正タスクにして luna に直させる。指摘に同意できない場合は、直さずに理由を添えて neon に返してよい。
 
-禁止事項: 自分でコードを書かない。luna の許可確認を承認しない。push、PR、マージ、実際の設定ファイルの書き換え、MCP の登録をしない。
+禁止事項: 自分でコードを書かない。luna の許可確認を承認しない。main への直接 push、force push、upstream への push や PR、PR のマージ（neon の役目）、実際の設定ファイルの書き換え、MCP の登録をしない。
 ```
 
 ## ③ luna（Codex / gpt-6-luna）へのタスクの冒頭に毎回付ける文（opus が書く）
@@ -224,7 +250,7 @@ Orca の連絡は一度読むと消えるので、`.orchestra/` に残します�
 ルール:
 - タスクの「触ってよいファイル」以外は変更しない。必要だと思ったら、実装せずに orca orchestration ask で opus に聞く。
 - 終わったら cargo build --locked、cargo test --locked、cargo clippy --all-targets -- -D warnings を実行する（段階1のスクリプト作成では、スクリプトを実際に動かした結果を付ける）。
-- タスクごとにブランチ mac-lite にコミットする。push はしない。
+- タスクごとに、今のブランチ（lite/stage-N）にコミットし、git push -u origin HEAD まで行う。main への push と force push はしない。
 - 会話ログを数えるスクリプトは、件数だけを出力する。会話の中身やファイルパスの一覧は出力しない。
 - 実際のホームディレクトリの設定ファイルは変更しない。
 - worker_done で opus に報告する。本文には、コミットのハッシュ、変更したファイル、要点、コマンドの結果（失敗ならエラーの抜粋）、気になった点を書く。作業を終えたなら、テストが落ちていても --outcome succeeded にし、落ちたことを本文に書く。
