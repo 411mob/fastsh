@@ -43,6 +43,15 @@ luna（gpt-6-luna）の使用量はわずかです。一方、neon、opus、sol 
   - luna の並列は、opus の下と sol の下で、それぞれ最大3つまでです。
   - 同じ目的の起動を重ねません。
 
+### opus（Claude）の使用量を抑える
+Claude の利用枠が一番早く減るので、opus は「設計と判断だけ」に絞ります。
+- **仕様は短く書く**：luna への指示は1タスク1ページ（2KB）以内にします。書くのは、ファイル名、関数の形、入出力の例、完了条件のコマンドだけです。背景の説明は書きません。共通のルールは `.orchestra/luna-rules.md` に1回だけ書き、各指示からはそれを参照します。
+- **細かいレビューはしない**：opus は、luna が報告した完了条件のコマンドの結果と、`git diff --stat` だけを確認します。中身のレビューは、段階の終わりに sol がまとめて行います。
+- **機械的な作業は luna に任せる**：ブランチのマージ、push、PR 本文の更新、`tasks.md` の状態の更新は、opus が1行で指示し、luna が実行します。
+- **タスクを大きめにまとめる**：opus と luna の往復の回数を減らすため、関連する作業は1つのタスクにまとめます。
+- **段階ごとに新しく起動する**：長い会話を引きずらないように、段階が終わったら opus を閉じます。次の段階は、新しい opus が `handoff.md` を読んで始めます。
+- **枠が足りなくなったら交代する**：Claude の5時間枠が85%を超えたら、neon は opus に新しい仕事を渡さず、リセットまで待ちます。その間に進められる段階なら、同じ指示で opus の代わりに Codex（`--agent codex --model gpt-6.2-sol`）を起動してもかまいません。交代したことは `autonomy.md` に記録します。
+
 ## 全体の流れ
 | 段階 | 内容 | 主に動く役 | 判断するところ |
 | --- | --- | --- | --- |
@@ -262,7 +271,7 @@ Orca の連絡は一度読むと消えるので、`.orchestra/` に残します�
 最初に `orca skills get orchestration --full` を実行して、手元の Orca に合ったコマンドの使い方を確認すること。
 
 体制:
-- opus: worker-start --agent claude --model claude-opus-5-5 --worktree new-child --name mac-lite --keep-open。opus はこの worktree の中で、段階ごとのブランチ lite/stage-N を切り替えながら、自分の worker として luna を動かす。
+- opus: worker-start --agent claude --model claude-opus-5-5 --effort medium --worktree new-child --name mac-lite。段階ごとに新しい opus を起動する（前の段階の会話を引き継がないことで、使用量を抑える）。引き継ぎは .orchestra/phase-N/handoff.md（1ページ以内）で行う。opus はこの worktree の中で、段階ごとのブランチ lite/stage-N を切り替えながら、自分の worker として luna を動かす。
 - sol: worker-start --agent codex --model gpt-6.2-sol --worktree current。レビューや検証のたびに新しいタスクとして起動する。
 - neon は luna に直接指示しない。luna は opus か sol が起動する（手足に徹させる。範囲は ORCA_WORKFLOW.md の「luna の仕事の範囲」）。
 
