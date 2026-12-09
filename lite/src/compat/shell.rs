@@ -191,25 +191,28 @@ pub fn check_path_within_root(
     };
     if access == PathAccess::Read {
         let mut cur = PathBuf::new();
-        let mut previous_normal = false;
+        let mut verified_depth = 0usize;
         for component in abs.components() {
             match component {
                 Component::RootDir => {
                     cur.push(component.as_os_str());
-                    previous_normal = false;
+                    verified_depth = 0;
                 }
-                Component::CurDir => previous_normal = false,
+                Component::CurDir => {}
                 Component::Normal(segment) => {
                     cur.push(segment);
-                    previous_normal = true;
+                    verified_depth += 1;
                 }
                 Component::ParentDir => {
+                    if verified_depth == 0 {
+                        return Err(blocked_root_err());
+                    }
                     let meta = fs::symlink_metadata(&cur).map_err(|_| blocked_root_err())?;
-                    if !previous_normal || !meta.is_dir() || meta.file_type().is_symlink() {
+                    if !meta.is_dir() || meta.file_type().is_symlink() {
                         return Err(blocked_root_err());
                     }
                     cur.pop();
-                    previous_normal = false;
+                    verified_depth -= 1;
                 }
                 Component::Prefix(_) => return Err(blocked_root_err()),
             }
@@ -325,13 +328,16 @@ mod tests {
     fn read_allows_parent_only_after_real_directory() {
         let b = temp();
         let root = b.join("root");
-        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::create_dir_all(root.join("sub/nested")).unwrap();
         fs::write(root.join("regular"), b"file").unwrap();
         fs::write(root.join("doc.md"), b"doc").unwrap();
         std::os::unix::fs::symlink("sub", root.join("link")).unwrap();
-        assert!(
-            check_path_within_root(&root, &root.join("sub/../doc.md"), PathAccess::Read).is_ok()
-        );
+        assert!(check_path_within_root(
+            &root,
+            &root.join("sub/nested/../../doc.md"),
+            PathAccess::Read
+        )
+        .is_ok());
         for path in [
             "regular/../doc.md",
             "link/../doc.md",

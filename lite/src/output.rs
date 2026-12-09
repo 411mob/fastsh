@@ -1001,6 +1001,11 @@ pub(crate) fn truncate_head_tail_strict(text: &str, max_bytes: usize, note: &str
 }
 
 pub fn cap_mcp_output(text: String, max_bytes: usize) -> String {
+    if max_bytes > 0 && text.len() == max_bytes + 1 && text.ends_with('\n') {
+        let mut t = text;
+        t.pop();
+        return t;
+    }
     let cleaned = strip_ansi(&text);
     if max_bytes == 0 || cleaned.len() <= max_bytes {
         return cleaned;
@@ -2300,6 +2305,16 @@ mod tests {
             let end = rest.find([' ', ']', '\n']).unwrap_or(rest.len());
             let _ = std::fs::remove_file(rest[..end].trim());
         }
+    }
+
+    #[test]
+    fn cap_mcp_output_drops_only_trailing_newline_at_exact_budget() {
+        let original = "x".repeat(100);
+        let input = format!("{original}\n");
+        let capped = cap_mcp_output(input, 100);
+        assert_eq!(capped, original);
+        assert!(!capped.contains("saved to:"));
+        assert!(!capped.contains("overflow"));
     }
 
     #[test]
