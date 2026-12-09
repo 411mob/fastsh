@@ -11,6 +11,10 @@ class ParseTests(unittest.TestCase):
         cases=[("claude",[{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"curl 'http://[::1'"}}]}},{"type":"result","is_error":False}]),("codex",[{"type":"item.completed","item":{"type":"command_execution","command":"curl 'http://[::1'","exit_code":0}},{"type":"item.completed","item":"x"},{"type":"turn.completed"}]),("claude",[{"type":"assistant","message":{"content":"broken"}},{"type":"result","is_error":False}])]
         for tool,events in cases:
             d,o=self.parse("".join(json.dumps(e)+"\n" for e in events),tool); self.addCleanup(d.cleanup); self.assertTrue((pathlib.Path(d.name)/"out").exists())
+    def test_claude_string_input_warning(self):
+        raw=json.dumps({"type":"assistant","message":{"content":[{"type":"tool_use","name":"WebFetch","input":"secret"}]}})+"\n"+json.dumps({"type":"result","is_error":False})
+        d,o=self.parse(raw,"claude"); self.addCleanup(d.cleanup); self.assertIn("malformed tool_use input",o["parse_warnings"])
+
     def test_mcp_breakdown_counts(self):
         claude=[{"type":"assistant","message":{"content":[{"type":"tool_use","name":"mcp__fastsh-lite__fetch"},{"type":"tool_use","name":"mcp__fastsh-lite__fetch"},{"type":"tool_use","name":"mcp__fastsh-lite__run_batch"}] }},{"type":"result","is_error":False}]
         _,o=self.parse("".join(json.dumps(e)+"\n" for e in claude),"claude"); self.assertEqual(o["mcp_breakdown"],{"fetch":2,"digest":0,"run_batch":1})
@@ -30,14 +34,18 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(o["tokens"]["cache_read"],None); self.assertTrue(o["parse_warnings"])
 
     def test_reparse_continues_after_bad_arguments(self):
+        import importlib.util
+        spec=importlib.util.spec_from_file_location("summ",ROOT/"bench/summarize.py"); module=importlib.util.module_from_spec(spec); spec.loader.exec_module(module); url=module.C_URLS[0]
         with tempfile.TemporaryDirectory() as td:
             p=pathlib.Path(td); raw=p/"raw"; results=p/"results"; raw.mkdir(); results.mkdir()
-            for stem,events in (("01",[{"type":"item.completed","item":{"type":"mcp_tool_call","server":"fastsh","tool":"fetch","arguments":"x"}},{"type":"turn.completed"}]),("02",[{"type":"item.completed","item":{"type":"command_execution","command":"true","exit_code":0}},{"type":"turn.completed"}])):
+            for stem,events in (("01",[{"type":"item.completed","item":{"type":"mcp_tool_call","server":"fastsh","tool":"fetch","arguments":"bad-secret"}},{"type":"turn.completed"}]),("02",[{"type":"item.completed","item":{"type":"mcp_tool_call","server":"fastsh","tool":"fetch","arguments":{"url":url},"status":"completed"}},{"type":"turn.completed"}])):
                 (raw/(stem+".jsonl")).write_text("".join(json.dumps(e)+"\n" for e in events))
-                (results/(stem+".json")).write_text(json.dumps({"tool":"codex","task":"A","exit_code":0}))
+                (results/(stem+".json")).write_text(json.dumps({"tool":"codex","task":"C","exit_code":0}))
             cmd=["python3","-I",str(ROOT/"bench/summarize.py"),"reparse","x","--raw-dir",str(raw),"--results-dir",str(results)]
             result=subprocess.run(cmd,capture_output=True,text=True); self.assertEqual(result.returncode,0,result.stderr)
-            self.assertIn("terminal_ok",json.loads((results/"02.json").read_text()))
+            one=json.loads((results/"01.json").read_text()); two=json.loads((results/"02.json").read_text())
+            self.assertIn("malformed mcp_tool_call arguments",one["parse_warnings"]); self.assertNotIn(str(p),json.dumps(one)); self.assertNotIn("bad-secret",json.dumps(one))
+            self.assertEqual(two["c_pages_opened"]["count"],1)
 
     def test_missing_raw(self):
         with tempfile.TemporaryDirectory() as td:

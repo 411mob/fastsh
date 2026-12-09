@@ -37,7 +37,7 @@ baseline と lite は別のコミットのランナーで測っている。fasts
 
 1. **作業コピー**: baseline は履歴ありの clone（`clone-with-history`）、lite は起点コミット 1 個だけのアーカイブ（`archive-single-commit`）。
 2. **Claude の出力形式**: baseline は `--output-format json`、lite は `--output-format stream-json --verbose`。このため Claude のツール呼び出し数と取得先は lite にしか記録がない。
-3. **課題 A の採点**: lite のほうが厳しい。baseline は `bench_task/` 配下と `answer.json` の変更を許したが、lite は `bench_task/fence_crate/` 配下しか許さない。今回は両方とも 3/3 正解なので点数には影響していないが、保存済みの baseline の結果を lite の採点で再評価はしていない。
+3. **課題 A の採点**: lite のほうが厳しい。baseline は `bench_task/` 配下と `answer.json` の変更を許したが、lite は `bench_task/fence_crate/` 配下しか許さない。両群とも 3/3 正解だが、この満点はそれぞれのランナー（baseline は `65c5e3b`、lite は `8243ed7` 以降）の採点によるもので、baseline の成果物を lite の採点で再評価していない。このため採点差が点数に与える影響は未検証である。
 4. **課題 B / C の採点**は同じ。
 
 ここに載せた baseline の数値は、`65c5e3b` のランナーで測った保存済みの結果（`bench/results/baseline/`）そのままである。
@@ -50,7 +50,10 @@ baseline と lite は別のコミットのランナーで測っている。fasts
 git worktree add ../fastsh-baseline-runner 65c5e3b
 cd ../fastsh-baseline-runner
 bench/run.sh --tool <claude|codex> --task <A|B|C> --trial <1-3> --label baseline
-# 終わったら: cd - && git worktree remove ../fastsh-baseline-runner
+# 終わったら、生成された結果（未追跡の bench/results/baseline/）を作業ツリーの外へ退避してから削除する
+mkdir -p ../baseline-rerun-results
+mv bench/results/baseline ../baseline-rerun-results/
+cd - && git worktree remove ../fastsh-baseline-runner
 ```
 
 `65c5e3b` のランナーは fastsh-lite を登録しない。CLI のバージョンとモデルは上の表と同じものを使う。

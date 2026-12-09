@@ -35,6 +35,7 @@ def terminal_ok(tool, events, result):
 
 def extract_fields(events, result, tool, task, command=""):
     breakdown={}; opened=[]; seen=[]; actions={}; mcp_counts={}
+    malformed=[]
     def add(target, url):
         if isinstance(url,str) and url not in target: target.append(url)
     attempted=[]; seen=[]; opened=[]
@@ -85,6 +86,9 @@ def extract_fields(events, result, tool, task, command=""):
                     name=item.get("name")
                     if name: breakdown[name]=breakdown.get(name,0)+1
                     args=item.get("input") or {}; urls=[]
+                    if item.get("input") is not None and not isinstance(item.get("input"),dict):
+                        if "malformed tool_use input" not in malformed: malformed.append("malformed tool_use input")
+                        args={}
                     if name=="WebFetch" or (name and name.startswith("mcp__fastsh") and name.endswith("fetch")): urls=[args.get("url")]
                     elif name=="Bash": urls=shell(args.get("command",""))
                     elif name and name.startswith("mcp__fastsh") and (name.endswith("run") or name.endswith("run_batch")):
@@ -114,7 +118,10 @@ def extract_fields(events, result, tool, task, command=""):
                     if item.get("exit_code")==0 and item.get("status")!="failed":
                         for url in shell(cmd): add(opened,url)
                 if typ=="mcp_tool_call" and "fastsh" in str(item.get("server","")):
-                    toolname=item.get("tool"); mcp_counts[toolname]=mcp_counts.get(toolname,0)+1; args=item.get("arguments"); args=args if isinstance(args,dict) else {}; urls=[]
+                    toolname=item.get("tool"); mcp_counts[toolname]=mcp_counts.get(toolname,0)+1; args=item.get("arguments");
+                    if args is not None and not isinstance(args,dict):
+                        if "malformed mcp_tool_call arguments" not in malformed: malformed.append("malformed mcp_tool_call arguments")
+                    args=args if isinstance(args,dict) else {}; urls=[]
                     if toolname=="fetch": urls=[args.get("url")]
                     elif toolname in ("run","run_batch"):
                         cmds=[args.get(k) for k in ("cmd","command") if isinstance(args.get(k),str)]
@@ -143,6 +150,7 @@ def extract_fields(events, result, tool, task, command=""):
         for key,count in mcp_counts.items():
             if key in mcp: mcp[key]+=count
     fields={"tool_breakdown":breakdown_value,"web_targets":web_value,"mcp_breakdown":mcp if any(mcp.values()) else None}
+    fields["malformed_warnings"]=malformed
     if tool=="codex": fields["web_search_actions"]=actions or None
     if task=="C":
         targets=(web_value or {}).get("opened",[])
@@ -234,6 +242,7 @@ def parse_result(args):
     try:
         tok=terminal_ok(args.tool,events,result)
         fields=extract_fields(events,result,args.tool,args.task,args.command)
+        warnings.extend(fields.pop("malformed_warnings",[]))
     except Exception as exc:
         tok=False
         warnings.append("parse failed: " + type(exc).__name__)
@@ -319,6 +328,9 @@ def main():
             try:
                 obj=json.loads(path.read_text()); events,result=raw_events(raw)
                 fields=extract_fields(events,result,obj.get("tool"),obj.get("task"))
+                for warning in fields.pop("malformed_warnings",[]):
+                    if not isinstance(obj.get("parse_warnings"),list): obj["parse_warnings"]=[]
+                    if warning not in obj["parse_warnings"]: obj["parse_warnings"].append(warning)
                 obj.update(fields)
                 ok=terminal_ok(obj.get("tool"),events,result)
                 obj["terminal_ok"]=ok
