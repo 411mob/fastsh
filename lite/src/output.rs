@@ -1,7 +1,8 @@
 // Derived from fastsh (https://github.com/QwinkleTee/fastsh), MIT License. Source: src/output.rs
 
-use std::fs::OpenOptions;
-use std::io::Write;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -68,6 +69,13 @@ fn gc_overflow_files_in_dir(dir: &std::path::Path, max_age_secs: u64, max_files:
 }
 
 pub fn save_overflow_file(text: &str) -> Result<PathBuf, std::io::Error> {
+    save_overflow_with(|w| w.write_all(text.as_bytes()))
+}
+
+fn save_overflow_with<F>(mut write_body: F) -> Result<PathBuf, std::io::Error>
+where
+    F: FnMut(&mut std::fs::File) -> io::Result<()>,
+{
     let temp_dir = std::env::temp_dir();
     let pid = std::process::id();
     let ms = SystemTime::now()
@@ -87,11 +95,15 @@ pub fn save_overflow_file(text: &str) -> Result<PathBuf, std::io::Error> {
         match OpenOptions::new()
             .write(true)
             .create_new(true)
+            .mode(0o600)
             .open(&save_path)
         {
             Ok(mut f) => {
-                f.write_all(text.as_bytes())?;
-                f.flush()?;
+                if let Err(e) = write_body(&mut f).and_then(|_| f.flush()) {
+                    drop(f);
+                    let _ = std::fs::remove_file(&save_path);
+                    return Err(e);
+                }
                 return Ok(save_path);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -864,10 +876,7 @@ fn balance_head_tail_fences(text: &str, head_end: usize, tail_start: usize) -> (
     if tail_raw.is_empty() {
         return (head, String::new());
     }
-    let mut pre_tail_ft = digest::FenceTracker::default();
-    for line in text[..tail_start].lines() {
-        pre_tail_ft.feed_line(line);
-    }
+    let pre_tail_ft = digest::fence_state_at(text, tail_start);
     let mut tail = if let Some(open) = pre_tail_ft.closing_fence() {
         format!("{open}\n{tail_raw}")
     } else {
@@ -983,12 +992,10 @@ pub(crate) fn truncate_head_tail_strict(text: &str, max_bytes: usize, note: &str
 }
 
 pub fn cap_mcp_output(text: String, max_bytes: usize) -> String {
-    if max_bytes > 0 && text.len() == max_bytes + 1 && text.ends_with('\n') {
-        let mut t = text;
-        t.pop();
-        return t;
+    let mut cleaned = strip_ansi(&text);
+    if max_bytes > 0 && cleaned.len().checked_sub(1) == Some(max_bytes) && cleaned.ends_with('\n') {
+        cleaned.pop();
     }
-    let cleaned = strip_ansi(&text);
     if max_bytes == 0 || cleaned.len() <= max_bytes {
         return cleaned;
     }
@@ -1353,6 +1360,25 @@ pub fn format_budgeted_batch(
     format_budgeted_batch_measured(batch, jobs, total_budget, compact).text
 }
 
+fn write_stream<W: Write>(
+    writer: &mut W,
+    preview: &str,
+    spill: Option<&crate::compat::shell::StreamSpill>,
+) -> io::Result<()> {
+    if let Some(spill) = spill {
+        io::copy(&mut File::open(spill.path())?, writer)?;
+        if !spill.ends_in_newline {
+            writer.write_all(b"\n")?;
+        }
+    } else if !preview.is_empty() {
+        writer.write_all(preview.as_bytes())?;
+        if !preview.ends_with("\n") {
+            writer.write_all(b"\n")?;
+        }
+    }
+    Ok(())
+}
+
 pub fn format_budgeted_batch_measured(
     batch: &BatchOutput,
     jobs: &[BatchJob],
@@ -1437,8 +1463,56 @@ pub fn format_budgeted_batch_measured(
     let batch_footer = format!("\n\n[{}]", footer_parts.join(" · "));
 
     let body_lens: Vec<usize> = streams_list.iter().map(|s| s.combined_len()).collect();
+    let full_body_lens: Vec<usize> = batch
+        .results
+        .iter()
+        .zip(&streams_list)
+        .map(|(result, preview)| {
+            if let Ok(run) = result {
+                let stdout_len = run
+                    .stdout_spill
+                    .as_ref()
+                    .map_or(preview.stdout.len(), |spill| spill.total_bytes as usize);
+                let stderr_len = run
+                    .stderr_spill
+                    .as_ref()
+                    .map_or(preview.stderr.len(), |spill| spill.total_bytes as usize);
+                let stdout_nonempty = run
+                    .stdout_spill
+                    .as_ref()
+                    .map_or(!preview.stdout.is_empty(), |spill| spill.total_bytes > 0);
+                let stderr_nonempty = run
+                    .stderr_spill
+                    .as_ref()
+                    .map_or(!preview.stderr.is_empty(), |spill| spill.total_bytes > 0);
+                stdout_len
+                    + usize::from(
+                        stdout_nonempty
+                            && run
+                                .stdout_spill
+                                .as_ref()
+                                .map_or(!preview.stdout.ends_with("\n"), |spill| {
+                                    !spill.ends_in_newline
+                                }),
+                    )
+                    + stderr_len
+                    + usize::from(
+                        stderr_nonempty
+                            && run
+                                .stderr_spill
+                                .as_ref()
+                                .map_or(!preview.stderr.ends_with("\n"), |spill| {
+                                    !spill.ends_in_newline
+                                }),
+                    )
+                    + usize::from(stdout_nonempty && stderr_nonempty) * "[stderr]\n".len()
+            } else {
+                preview.combined_len()
+            }
+        })
+        .collect();
     let raw_len: usize = headers.iter().map(|h| h.len()).sum::<usize>()
-        + body_lens.iter().sum::<usize>()
+        + full_body_lens.iter().sum::<usize>()
         + footers.iter().map(|f| f.len() + 1).sum::<usize>()
         + jobs.len().saturating_sub(1) * 2
         + batch_footer.len();
@@ -1468,31 +1542,83 @@ pub fn format_budgeted_batch_measured(
             out
         };
 
-    if total_budget == 0 || raw_len <= total_budget {
+    let has_stream_spill = batch.results.iter().any(|result| match result {
+        Ok(run) => run.stdout_spill.is_some() || run.stderr_spill.is_some(),
+        Err(_) => false,
+    });
+    if !has_stream_spill && (total_budget == 0 || raw_len <= total_budget) {
         let bodies: Vec<String> = streams_list.iter().map(|s| s.render_combined()).collect();
         let text = assemble_with(&headers, &bodies, None);
         return FormattedOutput { text };
     }
 
-    // Build complete raw output once AND record exact 0-based line offset for each job body
-    let mut raw_full = String::with_capacity(raw_len);
+    // Compute exact line offsets before writing, so spill-file errors cannot leave them incomplete.
     let mut job_line_offsets = Vec::with_capacity(jobs.len());
     let mut cur_lines = 0usize;
     for i in 0..jobs.len() {
         if i > 0 {
-            raw_full.push_str("\n\n");
             cur_lines += 2;
         }
-        raw_full.push_str(&headers[i]);
         cur_lines += headers[i].bytes().filter(|&c| c == b'\n').count();
         job_line_offsets.push(cur_lines);
-        cur_lines += streams_list[i].push_combined_into(&mut raw_full);
-        raw_full.push_str(&footers[i]);
+        let body_lines = match &batch.results[i] {
+            Ok(run) => {
+                let stdout_lines = run.stdout_spill.as_ref().map_or_else(
+                    || {
+                        streams_list[i]
+                            .stdout
+                            .bytes()
+                            .filter(|&c| c == b'\n')
+                            .count()
+                    },
+                    |spill| spill.newline_count as usize,
+                );
+                let stderr_lines = run.stderr_spill.as_ref().map_or_else(
+                    || {
+                        streams_list[i]
+                            .stderr
+                            .bytes()
+                            .filter(|&c| c == b'\n')
+                            .count()
+                    },
+                    |spill| spill.newline_count as usize,
+                );
+                stdout_lines + stderr_lines + usize::from(streams_list[i].has_both_streams())
+            }
+            Err(_) => streams_list[i]
+                .render_combined()
+                .bytes()
+                .filter(|&c| c == b'\n')
+                .count(),
+        };
+        cur_lines += body_lines;
         cur_lines += footers[i].bytes().filter(|&c| c == b'\n').count();
     }
-    raw_full.push_str(&batch_footer);
-
-    let spill_path = save_overflow_file(&raw_full);
+    let spill_path = save_overflow_with(|writer| {
+        for i in 0..jobs.len() {
+            if i > 0 {
+                writer.write_all(b"\n\n")?;
+                cur_lines += 2;
+            }
+            writer.write_all(headers[i].as_bytes())?;
+            cur_lines += headers[i].bytes().filter(|&c| c == b'\n').count();
+            match &batch.results[i] {
+                Ok(run) => {
+                    write_stream(writer, &streams_list[i].stdout, run.stdout_spill.as_ref())?;
+                    if streams_list[i].has_both_streams() {
+                        writer.write_all(b"[stderr]\n")?;
+                    }
+                    write_stream(writer, &streams_list[i].stderr, run.stderr_spill.as_ref())?;
+                }
+                Err(_) => {
+                    let body = streams_list[i].render_combined();
+                    writer.write_all(body.as_bytes())?;
+                }
+            }
+            writer.write_all(footers[i].as_bytes())?;
+        }
+        writer.write_all(batch_footer.as_bytes())
+    });
     let (spill_path_str, spill_note) = match &spill_path {
         Ok(p) => {
             let s = p.display().to_string();
@@ -1557,6 +1683,8 @@ pub fn format_budgeted_batch_measured(
                 } else if let Some(src) = src_refs[i] {
                     let body = s.render_combined();
                     render_source_ref(src, &body, share)
+                } else if batch.results.get(i).is_some_and(|result| matches!(result, Ok(run) if run.stdout_spill.is_some() || run.stderr_spill.is_some())) {
+                    fit_utf8_fence_safe(&s.render_combined(), share, CutMode::Head)
                 } else {
                     let hint = match &spill_path_str {
                         Some(p) => JumpHint::SpillFile {
@@ -1571,6 +1699,11 @@ pub fn format_budgeted_batch_measured(
             .collect(),
     };
 
+    let fixed_footer = format!("\n{}", footer_hint);
+    let capped_bodies: Vec<String> = capped_bodies
+        .iter()
+        .map(|body| fit_utf8_fence_safe(body, body.len(), CutMode::Head))
+        .collect();
     let assembled = assemble_with(&headers, &capped_bodies, Some(&footer_hint));
     if assembled.len() <= total_budget {
         return FormattedOutput { text: assembled };
@@ -1590,11 +1723,23 @@ pub fn format_budgeted_batch_measured(
             }
         })
         .collect();
-    let retry = assemble_with(&headers, &compacted_bodies, Some(&footer_hint));
+    let retry_body = assemble_with(&headers, &compacted_bodies, None);
+    let retry = BudgetFrame {
+        header: "",
+        body: &retry_body,
+        footer: &fixed_footer,
+    }
+    .render(total_budget, CutMode::HeadTail);
     if retry.len() <= total_budget {
         return FormattedOutput { text: retry };
     }
-    let text = truncate_head_tail_strict(&assembled, total_budget, &spill_note);
+    let body = assemble_with(&headers, &compacted_bodies, None);
+    let text = BudgetFrame {
+        header: "",
+        body: &body,
+        footer: &fixed_footer,
+    }
+    .render(total_budget, CutMode::HeadTail);
     FormattedOutput { text }
 }
 
@@ -1616,6 +1761,48 @@ mod tests {
             web_tag: None,
             hint: None,
             source_ref: None,
+            stdout_spill: None,
+            stderr_spill: None,
+        }
+    }
+
+    #[test]
+    fn batch_fenced_output_keeps_footer_outside() {
+        let stdout = format!("```md\n{}```\n", "日本語コード行\n".repeat(1800));
+        let jobs = [BatchJob {
+            id: Some("fenced".into()),
+            cmd: "cat fenced.md".into(),
+        }];
+        for budget in [8800, 3200] {
+            let batch = BatchOutput {
+                results: vec![Ok(mk_run(&stdout))],
+                total_elapsed_ms: 5,
+            };
+            let rendered = format_budgeted_batch(&batch, &jobs, budget, false);
+            assert!(
+                rendered.len() <= budget,
+                "{} bytes over {budget}",
+                rendered.len()
+            );
+            let fence_lines = rendered
+                .lines()
+                .filter(|line| line.trim_start().starts_with("```"))
+                .count();
+            assert!(
+                fence_lines > 0 && fence_lines % 2 == 0,
+                "{fence_lines} fences"
+            );
+            let before_footer = rendered.split("[batch output capped").next().unwrap();
+            let before_count = before_footer
+                .lines()
+                .filter(|line| line.trim_start().starts_with("```"))
+                .count();
+            assert!(before_count % 2 == 0, "{before_count} fences before footer");
+            if let Some(rest) = rendered.split("full batch saved to: ").nth(1) {
+                let path = rest.split(char::from(93)).next().unwrap().trim();
+                assert!(std::path::Path::new(path).exists(), "{path}");
+                std::fs::remove_file(path).unwrap();
+            }
         }
     }
 
@@ -2187,6 +2374,15 @@ mod tests {
         assert_eq!(capped, original);
         assert!(!capped.contains("saved to:"));
         assert!(!capped.contains("overflow"));
+    }
+
+    #[test]
+    fn cap_mcp_output_strips_ansi_before_exact_budget_check() {
+        let payload = "x".repeat(100);
+        let input = format!("\x1b[31m{payload}\x1b[0m\n");
+        let capped = cap_mcp_output(input, 100);
+        assert_eq!(capped, payload);
+        assert!(!capped.contains("saved to:"));
     }
 
     #[test]

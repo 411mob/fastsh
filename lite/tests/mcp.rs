@@ -309,6 +309,190 @@ fn configured_output_budget_keeps_structural_sections() {
         }
     }
 }
+
+#[test]
+fn fetch_strips_ansi_before_output_budget_and_preserves_payload() {
+    let root = temp();
+    let out = root.join("tmp");
+    fs::create_dir_all(&out).unwrap();
+    let payload = "x".repeat(5991);
+    let body = format!("\x1b[31m{payload}\x1b[0m");
+    assert_eq!(body.len(), 6000);
+    let (url, server) = serve_markdown(body);
+    let result = call_with_root_env(
+        "fetch",
+        json!({"url":url}),
+        &root,
+        &[
+            ("FASTSH_MAX_OUTPUT_BYTES", "6000"),
+            ("TMPDIR", out.to_str().unwrap()),
+        ],
+    );
+    server.join().unwrap();
+    assert_ne!(result["isError"], true, "{result}");
+    let text = result["content"][0]["text"].as_str().unwrap();
+    assert!(!text.contains('\x1b'));
+    assert!(text.contains(&payload), "payload was truncated");
+    assert_eq!(fs::read_dir(&out).unwrap().count(), 0);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn batch_zero_output_budget_spills_large_output() {
+    let root = temp();
+    let out = root.join("tmp");
+    fs::create_dir_all(&out).unwrap();
+    let r = call_with_root_env(
+        "run_batch",
+        json!({"cmds":["printf '%041000d' 0"]}),
+        &root,
+        &[
+            ("FASTSH_MAX_OUTPUT_BYTES", "0"),
+            ("TMPDIR", out.to_str().unwrap()),
+        ],
+    );
+    assert_ne!(r["isError"], true);
+    let text = r["content"][0]["text"].as_str().unwrap();
+    assert!(text.len() <= 8800);
+    let path = text
+        .split("full batch saved to: ")
+        .nth(1)
+        .and_then(|s| s.rsplit_once(']').map(|(p, _)| p))
+        .unwrap()
+        .trim();
+    assert!(Path::new(path).exists(), "{path}");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn batch_limits_reject_and_leave_no_spill_or_sentinel() {
+    for (request, env) in [(Some(1), "8800"), (Some(100), "8800"), (None, "100")] {
+        let root = temp();
+        let out = root.join("tmp");
+        fs::create_dir_all(&out).unwrap();
+        let sentinel = root.join("sentinel");
+        let cmd = ": > sentinel; printf '%041000d' 0";
+        let mut args = json!({"cmds":[cmd]});
+        if let Some(request) = request {
+            args["max_output_bytes"] = json!(request);
+        }
+        let r = call_with_root_env(
+            "run_batch",
+            args,
+            &root,
+            &[
+                ("FASTSH_MAX_OUTPUT_BYTES", env),
+                ("TMPDIR", out.to_str().unwrap()),
+            ],
+        );
+        assert_eq!(r["isError"], true);
+        let error = r["content"][0]["text"].as_str().unwrap();
+        assert!(error.contains("output budget"), "{error}");
+        assert_eq!(fs::read_dir(&out).unwrap().count(), 0);
+        assert!(!sentinel.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+fn batch_spill_path(result: &Value) -> PathBuf {
+    let text = result["content"][0]["text"].as_str().unwrap();
+    let path = text
+        .split("[batch output capped")
+        .nth(1)
+        .unwrap()
+        .split("full batch saved to: ")
+        .nth(1)
+        .unwrap()
+        .split("]")
+        .next()
+        .unwrap()
+        .trim();
+    PathBuf::from(path)
+}
+
+fn assert_only_final_spill(tmp: &Path, final_path: &Path) {
+    let files: Vec<_> = fs::read_dir(tmp)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(files, vec![final_path.to_path_buf()]);
+}
+
+#[test]
+fn batch_large_dual_streams_preserve_final_spill() {
+    let root = temp();
+    let tmp = root.join("tmp");
+    fs::create_dir_all(&tmp).unwrap();
+    let result = call_with_root_env(
+        "run_batch",
+        json!({"cmds":["head -c 9500000 /dev/zero; printf STDOUT_END_MARKER
+; head -c 9500000 /dev/zero >&2; printf STDERR_END_MARKER
+ >&2"]}),
+        &root,
+        &[
+            ("FASTSH_MAX_OUTPUT_BYTES", "8800"),
+            ("TMPDIR", tmp.to_str().unwrap()),
+        ],
+    );
+    assert_ne!(result["isError"], true, "{result}");
+    let text = result["content"][0]["text"].as_str().unwrap();
+    assert!(text.len() <= 8800, "{} bytes", text.len());
+    let spill = batch_spill_path(&result);
+    assert!(spill.exists(), "{}", spill.display());
+    assert!(fs::metadata(&spill).unwrap().len() >= 19_000_000);
+    let full = fs::read_to_string(&spill).unwrap();
+    assert!(full.contains("STDOUT_END_MARKER"));
+    assert!(full.contains("STDERR_END_MARKER"));
+    assert_only_final_spill(&tmp, &spill);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn batch_six_large_dual_stream_jobs_preserve_all_markers() {
+    let root = temp();
+    let tmp = root.join("tmp");
+    fs::create_dir_all(&tmp).unwrap();
+    let cmds: Vec<String> = (0..6)
+        .map(|i| {
+            format!(
+                "head -c 1100000 /dev/zero; printf JOB{i}_STDOUT_END
+; head -c 1100000 /dev/zero >&2; printf JOB{i}_STDERR_END
+ >&2"
+            )
+        })
+        .collect();
+    let result = call_with_root_env(
+        "run_batch",
+        json!({"cmds":cmds}),
+        &root,
+        &[
+            ("FASTSH_MAX_OUTPUT_BYTES", "8800"),
+            ("TMPDIR", tmp.to_str().unwrap()),
+        ],
+    );
+    assert_ne!(result["isError"], true, "{result}");
+    let text = result["content"][0]["text"].as_str().unwrap();
+    assert!(text.len() <= 8800, "{} bytes", text.len());
+    let spill = batch_spill_path(&result);
+    assert!(spill.exists(), "{}", spill.display());
+    let full = fs::read_to_string(&spill).unwrap();
+    for i in 0..6 {
+        assert!(
+            full.contains(&format!("JOB{i}_STDOUT_END")),
+            "job {i} stdout marker missing"
+        );
+        assert!(
+            full.contains(&format!("JOB{i}_STDERR_END")),
+            "job {i} stderr marker missing"
+        );
+        assert!(
+            !full.contains(&format!("[{}ms · error]", i)),
+            "job {i} failed"
+        );
+    }
+    assert_only_final_spill(&tmp, &spill);
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn fetch_section_line_ranges_report_and_clamp() {
     let root = temp();
@@ -382,21 +566,32 @@ fn digest_accepts_only_directory_parent_traversal() {
 #[test]
 fn run_batch_runs_in_parallel_and_preserves_order() {
     let root = temp();
-    let start = std::time::Instant::now();
-    let result = call_with_root(
+    let ready = root.join("ready");
+    fs::create_dir_all(&ready).unwrap();
+    let commands: Vec<String> = ["first", "second", "third"]
+        .iter()
+        .enumerate()
+        .map(|(i, label)| format!("touch ready/{i}; while [ $(find ready -type f | wc -l) -lt 3 ]; do sleep 0.02; done; echo {label}"))
+        .collect();
+    let result = call_with_root_env(
         "run_batch",
-        json!({"cmds":["sleep 0.3; echo first", "sleep 0.3; echo second", "sleep 0.3; echo third"]}),
+        json!({"cmds":commands,"timeout_ms":3000}),
         &root,
+        &[],
     );
-    let elapsed = start.elapsed();
     assert!(!err(result.clone()), "{result}");
     let text = result["content"][0]["text"].as_str().unwrap();
-    assert!(
-        elapsed < std::time::Duration::from_millis(800),
-        "{elapsed:?}"
-    );
-    assert!(text.find("first").unwrap() < text.find("second").unwrap());
-    assert!(text.find("second").unwrap() < text.find("third").unwrap());
+    assert!(!text.contains("timed out"), "{text}");
+    let output_lines: Vec<_> = text
+        .lines()
+        .filter(|line| !line.starts_with("=== ["))
+        .collect();
+    let result_lines: Vec<_> = output_lines
+        .into_iter()
+        .filter(|line| ["first", "second", "third"].contains(line))
+        .collect();
+    assert_eq!(result_lines, vec!["first", "second", "third"]);
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -424,6 +619,33 @@ fn run_batch_caps_and_spills_utf8_output() {
         .exists(),
         "{spill}"
     );
+}
+
+#[test]
+fn run_batch_fenced_output_respects_budgets() {
+    let root = temp();
+    let tmp = root.join("tmp");
+    fs::create_dir_all(&tmp).unwrap();
+    let fixture = format!("```md\n{}```\n", "日本語コード行\n".repeat(1800));
+    fs::write(root.join("fenced.md"), fixture).unwrap();
+    for budget in [1000, 8800] {
+        let result = call_with_root_env(
+            "run_batch",
+            json!({"cmds":["cat fenced.md"],"max_output_bytes":budget}),
+            &root,
+            &[("TMPDIR", tmp.to_str().unwrap())],
+        );
+        assert!(!err(result.clone()), "{result}");
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(text.len() <= budget + 300, "{} bytes", text.len());
+        assert_eq!(text.matches("```").count() % 2, 0);
+        if let Some(footer) = text.split("full batch saved to: ").nth(1) {
+            let spill = footer.split("]").next().unwrap().trim();
+            assert!(PathBuf::from(spill).exists(), "{spill}");
+            fs::remove_file(spill).unwrap();
+        }
+    }
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -455,6 +677,37 @@ fn run_batch_timeout_reaps_processes_and_keeps_other_output() {
             Some(libc::ESRCH)
         );
     }
+}
+
+#[test]
+fn run_batch_times_out_when_child_holds_pipes_after_parent_exits() {
+    let root = temp();
+    let start = std::time::Instant::now();
+    let result = call_with_root(
+        "run_batch",
+        json!({"cmds":["sleep 2 & echo $! > child.pid; exit 0", "echo ok"], "timeout_ms":150}),
+        &root,
+    );
+    let elapsed = start.elapsed();
+    assert!(!err(result.clone()), "{result}");
+    let text = result["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("ok"), "{text}");
+    assert!(text.contains("timed out"), "{text}");
+    assert!(
+        elapsed >= std::time::Duration::from_millis(150)
+            && elapsed < std::time::Duration::from_secs(2),
+        "{elapsed:?}"
+    );
+    let pid: i32 = fs::read_to_string(root.join("child.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "pid {pid} still exists");
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
 }
 
 #[test]

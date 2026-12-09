@@ -12,7 +12,7 @@ pub struct SourceRef {
     pub keep_links: bool,
     pub filtered: bool,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct RunOutput {
     pub stdout: String,
     pub stderr: String,
@@ -26,6 +26,25 @@ pub struct RunOutput {
     pub web_tag: Option<String>,
     pub hint: Option<String>,
     pub source_ref: Option<SourceRef>,
+    pub stdout_spill: Option<StreamSpill>,
+    pub stderr_spill: Option<StreamSpill>,
+}
+#[derive(Debug)]
+pub struct StreamSpill {
+    pub(crate) path: PathBuf,
+    pub total_bytes: u64,
+    pub newline_count: u64,
+    pub ends_in_newline: bool,
+}
+impl Drop for StreamSpill {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+impl StreamSpill {
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
 }
 impl RunOutput {
     pub fn timing_footer(&self) -> String {
@@ -64,7 +83,7 @@ pub struct BatchJob {
     pub id: Option<String>,
     pub cmd: String,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct BatchOutput {
     pub results: Vec<Result<RunOutput, String>>,
     pub total_elapsed_ms: u128,

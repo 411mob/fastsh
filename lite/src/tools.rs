@@ -11,6 +11,15 @@ use std::{
     time::Duration,
 };
 
+fn dup_cloexec(fd: &OwnedFd) -> std::io::Result<OwnedFd> {
+    let raw_fd = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+    if raw_fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: fcntl returned a new descriptor owned by this function.
+    Ok(unsafe { OwnedFd::from_raw_fd(raw_fd) })
+}
+
 pub(crate) fn open_root_dir(p: &Path) -> std::io::Result<OwnedFd> {
     let name = CString::new(p.as_os_str().as_bytes())
         .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
@@ -76,7 +85,7 @@ fn open_digest_file(root_fd: &OwnedFd, rel: &Path) -> std::io::Result<File> {
 
 fn open_dir_at(root_fd: &OwnedFd, rel: &Path) -> std::io::Result<OwnedFd> {
     if rel.as_os_str().is_empty() {
-        return Ok(unsafe { OwnedFd::from_raw_fd(libc::dup(root_fd.as_raw_fd())) });
+        return dup_cloexec(root_fd);
     }
     let mut stack: Vec<OwnedFd> = Vec::new();
     for component in rel.components() {
@@ -107,14 +116,7 @@ fn open_dir_at(root_fd: &OwnedFd, rel: &Path) -> std::io::Result<OwnedFd> {
             }
         }
     }
-    stack.pop().map(Ok).unwrap_or_else(|| {
-        let fd = unsafe { libc::dup(root_fd.as_raw_fd()) };
-        if fd < 0 {
-            Err(std::io::Error::last_os_error())
-        } else {
-            Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-        }
-    })
+    stack.pop().map(Ok).unwrap_or_else(|| dup_cloexec(root_fd))
 }
 
 fn read_digest_file(mut file: File) -> Result<Vec<u8>, String> {
@@ -237,6 +239,21 @@ impl super::Lite {
         {
             return Ok(user_error("invalid batch arguments"));
         }
+        let configured =
+            output::configured_max_output_bytes(output::DEFAULT_BATCH_MAX_OUTPUT_BYTES);
+        let configured = if configured == 0 {
+            output::DEFAULT_BATCH_MAX_OUTPUT_BYTES
+        } else {
+            configured
+        };
+        let budget = a
+            .max_output_bytes
+            .unwrap_or(output::DEFAULT_BATCH_MAX_OUTPUT_BYTES)
+            .min(configured);
+        let minimum = 256usize.max(std::env::temp_dir().to_string_lossy().len() + 192);
+        if budget < minimum {
+            return Ok(user_error("invalid batch output budget"));
+        }
         let path = a.cwd.as_deref().map(PathBuf::from).unwrap_or_default();
         let rel = if path.is_absolute() {
             path.strip_prefix(&self.root)
@@ -252,15 +269,9 @@ impl super::Lite {
             Ok(d) => d,
             Err(e) => return Ok(user_error(e.to_string())),
         };
-        let budget = a
-            .max_output_bytes
-            .unwrap_or(output::DEFAULT_BATCH_MAX_OUTPUT_BYTES)
-            .min(output::configured_max_output_bytes(
-                output::DEFAULT_BATCH_MAX_OUTPUT_BYTES,
-            ));
         let batch = batch::run_all(
             &a.cmds,
-            dir.as_raw_fd(),
+            dir,
             Duration::from_millis(a.timeout_ms.unwrap_or(30_000)),
         )
         .await;
@@ -334,6 +345,21 @@ mod tests {
     fn lines() {
         assert_eq!(super::parse_lines("12-40").unwrap(), (12, 40));
         assert!(super::parse_lines("0-2").is_err());
+    }
+
+    #[test]
+    fn open_dir_at_root_results_are_cloexec() {
+        use std::os::fd::AsRawFd;
+        let root = temp_root();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        let fd = super::open_root_dir(&root).unwrap();
+        for path in ["", ".", "sub/.."] {
+            let opened = super::open_dir_at(&fd, std::path::Path::new(path)).unwrap();
+            let flags = unsafe { libc::fcntl(opened.as_raw_fd(), libc::F_GETFD) };
+            assert!(flags >= 0, "{path}");
+            assert_ne!(flags & libc::FD_CLOEXEC, 0, "{path}");
+        }
+        let _ = std::fs::remove_dir_all(root);
     }
 
     use std::{
