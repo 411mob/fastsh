@@ -11,8 +11,14 @@ use crate::digest::{self, JumpHint};
 use crate::web;
 
 pub const DEFAULT_RUN_MAX_OUTPUT_BYTES: usize = 16_384;
+// used by run_batch (stage 4)
+#[allow(dead_code)]
 pub const DEFAULT_BATCH_MAX_OUTPUT_BYTES: usize = 8_800;
+// used by run_batch (stage 4)
+#[allow(dead_code)]
 const MAX_CMD_HEADER_CHARS: usize = 72;
+// used by run_batch (stage 4)
+#[allow(dead_code)]
 const COMPACT_CMD_HEADER_CHARS: usize = 28;
 const OVERFLOW_RETENTION_SECS: u64 = 6 * 3600;
 const OVERFLOW_MAX_FILES: usize = 256;
@@ -652,6 +658,8 @@ pub fn fold_compact(input: &str) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CutMode {
     Head,
+    // used by run_batch (stage 4)
+    #[allow(dead_code)]
     HeadTail,
 }
 
@@ -821,6 +829,8 @@ fn fit_head_utf8_fence_safe(text: &str, max_bytes: usize) -> String {
     fallback.to_string()
 }
 
+// used by run_batch (stage 4)
+#[allow(dead_code)]
 pub fn truncate_cmd_header(cmd: &str, max_chars: usize) -> String {
     let single_line: String = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
     let count = single_line.chars().count();
@@ -1006,11 +1016,15 @@ pub fn cap_mcp_output(text: String, max_bytes: usize) -> String {
 }
 
 #[derive(Debug, Clone)]
+// used by run_batch (stage 4)
+#[allow(dead_code)]
 pub(crate) struct StreamBody {
     pub stdout: String,
     pub stderr: String,
 }
 
+// used by run_batch (stage 4)
+#[allow(dead_code)]
 impl StreamBody {
     pub(crate) fn from_run(out: &RunOutput, compact: bool) -> Self {
         let clean_stream = |raw: &str| -> String {
@@ -1101,6 +1115,8 @@ impl StreamBody {
     }
 }
 
+// used by run_batch (stage 4)
+#[allow(dead_code)]
 pub(crate) fn render_source_ref(src: &SourceRef, body: &str, budget: usize) -> String {
     let hint = JumpHint::Web {
         url: src.url.clone(),
@@ -1133,10 +1149,18 @@ pub(crate) fn render_source_ref(src: &SourceRef, body: &str, budget: usize) -> S
     }
 }
 
+// used by run_batch (stage 4)
+#[allow(dead_code)]
 pub struct FormattedOutput {
     pub text: String,
+    // used by run_batch (stage 4)
+    #[allow(dead_code)]
     pub raw_bytes: usize,
+    // used by run_batch (stage 4)
+    #[allow(dead_code)]
     pub sent_bytes: usize,
+    // used by run_batch (stage 4)
+    #[allow(dead_code)]
     pub spilled: bool,
 }
 
@@ -1145,6 +1169,8 @@ pub fn format_capped_run(out: &RunOutput, max_bytes: usize, compact: bool) -> St
     format_capped_run_measured(out, max_bytes, compact).text
 }
 
+// used by run_batch (stage 4)
+#[allow(dead_code)]
 pub fn format_capped_run_measured(
     out: &RunOutput,
     max_bytes: usize,
@@ -1223,6 +1249,8 @@ pub fn format_capped_run_measured(
     }
 }
 
+// used by run_batch (stage 4)
+#[allow(dead_code)]
 fn digest_local_output(
     streams: &StreamBody,
     exit_failed: bool,
@@ -1330,6 +1358,8 @@ fn digest_local_output(
     }
 }
 
+// used by run_batch (stage 4)
+#[allow(dead_code)]
 fn digest_for_run(out: &RunOutput, streams: &StreamBody, body_budget: usize) -> String {
     if body_budget == 0 {
         return String::new();
@@ -1368,6 +1398,8 @@ pub fn format_budgeted_batch(
     format_budgeted_batch_measured(batch, jobs, total_budget, compact).text
 }
 
+// used by run_batch (stage 4)
+#[allow(dead_code)]
 pub fn format_budgeted_batch_measured(
     batch: &BatchOutput,
     jobs: &[BatchJob],

@@ -1,7 +1,6 @@
 // Derived from fastsh (https://github.com/QwinkleTee/fastsh), MIT License. Source: src/web.rs
 
-use std::collections::{HashMap, HashSet};
-use std::ffi::OsString;
+use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::net::IpAddr;
@@ -10,7 +9,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use futures::future::join_all;
 use htmd::element_handler::{ElementHandler, HandlerResult, Handlers};
 use htmd::node::{Node, NodeType};
 use htmd::{Element, HtmlToMarkdown};
@@ -112,7 +110,6 @@ impl reqwest::dns::Resolve for SsrfSafeResolver {
 struct WebRuntime {
     strict_client: Client,
     loopback_client: Client,
-    provider_client: Client,
     cache_dir: PathBuf,
     mem_cache: Mutex<HashMap<String, MemCacheEntry>>,
 }
@@ -156,13 +153,11 @@ fn web_runtime() -> Result<&'static WebRuntime, String> {
             let loopback_client = build_http_client(Some(SsrfSafeResolver {
                 policy: SsrfPolicy::LoopbackOnly,
             }))?;
-            let provider_client = build_http_client(None)?;
 
             let cache_dir = default_cache_dir();
             Ok(WebRuntime {
                 strict_client,
                 loopback_client,
-                provider_client,
                 cache_dir,
                 mem_cache: Mutex::new(HashMap::new()),
             })
@@ -353,6 +348,8 @@ fn read_cache_status(rt: &WebRuntime, url: &str, raw: bool) -> CacheLookup {
     }
 }
 
+// kept from fastsh
+#[allow(dead_code)]
 fn read_cached_body_by_path(url: &str, raw: bool, cache_path: Option<&Path>) -> Option<String> {
     if let Ok(rt) = web_runtime() {
         let key = cache_key(url, raw);
@@ -365,6 +362,8 @@ fn read_cached_body_by_path(url: &str, raw: bool, cache_path: Option<&Path>) -> 
     cache_path.and_then(|p| fs::read_to_string(p).ok())
 }
 
+// used by run_batch (stage 4)
+#[allow(dead_code)]
 pub(crate) fn read_cached_display_body(
     url: &str,
     raw: bool,
@@ -606,10 +605,20 @@ pub struct FetchResult {
     pub stdout: String,
     pub stderr: String,
     pub exit_code: i32,
+    // used by run_batch (stage 4)
+    #[allow(dead_code)]
     pub web_tag: String,
+    // used by run_batch (stage 4)
+    #[allow(dead_code)]
     pub elapsed_ms: u128,
+    // used by run_batch (stage 4)
+    #[allow(dead_code)]
     pub source_ref: Option<SourceRef>,
+    // used by run_batch (stage 4)
+    #[allow(dead_code)]
     pub original_bytes: usize,
+    // used by run_batch (stage 4)
+    #[allow(dead_code)]
     pub from_cache: bool,
 }
 
@@ -2513,417 +2522,6 @@ pub fn format_bytes(bytes: usize) -> String {
     }
 }
 
-// ============================================================================
-// Provider-agnostic `websearch` + parallel `--fetch N`
-// ============================================================================
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SearchProvider {
-    Brave(String),
-    Tavily(String),
-    Exa(String),
-    Searxng(String),
-}
-
-impl SearchProvider {
-    pub fn name(&self) -> &'static str {
-        match self {
-            Self::Brave(_) => "brave",
-            Self::Tavily(_) => "tavily",
-            Self::Exa(_) => "exa",
-            Self::Searxng(_) => "searxng",
-        }
-    }
-}
-
-pub fn detect_search_provider_with_env(
-    env: &HashMap<OsString, OsString>,
-) -> Option<SearchProvider> {
-    for (var, ctor) in [
-        (
-            "BRAVE_API_KEY",
-            SearchProvider::Brave as fn(String) -> SearchProvider,
-        ),
-        (
-            "TAVILY_API_KEY",
-            SearchProvider::Tavily as fn(String) -> SearchProvider,
-        ),
-        (
-            "EXA_API_KEY",
-            SearchProvider::Exa as fn(String) -> SearchProvider,
-        ),
-        (
-            "SEARXNG_URL",
-            SearchProvider::Searxng as fn(String) -> SearchProvider,
-        ),
-    ] {
-        let from_shell = env
-            .iter()
-            .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(var))
-            .map(|(_, v)| v.to_string_lossy().into_owned());
-        let val_opt = from_shell.or_else(|| std::env::var(var).ok());
-        if let Some(val) = val_opt {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return Some(ctor(trimmed.to_string()));
-            }
-        }
-    }
-    None
-}
-
-pub fn detect_search_provider() -> Option<SearchProvider> {
-    detect_search_provider_with_env(&HashMap::new())
-}
-
-pub fn search_provider_status() -> String {
-    match detect_search_provider() {
-        Some(p) => format!("ready ({})", p.name()),
-        None => "none configured (set BRAVE_API_KEY, TAVILY_API_KEY, EXA_API_KEY, or SEARXNG_URL)"
-            .to_string(),
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SearchHit {
-    pub title: String,
-    pub url: String,
-    pub snippet: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct SearchOptions {
-    pub query: String,
-    pub limit: usize,
-    pub fetch_count: usize,
-    pub max_chars: Option<usize>,
-    pub fresh: bool,
-    pub timeout_ms: Option<u64>,
-}
-
-#[derive(Debug, Clone)]
-pub struct SearchOutcome {
-    pub stdout: String,
-    pub stderr: String,
-    pub exit_code: i32,
-    pub web_tag: String,
-    pub original_bytes: usize,
-    pub fetched_pages: usize,
-    pub cached_hits: usize,
-}
-
-#[allow(dead_code)]
-pub async fn run_websearch(opts: SearchOptions) -> SearchOutcome {
-    run_websearch_with_env(opts, &HashMap::new()).await
-}
-
-pub(crate) fn websearch_per_page_budget(
-    n_fetch: usize,
-    override_max_chars: Option<usize>,
-) -> usize {
-    override_max_chars.unwrap_or_else(|| (12_000 / n_fetch.max(1)).clamp(800, 4_000))
-}
-
-pub async fn run_websearch_with_env(
-    opts: SearchOptions,
-    env: &HashMap<OsString, OsString>,
-) -> SearchOutcome {
-    let Some(provider) = detect_search_provider_with_env(env) else {
-        return SearchOutcome {
-            stdout: String::new(),
-            stderr: "websearch: no search provider configured — set BRAVE_API_KEY, TAVILY_API_KEY, EXA_API_KEY, or SEARXNG_URL\n".to_string(),
-            exit_code: 1,
-            web_tag: "web · unconfigured".to_string(),
-            original_bytes: 0,
-            fetched_pages: 0,
-            cached_hits: 0,
-        };
-    };
-
-    let rt = match web_runtime() {
-        Ok(r) => r,
-        Err(e) => {
-            return SearchOutcome {
-                stdout: String::new(),
-                stderr: format!("websearch: {e}\n"),
-                exit_code: 1,
-                web_tag: "web · error".to_string(),
-                original_bytes: 0,
-                fetched_pages: 0,
-                cached_hits: 0,
-            };
-        }
-    };
-
-    let limit = opts.limit.clamp(1, 20);
-    let timeout =
-        Duration::from_millis(opts.timeout_ms.unwrap_or(DEFAULT_TOTAL_TIMEOUT_MS).max(200));
-
-    let hits = match query_provider(rt, &provider, &opts.query, limit, timeout).await {
-        Ok(h) => h,
-        Err(e) => {
-            return SearchOutcome {
-                stdout: String::new(),
-                stderr: format!("websearch ({}): {e}\n", provider.name()),
-                exit_code: 1,
-                web_tag: format!("web · {} error", provider.name()),
-                original_bytes: 0,
-                fetched_pages: 0,
-                cached_hits: 0,
-            };
-        }
-    };
-
-    if hits.is_empty() {
-        return SearchOutcome {
-            stdout: format!("No results for '{}'\n", opts.query),
-            stderr: String::new(),
-            exit_code: 0,
-            web_tag: format!("web · {} · 0 results", provider.name()),
-            original_bytes: 0,
-            fetched_pages: 0,
-            cached_hits: 0,
-        };
-    }
-
-    if opts.fetch_count == 0 {
-        let mut out = String::new();
-        for (idx, hit) in hits.iter().enumerate() {
-            let title = collapse_whitespace_single_line(&hit.title);
-            let snip = collapse_whitespace_single_line(&hit.snippet);
-            out.push_str(&format!(
-                "{}. {} | {} | {}\n",
-                idx + 1,
-                title,
-                hit.url,
-                snip
-            ));
-        }
-        return SearchOutcome {
-            stdout: out,
-            stderr: String::new(),
-            exit_code: 0,
-            web_tag: format!("web · {} · {} results", provider.name(), hits.len()),
-            original_bytes: 0,
-            fetched_pages: 0,
-            cached_hits: 0,
-        };
-    }
-
-    let n_fetch = opts.fetch_count.min(hits.len()).min(12);
-    let per_page_budget = websearch_per_page_budget(n_fetch, opts.max_chars);
-    let futs = hits.iter().take(n_fetch).map(|hit| {
-        fetch_url_internal(
-            FetchOptions {
-                url: hit.url.clone(),
-                raw: false,
-                fresh: opts.fresh,
-                keep_links: false,
-                max_chars: per_page_budget,
-                lines: None,
-                find: None,
-                section: None,
-                query: Some(opts.query.clone()),
-                timeout_ms: opts.timeout_ms,
-                out_file: None,
-            },
-            false,
-            false,
-            None,
-        )
-    });
-    let fetched = join_all(futs).await;
-
-    let mut ok_count = 0usize;
-    let mut cached_hits = 0usize;
-    let mut total_original_bytes = 0usize;
-    let mut out = String::new();
-    for (idx, (hit, res)) in hits.iter().take(n_fetch).zip(fetched).enumerate() {
-        if idx > 0 {
-            out.push_str("\n---\n\n");
-        }
-        let title = collapse_whitespace_single_line(&hit.title);
-        out.push_str(&format!("## [{}] {}\n", idx + 1, title));
-        out.push_str(&format!("URL: {}\n", hit.url));
-        out.push_str(&format!(
-            "Source: [{}ms · {}]\n\n",
-            res.elapsed_ms, res.web_tag
-        ));
-        total_original_bytes += res.original_bytes;
-        if res.from_cache {
-            cached_hits += 1;
-        }
-        if res.exit_code == 0 {
-            ok_count += 1;
-            out.push_str(res.stdout.trim_end());
-            out.push('\n');
-        } else if !res.stdout.trim().is_empty() {
-            out.push_str(res.stdout.trim());
-            out.push('\n');
-        } else if !res.stderr.trim().is_empty() {
-            out.push_str(&format!("[skipped: {}]\n", res.stderr.trim()));
-        } else {
-            out.push_str(&format!("[skipped: exit {}]\n", res.exit_code));
-        }
-    }
-
-    SearchOutcome {
-        stdout: out,
-        stderr: if ok_count == 0 {
-            format!("websearch: all {n_fetch} page fetches failed or were blocked\n")
-        } else {
-            String::new()
-        },
-        exit_code: if ok_count == 0 { 1 } else { 0 },
-        web_tag: format!(
-            "web · {} · fetched {ok_count}/{n_fetch} pages",
-            provider.name()
-        ),
-        original_bytes: total_original_bytes,
-        fetched_pages: ok_count,
-        cached_hits,
-    }
-}
-
-async fn query_provider(
-    rt: &WebRuntime,
-    provider: &SearchProvider,
-    query: &str,
-    limit: usize,
-    timeout: Duration,
-) -> Result<Vec<SearchHit>, String> {
-    let resp = match provider {
-        SearchProvider::Brave(key) => rt
-            .strict_client
-            .get("https://api.search.brave.com/res/v1/web/search")
-            .query(&[("q", query), ("count", &limit.to_string())])
-            .header("X-Subscription-Token", key)
-            .header(ACCEPT, "application/json")
-            .timeout(timeout)
-            .send()
-            .await
-            .map_err(|e| e.to_string())?,
-        SearchProvider::Tavily(key) => rt
-            .strict_client
-            .post("https://api.tavily.com/search")
-            .json(&serde_json::json!({
-                "api_key": key,
-                "query": query,
-                "max_results": limit,
-                "search_depth": "basic"
-            }))
-            .timeout(timeout)
-            .send()
-            .await
-            .map_err(|e| e.to_string())?,
-        SearchProvider::Exa(key) => rt
-            .strict_client
-            .post("https://api.exa.ai/search")
-            .header("x-api-key", key)
-            .json(&serde_json::json!({
-                "query": query,
-                "numResults": limit,
-                "contents": { "highlights": { "numSentences": 2 } }
-            }))
-            .timeout(timeout)
-            .send()
-            .await
-            .map_err(|e| e.to_string())?,
-        SearchProvider::Searxng(base) => {
-            let url = format!("{}/search", base.trim_end_matches('/'));
-            rt.provider_client
-                .get(url)
-                .query(&[("q", query), ("format", "json")])
-                .header(ACCEPT, "application/json")
-                .timeout(timeout)
-                .send()
-                .await
-                .map_err(|e| e.to_string())?
-        }
-    };
-
-    if !resp.status().is_success() {
-        return Err(format!("HTTP {}", resp.status().as_u16()));
-    }
-    let mut resp = resp;
-    let mut raw_json = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("read error: {e}"))? {
-        if raw_json.len() + chunk.len() > MAX_TEXT_BODY_BYTES {
-            return Err("search provider response exceeded 2MB cap".to_string());
-        }
-        raw_json.extend_from_slice(&chunk);
-    }
-    let val: Value = serde_json::from_slice(&raw_json).map_err(|e| format!("invalid JSON: {e}"))?;
-    Ok(parse_provider_results(provider, &val, limit))
-}
-
-pub fn parse_provider_results(
-    provider: &SearchProvider,
-    val: &Value,
-    limit: usize,
-) -> Vec<SearchHit> {
-    let arr = match provider {
-        SearchProvider::Brave(_) => val
-            .get("web")
-            .and_then(|w| w.get("results"))
-            .and_then(|r| r.as_array()),
-        SearchProvider::Tavily(_) | SearchProvider::Exa(_) | SearchProvider::Searxng(_) => {
-            val.get("results").and_then(|r| r.as_array())
-        }
-    };
-    let Some(items) = arr else {
-        return Vec::new();
-    };
-    let mut seen_urls = HashSet::new();
-    items
-        .iter()
-        .filter_map(|item| {
-            let url = item.get("url")?.as_str()?.trim().to_string();
-            if url.is_empty() || !seen_urls.insert(url.clone()) {
-                return None;
-            }
-            let title = item
-                .get("title")
-                .and_then(|v| v.as_str())
-                .unwrap_or(&url)
-                .to_string();
-            let snippet = match provider {
-                SearchProvider::Brave(_) => item
-                    .get("description")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                SearchProvider::Tavily(_) | SearchProvider::Searxng(_) => item
-                    .get("content")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                SearchProvider::Exa(_) => item
-                    .get("highlights")
-                    .and_then(|v| v.as_array())
-                    .map(|hs| {
-                        hs.iter()
-                            .filter_map(|x| x.as_str())
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                    })
-                    .or_else(|| {
-                        item.get("text")
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.chars().take(240).collect())
-                    })
-                    .unwrap_or_default(),
-            };
-            Some(SearchHit {
-                title,
-                url,
-                snippet,
-            })
-        })
-        .take(limit)
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3106,57 +2704,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_all_four_search_providers() {
-        let brave = serde_json::json!({
-            "web": { "results": [{"title": "B1", "url": "https://b.test", "description": "desc b"}] }
-        });
-        assert_eq!(
-            parse_provider_results(&SearchProvider::Brave("k".into()), &brave, 5),
-            vec![SearchHit {
-                title: "B1".into(),
-                url: "https://b.test".into(),
-                snippet: "desc b".into()
-            }]
-        );
-
-        let tavily = serde_json::json!({
-            "results": [{"title": "T1", "url": "https://t.test", "content": "desc t"}]
-        });
-        assert_eq!(
-            parse_provider_results(&SearchProvider::Tavily("k".into()), &tavily, 5),
-            vec![SearchHit {
-                title: "T1".into(),
-                url: "https://t.test".into(),
-                snippet: "desc t".into()
-            }]
-        );
-
-        let exa = serde_json::json!({
-            "results": [{"title": "E1", "url": "https://e.test", "highlights": ["hl1", "hl2"]}]
-        });
-        assert_eq!(
-            parse_provider_results(&SearchProvider::Exa("k".into()), &exa, 5),
-            vec![SearchHit {
-                title: "E1".into(),
-                url: "https://e.test".into(),
-                snippet: "hl1 hl2".into()
-            }]
-        );
-
-        let searx = serde_json::json!({
-            "results": [{"title": "S1", "url": "https://s.test", "content": "desc s"}]
-        });
-        assert_eq!(
-            parse_provider_results(&SearchProvider::Searxng("http://x".into()), &searx, 5),
-            vec![SearchHit {
-                title: "S1".into(),
-                url: "https://s.test".into(),
-                snippet: "desc s".into()
-            }]
-        );
-    }
-
-    #[test]
     fn max_chars_and_markdown_filters_respect_utf8_and_code_fences() {
         let multi = "αβγδεζηθικ\n".repeat(4);
         let capped = apply_max_chars(multi, 10);
@@ -3300,7 +2847,6 @@ mod tests {
         let rt = WebRuntime {
             strict_client: Client::new(),
             loopback_client: Client::new(),
-            provider_client: Client::new(),
             cache_dir: tmp.clone(),
             mem_cache: Mutex::new(HashMap::new()),
         };
@@ -3338,15 +2884,6 @@ mod tests {
             _ => panic!("expected Fresh hit from split cache"),
         }
         let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn websearch_per_page_budget_scales_with_fetch_count() {
-        assert_eq!(websearch_per_page_budget(1, None), 4_000);
-        assert_eq!(websearch_per_page_budget(3, None), 4_000);
-        assert_eq!(websearch_per_page_budget(5, None), 2_400);
-        assert_eq!(websearch_per_page_budget(20, None), 800);
-        assert_eq!(websearch_per_page_budget(5, Some(1500)), 1_500);
     }
 
     #[test]

@@ -42,7 +42,10 @@ fn call_with_root(tool: &str, args: Value, root: &Path) -> Value {
     writeln!(input,"{}",json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":tool,"arguments":args}})).unwrap();
     drop(input);
     let mut result = Value::Null;
-    for line in BufReader::new(c.stdout.take().unwrap()).lines().flatten() {
+    for line in BufReader::new(c.stdout.take().unwrap())
+        .lines()
+        .map_while(Result::ok)
+    {
         if let Ok(v) = serde_json::from_str::<Value>(&line) {
             if v["id"] == 2 {
                 result = v;
