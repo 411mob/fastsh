@@ -2,11 +2,13 @@ use std::{
     ffi::CString,
     fs::File,
     io::Read,
+    os::fd::AsRawFd,
     os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd},
+        fd::{FromRawFd, OwnedFd},
         unix::ffi::OsStrExt,
     },
     path::{Component, Path, PathBuf},
+    time::Duration,
 };
 
 pub(crate) fn open_root_dir(p: &Path) -> std::io::Result<OwnedFd> {
@@ -31,19 +33,17 @@ const DIGEST_MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 fn open_digest_file(root_fd: &OwnedFd, rel: &Path) -> std::io::Result<File> {
     let components: Vec<_> = rel.components().collect();
     let mut stack: Vec<OwnedFd> = Vec::new();
-    let mut previous_normal = false;
     for (index, component) in components.iter().enumerate() {
         let last = index + 1 == components.len();
         match component {
-            Component::CurDir => previous_normal = false,
+            Component::CurDir => {}
             Component::RootDir | Component::Prefix(_) => {
                 return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
             }
             Component::ParentDir => {
-                if !previous_normal || stack.pop().is_none() {
+                if stack.pop().is_none() {
                     return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
                 }
-                previous_normal = false;
             }
             Component::Normal(name) => {
                 let name = CString::new(name.as_bytes())
@@ -68,11 +68,53 @@ fn open_digest_file(root_fd: &OwnedFd, rel: &Path) -> std::io::Result<File> {
                     return Ok(File::from(owned));
                 }
                 stack.push(owned);
-                previous_normal = true;
             }
         }
     }
     Err(std::io::Error::from(std::io::ErrorKind::InvalidInput))
+}
+
+fn open_dir_at(root_fd: &OwnedFd, rel: &Path) -> std::io::Result<OwnedFd> {
+    if rel.as_os_str().is_empty() {
+        return Ok(unsafe { OwnedFd::from_raw_fd(libc::dup(root_fd.as_raw_fd())) });
+    }
+    let mut stack: Vec<OwnedFd> = Vec::new();
+    for component in rel.components() {
+        match component {
+            Component::CurDir => {}
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            }
+            Component::ParentDir => {
+                if stack.pop().is_none() {
+                    return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+                }
+            }
+            Component::Normal(name) => {
+                let name = CString::new(name.as_bytes())
+                    .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+                let fd = unsafe {
+                    libc::openat(
+                        stack.last().unwrap_or(root_fd).as_raw_fd(),
+                        name.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                if fd < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                stack.push(unsafe { OwnedFd::from_raw_fd(fd) });
+            }
+        }
+    }
+    stack.pop().map(Ok).unwrap_or_else(|| {
+        let fd = unsafe { libc::dup(root_fd.as_raw_fd()) };
+        if fd < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+        }
+    })
 }
 
 fn read_digest_file(mut file: File) -> Result<Vec<u8>, String> {
@@ -102,7 +144,7 @@ use rmcp::{
 };
 use serde::Deserialize;
 
-use crate::{output, web};
+use crate::{batch, compat::shell::BatchJob, output, web};
 
 fn user_error(msg: impl Into<String>) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(msg.into())])
@@ -117,6 +159,14 @@ pub struct FetchArgs {
     lines: Option<String>,
     fresh: Option<bool>,
     max_chars: Option<usize>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct RunBatchArgs {
+    cmds: Vec<String>,
+    cwd: Option<String>,
+    timeout_ms: Option<u64>,
+    max_output_bytes: Option<usize>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -173,6 +223,64 @@ impl super::Lite {
             return Ok(user_error(s));
         }
         Ok(CallToolResult::success(vec![ContentBlock::text(s)]))
+    }
+
+    #[tool(description = "Run shell commands in parallel")]
+    async fn run_batch(
+        &self,
+        Parameters(a): Parameters<RunBatchArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        if a.cmds.is_empty()
+            || a.cmds.iter().any(|c| c.trim().is_empty())
+            || a.timeout_ms == Some(0)
+            || a.max_output_bytes == Some(0)
+        {
+            return Ok(user_error("invalid batch arguments"));
+        }
+        let path = a.cwd.as_deref().map(PathBuf::from).unwrap_or_default();
+        let rel = if path.is_absolute() {
+            path.strip_prefix(&self.root)
+                .or_else(|_| path.strip_prefix(&self.raw_root))
+        } else {
+            Ok(path.as_path())
+        };
+        let rel = match rel {
+            Ok(p) => p,
+            Err(_) => return Ok(user_error("[blocked by --root: path escapes allowed root]")),
+        };
+        let dir = match open_dir_at(&self.root_fd, rel) {
+            Ok(d) => d,
+            Err(e) => return Ok(user_error(e.to_string())),
+        };
+        let budget = a
+            .max_output_bytes
+            .unwrap_or(output::DEFAULT_BATCH_MAX_OUTPUT_BYTES)
+            .min(output::configured_max_output_bytes(
+                output::DEFAULT_BATCH_MAX_OUTPUT_BYTES,
+            ));
+        let batch = batch::run_all(
+            &a.cmds,
+            dir.as_raw_fd(),
+            Duration::from_millis(a.timeout_ms.unwrap_or(30_000)),
+        )
+        .await;
+        let jobs: Vec<_> = a
+            .cmds
+            .iter()
+            .map(|cmd| BatchJob {
+                id: None,
+                cmd: cmd.clone(),
+                cwd: None,
+                timeout_ms: None,
+                after: vec![],
+                after_any: vec![],
+            })
+            .collect();
+        let text = output::cap_mcp_output(
+            output::format_budgeted_batch_measured(&batch, &jobs, budget, false).text,
+            budget,
+        );
+        Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
     }
 
     #[tool(description = "Digest a local text file")]

@@ -1,3 +1,5 @@
+mod batch;
+
 mod compat;
 mod digest;
 mod output;
