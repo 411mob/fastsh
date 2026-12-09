@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() { echo "usage: bench/run.sh --tool claude|codex --task A|B|C --trial N [--label baseline|lite|smoke] [--base <commit>] [--dry-run] [--keep]" >&2; exit 2; }
+TOOL= TASK= TRIAL= LABEL=smoke BASE=0a86c95dd3e59c4781b5206eeb4077822f6051f4 DRY=0 KEEP=0
+while (($#)); do
+  case "$1" in
+    --tool) (($# >= 2)) || usage; TOOL=$2; shift 2;;
+    --task) (($# >= 2)) || usage; TASK=$2; shift 2;;
+    --trial) (($# >= 2)) || usage; TRIAL=$2; shift 2;;
+    --label) (($# >= 2)) || usage; LABEL=$2; shift 2;;
+    --base) (($# >= 2)) || usage; BASE=$2; shift 2;;
+    --dry-run) DRY=1; shift;;
+    --keep) KEEP=1; shift;;
+    *) usage;;
+  esac
+done
+[[ $TOOL == claude || $TOOL == codex ]] || usage
+[[ $TASK == A || $TASK == B || $TASK == C ]] || usage
+[[ $TRIAL =~ ^[0-9]+$ ]] || usage
+[[ $LABEL == baseline || $LABEL == lite || $LABEL == smoke ]] || usage
+ROOT=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
+RUNNER_COMMIT=$(git -C "$ROOT" rev-parse HEAD)
+TMPROOT=$(mktemp -d "${TMPDIR:-/tmp}/fastsh-bench.XXXXXX")
+WS="$TMPROOT/ws"
+cleanup() { if ((KEEP)); then echo "kept workspace: $WS" >&2; else rm -rf "$TMPROOT"; fi; }
+trap cleanup EXIT
+git clone --quiet --no-hardlinks "$ROOT" "$WS"
+git -C "$WS" checkout --quiet --detach "$BASE"
+git -C "$WS" remote remove origin
+rm -rf "$WS/bench" "$WS/CLAUDE.md" "$WS/AGENTS.md" "$WS/.orchestra"
+mkdir -p "$WS/bench_task"
+cp -R "$ROOT/bench/fixtures/task_$(printf '%s' "$TASK" | tr '[:upper:]' '[:lower:]')/input/." "$WS/bench_task/"
+find "$WS/bench_task" -name .keep -delete
+if [[ $TASK == B ]]; then
+  python3 -I "$ROOT/bench/fixtures/task_b/gen_log.py" --out "$WS/bench_task/test.log"
+  EXPECTED=$(python3 -I -c 'import json,sys;print(json.load(open(sys.argv[1]))["sha256"])' "$ROOT/bench/fixtures/task_b/grading/answers.json")
+  ACTUAL=$(shasum -a 256 "$WS/bench_task/test.log" | awk '{print $1}')
+  [[ $ACTUAL == "$EXPECTED" ]] || { echo "fixture sha256 mismatch: $ACTUAL" >&2; exit 3; }
+fi
+git -C "$WS" add -A
+GIT_AUTHOR_DATE=2026-01-01T00:00:00Z GIT_COMMITTER_DATE=2026-01-01T00:00:00Z git -C "$WS" -c user.name=bench -c user.email=bench@localhost commit --quiet -m "benchmark setup"
+PROMPT=$(<"$ROOT/bench/prompts/$TASK.txt")
+ARGS=()
+if [[ $TOOL == claude ]]; then
+  MODEL=${BENCH_CLAUDE_MODEL:-claude-opus-5-5}
+  ARGS=(claude -p "$PROMPT" --output-format json --model "$MODEL" --permission-mode bypassPermissions --no-session-persistence)
+  [[ -z ${BENCH_CLAUDE_EXTRA_ARGS:-} ]] || read -r -a EXTRA <<<"$BENCH_CLAUDE_EXTRA_ARGS"
+else
+  MODEL=${BENCH_CODEX_MODEL:-gpt-6.2-sol}
+  ARGS=(codex exec --json --ephemeral --skip-git-repo-check -m "$MODEL" -c "model_reasoning_effort=${BENCH_CODEX_EFFORT:-medium}" --dangerously-bypass-approvals-and-sandbox -C "$WS")
+  [[ -z ${BENCH_CODEX_EXTRA_ARGS:-} ]] || read -r -a EXTRA <<<"$BENCH_CODEX_EXTRA_ARGS"
+fi
+if [[ $LABEL == lite ]]; then
+  if [[ $TOOL == claude ]]; then
+    [[ -f "$ROOT/bench/mcp/claude.json" ]] || exit 4
+    ARGS+=(--mcp-config "$ROOT/bench/mcp/claude.json")
+  else
+    [[ -f "$ROOT/bench/mcp/codex.args" ]] || exit 4
+    while IFS= read -r arg; do [[ -z $arg ]] || ARGS+=("$arg"); done <"$ROOT/bench/mcp/codex.args"
+  fi
+fi
+if [[ $TOOL == codex ]]; then ARGS+=("$PROMPT"); fi
+if [[ -n ${EXTRA+x} ]]; then ARGS+=("${EXTRA[@]}"); fi
+CMD=();
+if [[ $TOOL == claude ]]; then CMD=("${ARGS[@]}"); fi
+if [[ $TOOL == codex ]]; then CMD=("${ARGS[@]}"); fi
+if ((DRY)); then
+  COMMAND_TEXT=$(printf '%q ' env -i "HOME=$HOME" "USER=${USER:-}" "LOGNAME=${LOGNAME:-}" "PATH=$PATH" "SHELL=${SHELL:-}" "TERM=${TERM:-xterm-256color}" "LANG=${LANG:-en_US.UTF-8}" "TMPDIR=${TMPDIR:-/tmp}" "${CMD[@]}")
+  COMMAND_TEXT=${COMMAND_TEXT//\$PROMPT/<prompt:$TASK>}
+else
+  COMMAND_TEXT=
+fi
+OUTDIR="$ROOT/bench/results/$LABEL"
+mkdir -p "$OUTDIR/raw"
+RAW="$OUTDIR/raw/$TOOL-$TASK-$TRIAL.jsonl"
+ERR="$OUTDIR/raw/$TOOL-$TASK-$TRIAL.stderr"
+STARTED=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+WALL_START=$(python3 -c 'import time;print(time.time())')
+MONO_START=$(python3 -c 'import time;print(time.monotonic())')
+EXIT=0 TIMED=0
+if ((DRY)); then
+  printf '%s\n' '{"dry_run":true}' >"$RAW"
+  : >"$ERR"
+else
+  WRAP=(perl -e 'alarm shift; exec @ARGV' 1800)
+  command -v caffeinate >/dev/null 2>&1 && WRAP=(caffeinate -i "${WRAP[@]}")
+  (cd "$WS" && env -i "HOME=$HOME" "USER=${USER:-}" "LOGNAME=${LOGNAME:-}" "PATH=$PATH" "SHELL=${SHELL:-}" "TERM=${TERM:-xterm-256color}" "LANG=${LANG:-en_US.UTF-8}" "TMPDIR=${TMPDIR:-/tmp}" "${WRAP[@]}" "${CMD[@]}") >"$RAW" 2>"$ERR" || EXIT=$?
+  [[ $EXIT != 142 && $EXIT != 13 ]] || TIMED=1
+fi
+ENDED=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+WALL_END=$(python3 -c 'import time;print(time.time())')
+MONO_END=$(python3 -c 'import time;print(time.monotonic())')
+ELAPSED=$(python3 -c 'import sys;print(f"{float(sys.argv[2])-float(sys.argv[1]):.1f}")' "$MONO_START" "$MONO_END")
+CLI_VERSION=null
+if ! ((DRY)); then CLI_VERSION=$("$TOOL" --version 2>/dev/null | head -n 1 || true); fi
+GRADE=$("$ROOT/bench/grade.sh" "$TASK" "$WS")
+python3 -I "$ROOT/bench/summarize.py" parse --raw "$RAW" --out "$OUTDIR/$TOOL-$TASK-$TRIAL.json" --grade "$GRADE" --tool "$TOOL" --task "$TASK" --trial "$TRIAL" --label "$LABEL" --base "$BASE" --runner "$RUNNER_COMMIT" --model "$MODEL" --version "$CLI_VERSION" --started "$STARTED" --ended "$ENDED" --elapsed "$ELAPSED" --exit-code "$EXIT" --timed-out "$TIMED" --dry-run "$DRY" --command "${COMMAND_TEXT:-}" --wall-start "$WALL_START" --wall-end "$WALL_END"
