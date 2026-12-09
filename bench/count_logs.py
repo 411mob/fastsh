@@ -27,6 +27,7 @@ WEB_CATEGORIES = (
     "shell fastsh fetch",
     "shell other web",
 )
+WEB_GROUPS = ("Web 関連呼び出し合計", "ページ取得", "検索", "区別不能")
 POLL_TOOLS = {
     "bashoutput", "taskoutput", "writestdin", "monitor",
 }
@@ -269,7 +270,9 @@ def normalize_record(source: str, record: Any, index: int) -> tuple[list[dict[st
                 if "tools.web__run(" in code:
                     calls.append(make_call("codex_web", {"code": code}, node.get("call_id", node.get("id")), node.get("output")))
                 if "tools.exec_command(" in code:
-                    calls.append(make_call("exec_command", {"command": code}, node.get("call_id", node.get("id")), node.get("output")))
+                    for command_index, args in enumerate(extract_codex_exec_commands(code)):
+                        args["command_index"] = command_index
+                        calls.append(make_call("exec_command", args, node.get("call_id", node.get("id")), node.get("output")))
                 if "tools.write_stdin(" in code:
                     calls.append(make_call("write_stdin", {"code": code}, node.get("call_id", node.get("id"))))
             recognized = True
@@ -338,6 +341,76 @@ def get_command(args: Any) -> str:
     return ""
 
 
+def extract_codex_exec_commands(code: str) -> list[dict[str, Any]]:
+    """Extract shell commands from JavaScript-like Codex exec input."""
+    commands: list[dict[str, Any]] = []
+    decoder = json.JSONDecoder()
+    marker = "tools.exec_command("
+    position = 0
+    while (call_start := code.find(marker, position)) >= 0:
+        position = call_start + len(marker)
+        while position < len(code) and code[position].isspace():
+            position += 1
+        if position >= len(code) or code[position] != "{":
+            continue
+        object_start = position
+        depth = 0
+        quote: str | None = None
+        escaped = False
+        while position < len(code):
+            char = code[position]
+            if quote:
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == quote:
+                    quote = None
+            elif char in {"'", '"', "`"}:
+                quote = char
+            elif char == "{":
+                depth += 1
+            elif char == "}":
+                depth -= 1
+                if depth == 0:
+                    position += 1
+                    break
+            position += 1
+        object_text = code[object_start:position]
+        args: dict[str, Any] = {}
+        for key in ("cmd", "yield_time_ms", "session_id", "max_output_tokens"):
+            key_re = re.compile(rf"(?:\"{key}\"|'(?:{key})'|\b{key})\s*:")
+            key_match = key_re.search(object_text)
+            if not key_match:
+                continue
+            value_start = key_match.end()
+            while value_start < len(object_text) and object_text[value_start].isspace():
+                value_start += 1
+            try:
+                value, _ = decoder.raw_decode(object_text, value_start)
+            except (ValueError, TypeError):
+                continue
+            args[key] = value
+        value = args.get("cmd")
+        if isinstance(value, str):
+            command = value
+        elif isinstance(value, list):
+            command = " ".join(str(part) for part in value)
+        else:
+            args["command"] = code
+            commands.append(args)
+            continue
+        try:
+            tokens = shlex.split(command, posix=True)
+        except ValueError:
+            tokens = []
+        if len(tokens) >= 3 and os.path.basename(tokens[0]) in {"bash", "zsh"} and tokens[1] == "-lc":
+            command = tokens[2]
+        args["command"] = command
+        commands.append(args)
+    return commands
+
+
 def web_category(source: str, name: str, args: Any) -> str | None:
     tool = norm_name(name)
     if source == "Codex" and tool == "codex_web":
@@ -362,6 +435,34 @@ def web_category(source: str, name: str, args: Any) -> str | None:
         if re.search(r"(?:^|[;&|\s])(?:fastsh\s+websearch|websearch)(?:\s|$)", command):
             return "shell other web"
     return None
+
+
+def web_group(source: str, name: str, args: Any) -> str | None:
+    category = web_category(source, name, args)
+    if category is None:
+        return None
+    tool = norm_name(name)
+    if category in {"WebFetch", "shell curl", "shell wget", "shell fastsh fetch"}:
+        return "ページ取得"
+    if category == "WebSearch":
+        return "検索"
+    if source == "Codex":
+        code = str(args.get("code", "")) if isinstance(args, dict) else ""
+        command = get_command(args).lower()
+        if category.startswith("shell "):
+            return "検索" if "websearch" in command else "ページ取得"
+        has_search_tool = "search_query" in code.lower() or "web_search" in code.lower()
+        has_query_field = re.search(r"(?:query|search_query)\s*[:=]", code, re.I) is not None
+        if has_search_tool and has_query_field:
+            return "検索"
+        if re.search(r"(?:open|find_in_page|open_page|click)\s*\(", code, re.I):
+            return "ページ取得"
+        if tool in {"open", "find", "find_in_page", "open_page", "click", "browse"}:
+            return "ページ取得"
+        if tool in {"search_query", "websearch", "web_search"}:
+            return "検索"
+        return "区別不能"
+    return "ページ取得"
 
 
 def shell_read_only(command: str) -> bool:
@@ -485,12 +586,18 @@ def new_source_data() -> dict[str, Any]:
         "in_period_records": 0,
         "reasons": Counter(),
         "web": {category: {"calls": 0, "sizes": []} for category in WEB_CATEGORIES},
+        "web_groups": {category: {"calls": 0, "sizes": []} for category in WEB_GROUPS},
         "large_saved": 0,
         "reread_saved": 0,
         "mergeable_turns": 0,
         "background_started": 0,
         "background_polled": 0,
         "background_stopped": 0,
+        "codex_poll_empty_write_stdin": 0,
+        "codex_poll_input_write_stdin": 0,
+        "codex_poll_wait": 0,
+        "codex_poll_linked_session": 0,
+        "codex_poll_session_link_reason": None,
         "antigravity_shapes": Counter(),
     }
 
@@ -567,6 +674,7 @@ def process_file(source: str, path: Path, start: datetime, end: datetime, data: 
         data["reasons"]["no_records_in_period"] += 1
 
     calls_seen: set[tuple[str, str]] = set()
+    background_sessions: set[str] = set()
     save_artifacts: set[str] = set()
     for message in messages:
         for call_index, call in enumerate(message.get("calls", [])):
@@ -590,6 +698,13 @@ def process_file(source: str, path: Path, start: datetime, end: datetime, data: 
                 size = output_bytes(result)
                 if size is not None:
                     metric["sizes"].append(size)
+                group = web_group(source, name, call.get("args"))
+                for group_name in ("Web 関連呼び出し合計", group):
+                    if group_name:
+                        grouped = data["web_groups"][group_name]
+                        grouped["calls"] += 1
+                        if size is not None:
+                            grouped["sizes"].append(size)
 
             tool = norm_name(name)
             args = call.get("args", {})
@@ -603,12 +718,31 @@ def process_file(source: str, path: Path, start: datetime, end: datetime, data: 
                     continuing = bool(re.search(r"session(?:_id)?|still running|running in background", value_text(result), re.I))
                     if "yield_time_ms" in code and continuing:
                         data["background_started"] += 1
+                        session_match = re.search(r"session(?:_id)?[=: ]+([A-Za-z0-9_-]+)", value_text(result), re.I)
+                        if session_match:
+                            background_sessions.add(session_match.group(1))
                 elif source == "Antigravity (Orca)" and isinstance(args, dict):
                     wait_ms = args.get("WaitMsBeforeAsync")
                     if isinstance(wait_ms, (int, float)) and wait_ms > 0:
                         data["background_started"] += 1
             if tool in POLL_TOOLS or tool.replace("_", "") in POLL_TOOLS:
                 data["background_polled"] += 1
+            if source == "Codex" and tool == "write_stdin":
+                args = call.get("args", {})
+                chars = args.get("chars") if isinstance(args, dict) else None
+                if chars is None or chars == "":
+                    data["codex_poll_empty_write_stdin"] += 1
+                else:
+                    data["codex_poll_input_write_stdin"] += 1
+                session_id = args.get("session_id") if isinstance(args, dict) else None
+                if isinstance(session_id, (str, int)) and str(session_id) in background_sessions:
+                    data["codex_poll_linked_session"] += 1
+            if source == "Codex" and tool == "wait":
+                data["codex_poll_wait"] += 1
+                args = call.get("args", {})
+                session_id = args.get("session_id") if isinstance(args, dict) else None
+                if isinstance(session_id, (str, int)) and str(session_id) in background_sessions:
+                    data["codex_poll_linked_session"] += 1
             if source == "Codex" and tool == "wait":
                 data["background_polled"] += 1
             if tool.replace("_", "") in STOP_TOOLS:
@@ -622,18 +756,27 @@ def process_file(source: str, path: Path, start: datetime, end: datetime, data: 
     if source == "Antigravity (Orca)" and sum(metric["calls"] for metric in data["web"].values()) == web_calls_before:
         data["reasons"]["no_matching_web_calls"] += 1
 
-    # A later read must refer to a saved artifact in the same transcript file.
-    artifacts = set(save_artifacts)
+    # Track saved artifacts as their results are observed in transcript order.
+    artifacts: set[str] = set()
     for message in messages:
-        if not message.get("in_period") or message.get("role") != "assistant":
-            continue
         for call in message.get("calls", []):
+            if not message.get("in_period") or message.get("role") != "assistant":
+                continue
             if not is_read_call(call):
                 continue
             paths = call_paths(call)
             if any(path in artifacts or any(path.endswith(saved) or saved.endswith(path) for saved in artifacts if len(saved) > 3)
                    for path in paths):
                 data["reread_saved"] += 1
+        if message.get("in_period") and message.get("role") == "assistant":
+            for index, call in enumerate(message.get("calls", [])):
+                call_id = call.get("id") or f"{file_slot}:{message['record_line']}:{index}"
+                result = call.get("result")
+                if result is None:
+                    result = output_by_id.get(str(call_id))
+                result_text = value_text(result)
+                if result_text and SAVE_RE.search(result_text):
+                    artifacts.update(extract_paths(result_text))
 
     # Count at most once per user turn, and only across separate assistant messages.
     turn_has_pair = False
@@ -715,18 +858,28 @@ def build_report(days: int, reference: datetime, run_at: datetime, files: dict[s
             category: {"calls": metric["calls"], "result_size_bytes": stats(metric["sizes"])}
             for category, metric in sorted(data["web"].items())
         }
+        web_groups = {category: {"calls": metric["calls"], "result_size_bytes": stats(metric["sizes"])}
+                      for category, metric in data["web_groups"].items()}
         item = {
             "sessions": data["sessions"],
             "files": data["files"],
             "records": data["records"],
             "records_in_period": data["in_period_records"],
             "web": web,
+            "web_groups": web_groups,
             "large_output_saved": data["large_saved"],
             "saved_output_reread_same_session": data["reread_saved"],
             "mergeable_read_turns": data["mergeable_turns"],
             "background_started": data["background_started"],
             "background_output_polls": data["background_polled"],
             "background_forced_stops": data["background_stopped"],
+            "codex_background_session_calls": {
+                "empty_write_stdin": data["codex_poll_empty_write_stdin"],
+                "input_write_stdin": data["codex_poll_input_write_stdin"],
+                "wait": data["codex_poll_wait"],
+                "linked_to_prior_background_session": data["codex_poll_linked_session"] if data["codex_poll_linked_session"] else None,
+                "linkage_note": "No session_id matched a prior background start in this file." if not data["codex_poll_linked_session"] else None,
+            },
             "reasons": dict(sorted(data["reasons"].items())),
         }
         if source == "Antigravity (Orca)":
@@ -764,6 +917,10 @@ def markdown_report(summary: dict[str, Any]) -> str:
     lines.extend(["", "## Web retrievals", "", "Calls count tool invocations. Result byte sizes use logged result text encoded as UTF-8; rows with no recorded result have no size sample.", ""])
     for source, data in summary["sources"].items():
         lines.extend([f"### {source}", "", "| Retrieval type | Calls | Size samples | Median bytes | Mean bytes | Maximum bytes |", "| --- | ---: | ---: | ---: | ---: | ---: |"])
+        for category, metric in data["web_groups"].items():
+            size = metric["result_size_bytes"]
+            vals = ["—" if size[k] is None else str(size[k]) for k in ("median", "mean", "max")]
+            lines.append(f"| {category} | {metric['calls']} | {size['sample_count']} | {vals[0]} | {vals[1]} | {vals[2]} |")
         for category, metric in data["web"].items():
             size = metric["result_size_bytes"]
             median = "—" if size["median"] is None else str(size["median"])
@@ -783,6 +940,15 @@ def markdown_report(summary: dict[str, Any]) -> str:
             f"{data['mergeable_read_turns']} | {data['background_started']} | "
             f"{data['background_output_polls']} | {data['background_forced_stops']} |"
         )
+    codex_polls = summary["sources"]["Codex"]["codex_background_session_calls"]
+    lines.extend([
+        "",
+        "Codex: 背景セッションへの write_stdin / wait 呼び出しの内訳",
+        "",
+        "| 空入力の write_stdin | 文字を送った write_stdin | wait | 背景開始セッションに紐付いた呼び出し |",
+        "| ---: | ---: | ---: | ---: |",
+        f"| {codex_polls['empty_write_stdin']} | {codex_polls['input_write_stdin']} | {codex_polls['wait']} | {codex_polls['linked_to_prior_background_session']} |",
+    ])
     agy = summary["sources"]["Antigravity (Orca)"]
     lines.extend(["", "## Source read reasons", "", "| Source | Reason categories and counts |", "| --- | --- |"])
     for source, data in summary["sources"].items():
