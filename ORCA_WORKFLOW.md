@@ -28,7 +28,7 @@ neon  …… Antigravity（Neon）            最上位の司令役：計画、�
    - `agy`（Antigravity CLI）：`curl -fsSL https://antigravity.google/cli/install.sh | bash` でインストールし、一度 `agy` を起動してログインする
    - `claude`（Claude Code）と `codex`：どちらもログイン済みにする
    - Orca の **Settings → Agents** で **Refresh** を押し、3つとも「installed」になっていることを確認する
-2. **モデル名を確認する**：`agy models` で Neon が選べるか確かめる。Claude Code と Codex でも、使うモデル名（`claude-opus-5-5`、`gpt-6-luna`、`gpt-6.2-sol`）を確かめる。違っていたら、以下の名前を読み替える。
+2. **モデル名（2026-12-09 に確認済み）**：neon は `gemini-pro-orchestrator-neon`（Orchestrator (Neon)）、opus は `claude-opus-5-5`、luna は `gpt-6-luna`、sol は `gpt-6.2-sol`。
 3. **Rust を入れる**（未導入の場合）：https://rustup.rs の手順でインストールする
 4. **リポジトリを用意する**：GitHub で fastsh を fork して clone し、直下に次の3つを置いてコミットする
    - `LITE_SPEC.md`
