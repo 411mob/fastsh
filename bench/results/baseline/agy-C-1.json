@@ -1,0 +1,73 @@
+{
+  "label": "baseline",
+  "tool": "agy",
+  "task": "C",
+  "trial": 1,
+  "base_commit": "0a86c95dd3e59c4781b5206eeb4077822f6051f4",
+  "runner_commit": "84d87c8fa439a6a340ede61bbe82ad4e7ea9b52a",
+  "cli_version": "1.5.27",
+  "model_requested": "gemini-4-neon-medium",
+  "model_reported": "gemini-4-neon-medium",
+  "permission_mode": "accept-edits+sandbox",
+  "permission_denials": 0,
+  "started_at": "2026-12-09T19:09:51Z",
+  "ended_at": "2026-12-09T19:10:20Z",
+  "elapsed_s": 29.7,
+  "exit_code": 0,
+  "timed_out": false,
+  "turns": 3,
+  "tool_calls": 5,
+  "tokens": {
+    "input": 7987,
+    "output": 1059,
+    "cache_read": 30460,
+    "cache_write": null,
+    "input_total": 38447,
+    "thinking": 579
+  },
+  "grade": {
+    "task": "C",
+    "pass": true,
+    "score": 5,
+    "max": 5,
+    "items": [
+      {
+        "id": "q1",
+        "ok": true
+      },
+      {
+        "id": "q2",
+        "ok": true
+      },
+      {
+        "id": "q3",
+        "ok": true
+      },
+      {
+        "id": "q4",
+        "ok": true
+      },
+      {
+        "id": "q5",
+        "ok": true
+      }
+    ],
+    "error": null
+  },
+  "pass": true,
+  "completed": true,
+  "terminal_ok": true,
+  "os": "26.6.2 arm64",
+  "parse_warnings": [],
+  "tool_breakdown": {
+    "search_web": 4,
+    "write_file": 1
+  },
+  "web_targets": null,
+  "mcp_breakdown": null,
+  "c_pages_opened": {
+    "count": 0,
+    "urls": []
+  },
+  "workspace_mode": "archive-single-commit"
+}
