@@ -232,6 +232,76 @@ mod tests {
         assert!(super::parse_lines("0-2").is_err());
     }
 
+    use std::{
+        os::fd::OwnedFd,
+        path::PathBuf,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    fn temp_root() -> PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "fastsh_fd_{}_{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+    fn read_at(fd: &OwnedFd, path: &str) -> Result<Vec<u8>, String> {
+        super::open_digest_file(fd, std::path::Path::new(path))
+            .map_err(|e| e.to_string())
+            .and_then(super::read_digest_file)
+    }
+    #[test]
+    fn digest_root_fd_survives_root_rename() {
+        let base = temp_root();
+        let root = base.join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("doc.md"), b"original").unwrap();
+        let fd = super::open_root_dir(&root).unwrap();
+        std::fs::rename(&root, base.join("root_old")).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("doc.md"), b"replacement").unwrap();
+        assert_eq!(read_at(&fd, "doc.md").unwrap(), b"original");
+        let _ = std::fs::remove_dir_all(base);
+    }
+    #[test]
+    fn digest_fifo_open_does_not_block() {
+        let root = temp_root();
+        let fd = std::sync::Arc::new(super::open_root_dir(&root).unwrap());
+        let fifo = std::ffi::CString::new(root.join("f").as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = read_at(&fd, "f");
+            let _ = tx.send(result);
+        });
+        assert!(rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+    #[test]
+    fn digest_parent_walk_only_through_directories() {
+        let root = temp_root();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        std::fs::write(root.join("regular"), b"file").unwrap();
+        std::fs::write(root.join("doc.md"), b"doc").unwrap();
+        std::os::unix::fs::symlink("sub", root.join("link")).unwrap();
+        let fd = super::open_root_dir(&root).unwrap();
+        assert_eq!(read_at(&fd, "sub/../doc.md").unwrap(), b"doc");
+        for path in [
+            "regular/../doc.md",
+            "link/../doc.md",
+            "missing/../doc.md",
+            "../outside",
+        ] {
+            assert!(read_at(&fd, path).is_err(), "{path}");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn digest_rejects_file_over_8_mib() {
         let path = std::env::temp_dir().join(format!("fastsh_digest_{}.bin", std::process::id()));

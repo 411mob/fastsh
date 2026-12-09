@@ -190,13 +190,31 @@ pub fn check_path_within_root(
             .join(candidate)
     };
     if access == PathAccess::Read {
-        if abs
-            .components()
-            .any(|component| component == Component::ParentDir)
-        {
-            return Err(blocked_root_err());
+        let mut cur = PathBuf::new();
+        let mut previous_normal = false;
+        for component in abs.components() {
+            match component {
+                Component::RootDir => {
+                    cur.push(component.as_os_str());
+                    previous_normal = false;
+                }
+                Component::CurDir => previous_normal = false,
+                Component::Normal(segment) => {
+                    cur.push(segment);
+                    previous_normal = true;
+                }
+                Component::ParentDir => {
+                    let meta = fs::symlink_metadata(&cur).map_err(|_| blocked_root_err())?;
+                    if !previous_normal || !meta.is_dir() || meta.file_type().is_symlink() {
+                        return Err(blocked_root_err());
+                    }
+                    cur.pop();
+                    previous_normal = false;
+                }
+                Component::Prefix(_) => return Err(blocked_root_err()),
+            }
         }
-        let canonical = fs::canonicalize(&abs).map_err(|_| blocked_root_err())?;
+        let canonical = fs::canonicalize(&cur).map_err(|_| blocked_root_err())?;
         return if canonical.starts_with(&clean_root) {
             Ok(canonical)
         } else {
@@ -300,6 +318,31 @@ mod tests {
             PathAccess::Write
         )
         .is_err());
+        let _ = fs::remove_dir_all(b);
+    }
+
+    #[test]
+    fn read_allows_parent_only_after_real_directory() {
+        let b = temp();
+        let root = b.join("root");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("regular"), b"file").unwrap();
+        fs::write(root.join("doc.md"), b"doc").unwrap();
+        std::os::unix::fs::symlink("sub", root.join("link")).unwrap();
+        assert!(
+            check_path_within_root(&root, &root.join("sub/../doc.md"), PathAccess::Read).is_ok()
+        );
+        for path in [
+            "regular/../doc.md",
+            "link/../doc.md",
+            "missing/../doc.md",
+            "../outside",
+        ] {
+            assert!(
+                check_path_within_root(&root, &root.join(path), PathAccess::Read).is_err(),
+                "{path}"
+            );
+        }
         let _ = fs::remove_dir_all(b);
     }
 
