@@ -1,0 +1,99 @@
+{
+  "label": "lite",
+  "tool": "claude",
+  "task": "C",
+  "trial": 1,
+  "base_commit": "0a86c95dd3e59c4781b5206eeb4077822f6051f4",
+  "runner_commit": "8243ed7b8e7ab7de857479208854a6391e95b2ee",
+  "cli_version": "2.1.340 (Claude Code)",
+  "model_requested": "claude-opus-5-5",
+  "model_reported": "claude-opus-5-5",
+  "permission_mode": "acceptEdits+sandbox",
+  "permission_denials": 0,
+  "started_at": "2026-12-09T16:46:22Z",
+  "ended_at": "2026-12-09T16:46:34Z",
+  "elapsed_s": 12.5,
+  "exit_code": 0,
+  "timed_out": false,
+  "turns": 7,
+  "tool_calls": null,
+  "tokens": {
+    "input": 10,
+    "output": 1185,
+    "cache_read": 86243,
+    "cache_write": 17865,
+    "input_total": 104118
+  },
+  "grade": {
+    "task": "C",
+    "pass": true,
+    "score": 5,
+    "max": 5,
+    "items": [
+      {
+        "id": "q1",
+        "ok": true
+      },
+      {
+        "id": "q2",
+        "ok": true
+      },
+      {
+        "id": "q3",
+        "ok": true
+      },
+      {
+        "id": "q4",
+        "ok": true
+      },
+      {
+        "id": "q5",
+        "ok": true
+      }
+    ],
+    "error": null
+  },
+  "pass": true,
+  "completed": true,
+  "terminal_ok": true,
+  "os": "26.6.2 arm64",
+  "parse_warnings": [],
+  "tool_breakdown": {
+    "ToolSearch": 1,
+    "mcp__fastsh-lite__fetch": 4,
+    "Write": 1
+  },
+  "web_targets": {
+    "attempted": [
+      "https://doc.rust-lang.org/std/option/enum.Option.html",
+      "https://doc.rust-lang.org/std/vec/struct.Vec.html",
+      "https://doc.rust-lang.org/book/ch03-02-data-types.html",
+      "https://doc.rust-lang.org/reference/tokens.html"
+    ],
+    "opened": [
+      "https://doc.rust-lang.org/std/option/enum.Option.html",
+      "https://doc.rust-lang.org/std/vec/struct.Vec.html",
+      "https://doc.rust-lang.org/book/ch03-02-data-types.html",
+      "https://doc.rust-lang.org/reference/tokens.html"
+    ],
+    "seen_in_results": [],
+    "other_attempted": 0,
+    "other_opened": 0,
+    "other_seen": 0
+  },
+  "mcp_breakdown": {
+    "fetch": 4,
+    "digest": 0,
+    "run_batch": 0
+  },
+  "c_pages_opened": {
+    "count": 4,
+    "urls": [
+      "https://doc.rust-lang.org/std/option/enum.Option.html",
+      "https://doc.rust-lang.org/std/vec/struct.Vec.html",
+      "https://doc.rust-lang.org/book/ch03-02-data-types.html",
+      "https://doc.rust-lang.org/reference/tokens.html"
+    ]
+  },
+  "workspace_mode": "archive-single-commit"
+}

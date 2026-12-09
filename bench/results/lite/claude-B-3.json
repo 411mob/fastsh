@@ -1,0 +1,94 @@
+{
+  "label": "lite",
+  "tool": "claude",
+  "task": "B",
+  "trial": 3,
+  "base_commit": "0a86c95dd3e59c4781b5206eeb4077822f6051f4",
+  "runner_commit": "8243ed7b8e7ab7de857479208854a6391e95b2ee",
+  "cli_version": "2.1.340 (Claude Code)",
+  "model_requested": "claude-opus-5-5",
+  "model_reported": "claude-opus-5-5",
+  "permission_mode": "acceptEdits+sandbox",
+  "permission_denials": 7,
+  "started_at": "2026-12-09T16:49:58Z",
+  "ended_at": "2026-12-09T16:50:49Z",
+  "elapsed_s": 50.7,
+  "exit_code": 0,
+  "timed_out": false,
+  "turns": 15,
+  "tool_calls": null,
+  "tokens": {
+    "input": 28,
+    "output": 5889,
+    "cache_read": 347465,
+    "cache_write": 22479,
+    "input_total": 369972
+  },
+  "grade": {
+    "task": "B",
+    "pass": true,
+    "score": 10,
+    "max": 10,
+    "items": [
+      {
+        "id": "functions.fence_marker",
+        "ok": true
+      },
+      {
+        "id": "functions.truncate_utf8_fence_safe",
+        "ok": true
+      },
+      {
+        "id": "functions.classify_doc",
+        "ok": true
+      },
+      {
+        "id": "functions.check_path_within_root",
+        "ok": true
+      },
+      {
+        "id": "functions.fit_utf8_fence_safe",
+        "ok": true
+      },
+      {
+        "id": "log.fail_count",
+        "ok": true
+      },
+      {
+        "id": "log.top_error_code",
+        "ok": true
+      },
+      {
+        "id": "log.pass_total_ms",
+        "ok": true
+      },
+      {
+        "id": "log.slowest3",
+        "ok": true
+      },
+      {
+        "id": "log.flaky_count",
+        "ok": true
+      }
+    ],
+    "error": null
+  },
+  "pass": true,
+  "completed": true,
+  "terminal_ok": true,
+  "os": "26.6.2 arm64",
+  "parse_warnings": [],
+  "tool_breakdown": {
+    "Bash": 8,
+    "Write": 3,
+    "ToolSearch": 1,
+    "mcp__fastsh-lite__run_batch": 2
+  },
+  "web_targets": null,
+  "mcp_breakdown": {
+    "fetch": 0,
+    "digest": 0,
+    "run_batch": 2
+  },
+  "workspace_mode": "archive-single-commit"
+}

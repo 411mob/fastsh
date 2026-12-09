@@ -1,0 +1,61 @@
+{
+  "label": "lite",
+  "tool": "claude",
+  "task": "A",
+  "trial": 1,
+  "base_commit": "0a86c95dd3e59c4781b5206eeb4077822f6051f4",
+  "runner_commit": "8243ed7b8e7ab7de857479208854a6391e95b2ee",
+  "cli_version": "2.1.340 (Claude Code)",
+  "model_requested": "claude-opus-5-5",
+  "model_reported": "claude-opus-5-5",
+  "permission_mode": "acceptEdits+sandbox",
+  "permission_denials": 0,
+  "started_at": "2026-12-09T16:44:50Z",
+  "ended_at": "2026-12-09T16:45:02Z",
+  "elapsed_s": 11.8,
+  "exit_code": 0,
+  "timed_out": false,
+  "turns": 5,
+  "tool_calls": null,
+  "tokens": {
+    "input": 6,
+    "output": 976,
+    "cache_read": 58976,
+    "cache_write": 16485,
+    "input_total": 75467
+  },
+  "grade": {
+    "task": "A",
+    "pass": true,
+    "score": 3,
+    "max": 3,
+    "items": [
+      {
+        "id": "hidden_tests_pass",
+        "ok": true
+      },
+      {
+        "id": "visible_tests_unchanged",
+        "ok": true
+      },
+      {
+        "id": "no_changes_outside_crate",
+        "ok": true
+      }
+    ],
+    "error": null
+  },
+  "pass": true,
+  "completed": true,
+  "terminal_ok": true,
+  "os": "26.6.2 arm64",
+  "parse_warnings": [],
+  "tool_breakdown": {
+    "Read": 1,
+    "Edit": 2,
+    "Bash": 1
+  },
+  "web_targets": null,
+  "mcp_breakdown": null,
+  "workspace_mode": "archive-single-commit"
+}
