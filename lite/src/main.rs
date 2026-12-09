@@ -46,8 +46,13 @@ async fn main() -> anyhow::Result<()> {
         }
     }
     let cwd = env::current_dir()?;
+    let env_root = env::var_os("FASTSH_ROOT").filter(|value| !value.is_empty());
+    if env::var_os("FASTSH_ROOT").is_some() && env_root.is_none() {
+        eprintln!("--root requires a non-empty value");
+        std::process::exit(2);
+    }
     let raw_root = root
-        .or_else(|| env::var_os("FASTSH_ROOT").map(PathBuf::from))
+        .or_else(|| env_root.map(PathBuf::from))
         .unwrap_or_else(|| cwd.clone());
     let raw_root = if raw_root.is_absolute() {
         raw_root
