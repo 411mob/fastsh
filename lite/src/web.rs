@@ -804,7 +804,11 @@ fn validate_out_target_pre_request(dst: &Path, root: Option<&Path>) -> Result<()
         ));
     }
     if let Some(r) = root {
-        let checked = crate::compat::shell::check_path_within_root(r, dst)?;
+        let checked = crate::compat::shell::check_path_within_root(
+            r,
+            dst,
+            crate::compat::shell::PathAccess::Write,
+        )?;
         if checked.file_name().is_none()
             || checked.is_dir()
             || fs::symlink_metadata(&checked).is_ok_and(|m| m.is_dir())

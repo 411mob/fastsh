@@ -169,8 +169,18 @@ pub fn canonicalize_clean(path: &Path) -> io::Result<PathBuf> {
     fs::canonicalize(path)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PathAccess {
+    Read,
+    Write,
+}
+
 /// Ensures `candidate` (existing or not yet created) stays inside canonical `root`.
-pub fn check_path_within_root(root: &Path, candidate: &Path) -> Result<PathBuf, String> {
+pub fn check_path_within_root(
+    root: &Path,
+    candidate: &Path,
+    access: PathAccess,
+) -> Result<PathBuf, String> {
     let clean_root = canonicalize_clean(root).map_err(|_| blocked_root_err())?;
     let abs = if candidate.is_absolute() {
         candidate.to_path_buf()
@@ -179,6 +189,20 @@ pub fn check_path_within_root(root: &Path, candidate: &Path) -> Result<PathBuf, 
             .map_err(|_| blocked_root_err())?
             .join(candidate)
     };
+    if access == PathAccess::Read {
+        if abs
+            .components()
+            .any(|component| component == Component::ParentDir)
+        {
+            return Err(blocked_root_err());
+        }
+        let canonical = fs::canonicalize(&abs).map_err(|_| blocked_root_err())?;
+        return if canonical.starts_with(&clean_root) {
+            Ok(canonical)
+        } else {
+            Err(blocked_root_err())
+        };
+    }
     let mut cur = PathBuf::new();
     for (idx, comp) in abs.components().enumerate() {
         let is_last = idx + 1 == abs.components().count();
@@ -235,7 +259,9 @@ mod tests {
         let b = temp();
         let root = b.join("root");
         fs::create_dir(&root).unwrap();
-        assert!(check_path_within_root(&root, &root.join("../outside")).is_err());
+        assert!(
+            check_path_within_root(&root, &root.join("../outside"), PathAccess::Write).is_err()
+        );
         let _ = fs::remove_dir_all(b);
     }
     #[test]
@@ -246,7 +272,7 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         fs::create_dir_all(&outside).unwrap();
         std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
-        assert!(check_path_within_root(&root, &root.join("link/file")).is_err());
+        assert!(check_path_within_root(&root, &root.join("link/file"), PathAccess::Write).is_err());
         let _ = fs::remove_dir_all(b);
     }
     #[test]
@@ -257,7 +283,7 @@ mod tests {
         let f = root.join("file");
         fs::write(&f, b"x").unwrap();
         assert_eq!(
-            check_path_within_root(&root, &f).unwrap(),
+            check_path_within_root(&root, &f, PathAccess::Write).unwrap(),
             f.canonicalize().unwrap()
         );
         let _ = fs::remove_dir_all(b);
@@ -268,7 +294,34 @@ mod tests {
         let root = b.join("root");
         fs::create_dir_all(root.join("intended")).unwrap();
         fs::write(root.join("regular"), b"file").unwrap();
-        assert!(check_path_within_root(&root, &root.join("regular/../intended/x")).is_err());
+        assert!(check_path_within_root(
+            &root,
+            &root.join("regular/../intended/x"),
+            PathAccess::Write
+        )
+        .is_err());
+        let _ = fs::remove_dir_all(b);
+    }
+
+    #[test]
+    fn read_rejects_unresolved_components_before_parent_traversal() {
+        let b = temp();
+        let root = b.join("root");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("doc.md"), b"doc").unwrap();
+        fs::write(root.join("regular"), b"file").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("regular", root.join("link")).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file("regular", root.join("link")).unwrap();
+        assert!(
+            check_path_within_root(&root, &root.join("link/../doc.md"), PathAccess::Read).is_err()
+        );
+        assert!(
+            check_path_within_root(&root, &root.join("missing/../doc.md"), PathAccess::Read)
+                .is_err()
+        );
+        assert!(check_path_within_root(&root, &root.join("doc.md"), PathAccess::Read).is_ok());
         let _ = fs::remove_dir_all(b);
     }
 }

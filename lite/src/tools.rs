@@ -94,7 +94,11 @@ impl super::Lite {
         } else {
             self.root.join(p)
         };
-        let p = match crate::compat::shell::check_path_within_root(&self.root, &p) {
+        let p = match crate::compat::shell::check_path_within_root(
+            &self.root,
+            &p,
+            crate::compat::shell::PathAccess::Read,
+        ) {
             Ok(p) => p,
             Err(e) => return Ok(user_error(e)),
         };

@@ -57,8 +57,10 @@ impl SafeAtomicFile {
         }
 
         let resolved_dst = match root {
-            Some(r) => super::shell::check_path_within_root(r, dst)
-                .map_err(|msg| io::Error::new(io::ErrorKind::PermissionDenied, msg))?,
+            Some(r) => {
+                super::shell::check_path_within_root(r, dst, super::shell::PathAccess::Write)
+                    .map_err(|msg| io::Error::new(io::ErrorKind::PermissionDenied, msg))?
+            }
             None => dst.to_path_buf(),
         };
         if resolved_dst.file_name().is_none()
