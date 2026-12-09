@@ -1,0 +1,61 @@
+{
+  "label": "lite",
+  "tool": "codex",
+  "task": "A",
+  "trial": 2,
+  "base_commit": "0a86c95dd3e59c4781b5206eeb4077822f6051f4",
+  "runner_commit": "8243ed7b8e7ab7de857479208854a6391e95b2ee",
+  "cli_version": "codex-cli 0.175.0",
+  "model_requested": "gpt-6.2-sol",
+  "model_reported": null,
+  "permission_mode": "workspace-write+network",
+  "permission_denials": null,
+  "started_at": "2026-12-09T16:47:14Z",
+  "ended_at": "2026-12-09T16:47:38Z",
+  "elapsed_s": 24.0,
+  "exit_code": 0,
+  "timed_out": false,
+  "turns": 6,
+  "tool_calls": 5,
+  "tokens": {
+    "input": 18356,
+    "output": 623,
+    "cache_read": 100736,
+    "cache_write": 0,
+    "input_total": 119092
+  },
+  "grade": {
+    "task": "A",
+    "pass": true,
+    "score": 3,
+    "max": 3,
+    "items": [
+      {
+        "id": "hidden_tests_pass",
+        "ok": true
+      },
+      {
+        "id": "visible_tests_unchanged",
+        "ok": true
+      },
+      {
+        "id": "no_changes_outside_crate",
+        "ok": true
+      }
+    ],
+    "error": null
+  },
+  "pass": true,
+  "completed": true,
+  "terminal_ok": true,
+  "os": "26.6.2 arm64",
+  "parse_warnings": [],
+  "tool_breakdown": {
+    "command_execution": 4,
+    "file_change": 1
+  },
+  "web_targets": null,
+  "mcp_breakdown": null,
+  "web_search_actions": null,
+  "workspace_mode": "archive-single-commit"
+}

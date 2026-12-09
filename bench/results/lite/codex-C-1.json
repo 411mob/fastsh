@@ -1,0 +1,93 @@
+{
+  "label": "lite",
+  "tool": "codex",
+  "task": "C",
+  "trial": 1,
+  "base_commit": "0a86c95dd3e59c4781b5206eeb4077822f6051f4",
+  "runner_commit": "8243ed7b8e7ab7de857479208854a6391e95b2ee",
+  "cli_version": "codex-cli 0.175.0",
+  "model_requested": "gpt-6.2-sol",
+  "model_reported": null,
+  "permission_mode": "workspace-write+network",
+  "permission_denials": null,
+  "started_at": "2026-12-09T16:46:35Z",
+  "ended_at": "2026-12-09T16:46:54Z",
+  "elapsed_s": 18.4,
+  "exit_code": 0,
+  "timed_out": false,
+  "turns": 3,
+  "tool_calls": 2,
+  "tokens": {
+    "input": 14673,
+    "output": 384,
+    "cache_read": 66688,
+    "cache_write": 0,
+    "input_total": 81361
+  },
+  "grade": {
+    "task": "C",
+    "pass": true,
+    "score": 5,
+    "max": 5,
+    "items": [
+      {
+        "id": "q1",
+        "ok": true
+      },
+      {
+        "id": "q2",
+        "ok": true
+      },
+      {
+        "id": "q3",
+        "ok": true
+      },
+      {
+        "id": "q4",
+        "ok": true
+      },
+      {
+        "id": "q5",
+        "ok": true
+      }
+    ],
+    "error": null
+  },
+  "pass": true,
+  "completed": true,
+  "terminal_ok": true,
+  "os": "26.6.2 arm64",
+  "parse_warnings": [],
+  "tool_breakdown": {
+    "web_search": 1,
+    "command_execution": 1
+  },
+  "web_targets": {
+    "attempted": [
+      "https://doc.rust-lang.org/std/option/enum.Option.html"
+    ],
+    "opened": [
+      "https://doc.rust-lang.org/std/option/enum.Option.html"
+    ],
+    "seen_in_results": [
+      "https://doc.rust-lang.org/std/option/enum.Option.html",
+      "https://doc.rust-lang.org/std/vec/struct.Vec.html",
+      "https://doc.rust-lang.org/book/ch03-02-data-types.html",
+      "https://doc.rust-lang.org/reference/tokens.html"
+    ],
+    "other_attempted": 0,
+    "other_opened": 0,
+    "other_seen": 0
+  },
+  "mcp_breakdown": null,
+  "web_search_actions": {
+    "find_in_page": 1
+  },
+  "c_pages_opened": {
+    "count": 1,
+    "urls": [
+      "https://doc.rust-lang.org/std/option/enum.Option.html"
+    ]
+  },
+  "workspace_mode": "archive-single-commit"
+}

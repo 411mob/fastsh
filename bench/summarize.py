@@ -8,6 +8,7 @@ import statistics
 import sys
 import re
 import shlex
+from urllib.parse import urlsplit, urlunsplit
 
 C_URLS = re.findall(r"https?://[^\s]+", (pathlib.Path(__file__).resolve().parent / "prompts/C.txt").read_text())
 
@@ -33,15 +34,19 @@ def terminal_ok(tool, events, result):
     return any(e.get("type")=="turn.completed" for e in events) and not any(e.get("type")=="turn.failed" or e.get("type")=="error" for e in events)
 
 def extract_fields(events, result, tool, task, command=""):
-    breakdown={}; opened=[]; seen=[]; actions={}
+    breakdown={}; opened=[]; seen=[]; actions={}; mcp_counts={}
+    malformed=[]
     def add(target, url):
         if isinstance(url,str) and url not in target: target.append(url)
     attempted=[]; seen=[]; opened=[]
     def keep(u):
         if not isinstance(u,str): return None
         from urllib.parse import urlsplit,urlunsplit
-        x=urlsplit(u); n=urlunsplit((x.scheme,x.hostname or "",x.path.rstrip("/"),"",""))
-        return n if n in [keep_norm(v) for v in C_URLS] else None
+        try:
+            x=urlsplit(u); n=urlunsplit((x.scheme,x.hostname or "",x.path.rstrip("/"),"",""))
+            return n if n in [keep_norm(v) for v in C_URLS] else None
+        except ValueError:
+            return None
     def keep_norm(u):
         from urllib.parse import urlsplit,urlunsplit
         x=urlsplit(u); return urlunsplit((x.scheme,x.hostname or "",x.path.rstrip("/"),"",""))
@@ -70,16 +75,20 @@ def extract_fields(events, result, tool, task, command=""):
         results={}
         for e in events:
             if e.get("type")=="user":
-                for x in (e.get("message") or {}).get("content",[]):
+                message=e.get("message"); content=message.get("content",[]) if isinstance(message,dict) else []
+                for x in content if isinstance(content,list) else []:
                     if isinstance(x,dict) and x.get("type")=="tool_result": results[x.get("tool_use_id")]=x.get("is_error") is not True
         for e in events:
             if e.get("type")!="assistant": continue
-            msg=e.get("message") or {}
-            for item in msg.get("content",[]):
-                if item.get("type")=="tool_use":
+            msg=e.get("message"); content=msg.get("content",[]) if isinstance(msg,dict) else []
+            for item in content if isinstance(content,list) else []:
+                if isinstance(item,dict) and item.get("type")=="tool_use":
                     name=item.get("name")
                     if name: breakdown[name]=breakdown.get(name,0)+1
                     args=item.get("input") or {}; urls=[]
+                    if item.get("input") is not None and not isinstance(item.get("input"),dict):
+                        if "malformed tool_use input" not in malformed: malformed.append("malformed tool_use input")
+                        args={}
                     if name=="WebFetch" or (name and name.startswith("mcp__fastsh") and name.endswith("fetch")): urls=[args.get("url")]
                     elif name=="Bash": urls=shell(args.get("command",""))
                     elif name and name.startswith("mcp__fastsh") and (name.endswith("run") or name.endswith("run_batch")):
@@ -95,7 +104,7 @@ def extract_fields(events, result, tool, task, command=""):
     else:
         for e in events:
             if e.get("type")=="item.completed":
-                item=e.get("item") or {}; typ=item.get("type")
+                item=e.get("item"); item=item if isinstance(item,dict) else {}; typ=item.get("type")
                 if typ and typ not in ("agent_message","reasoning"):
                     breakdown[typ]=breakdown.get(typ,0)+1
                 if typ=="web_search":
@@ -109,7 +118,10 @@ def extract_fields(events, result, tool, task, command=""):
                     if item.get("exit_code")==0 and item.get("status")!="failed":
                         for url in shell(cmd): add(opened,url)
                 if typ=="mcp_tool_call" and "fastsh" in str(item.get("server","")):
-                    toolname=item.get("tool"); args=item.get("arguments") or {}; urls=[]
+                    toolname=item.get("tool"); mcp_counts[toolname]=mcp_counts.get(toolname,0)+1; args=item.get("arguments");
+                    if args is not None and not isinstance(args,dict):
+                        if "malformed mcp_tool_call arguments" not in malformed: malformed.append("malformed mcp_tool_call arguments")
+                    args=args if isinstance(args,dict) else {}; urls=[]
                     if toolname=="fetch": urls=[args.get("url")]
                     elif toolname in ("run","run_batch"):
                         cmds=[args.get(k) for k in ("cmd","command") if isinstance(args.get(k),str)]
@@ -128,7 +140,17 @@ def extract_fields(events, result, tool, task, command=""):
         return good,other
     attempted,oa=filtered(attempted); opened,oo=filtered(opened); seen,os=filtered(seen)
     web_value={"attempted":attempted,"opened":opened,"seen_in_results":seen,"other_attempted":oa,"other_opened":oo,"other_seen":os} if attempted or opened or seen or oa or oo or os else None
-    fields={"tool_breakdown":breakdown_value,"web_targets":web_value}
+    mcp={k:0 for k in ("fetch","digest","run_batch")}
+    if tool=="claude":
+        for name,count in breakdown.items():
+            if name.startswith("mcp__fastsh"):
+                key=name.rsplit("__",1)[-1]
+                if key in mcp: mcp[key]+=count
+    else:
+        for key,count in mcp_counts.items():
+            if key in mcp: mcp[key]+=count
+    fields={"tool_breakdown":breakdown_value,"web_targets":web_value,"mcp_breakdown":mcp if any(mcp.values()) else None}
+    fields["malformed_warnings"]=malformed
     if tool=="codex": fields["web_search_actions"]=actions or None
     if task=="C":
         targets=(web_value or {}).get("opened",[])
@@ -157,7 +179,7 @@ def parse_result(args):
                 reported = ",".join(usage)
                 vals = [v for v in usage.values() if isinstance(v, dict)]
                 def total(key):
-                    xs = [v[key] for v in vals if isinstance(v.get(key), (int, float))]
+                    xs = [v[key] for v in vals if isinstance(v.get(key), (int, float)) and not isinstance(v.get(key), bool)]
                     return sum(xs) if xs else None
                 tokens["input"] = total("inputTokens")
                 tokens["output"] = total("outputTokens")
@@ -165,7 +187,11 @@ def parse_result(args):
                 tokens["cache_write"] = total("cacheCreationInputTokens")
             else:
                 u = result.get("usage") or {}
-                tokens.update(input=u.get("input_tokens"), output=u.get("output_tokens"), cache_read=u.get("cache_read_input_tokens"), cache_write=u.get("cache_creation_input_tokens"))
+                if not isinstance(u, dict): u = {}
+                for target, key in (("input", "input_tokens"), ("output", "output_tokens"), ("cache_read", "cache_read_input_tokens"), ("cache_write", "cache_creation_input_tokens")):
+                    value = u.get(key)
+                    if isinstance(value, (int, float)) and not isinstance(value, bool): tokens[target] = value
+                    elif value is not None: warnings.append("invalid usage field: " + key)
             calls = None
         else:
             events = []
@@ -189,15 +215,15 @@ def parse_result(args):
             turns = calls + 1 if any(e.get("type") == "turn.completed" for e in events) else None
             if not usage_events: warnings.append("no turn.completed usage events")
             for key, src in (("input_total", "input_tokens"), ("cache_read", "cached_input_tokens"), ("output", "output_tokens")):
-                vals = [u[src] for u in usage_events if isinstance(u.get(src), (int, float))]
+                vals = [u[src] for u in usage_events if isinstance(u.get(src), (int, float)) and not isinstance(u.get(src), bool)]
                 tokens[key] = sum(vals) if vals else None
             if tokens["input_total"] is not None and tokens["cache_read"] is not None:
                 tokens["input"] = tokens["input_total"] - tokens["cache_read"]
-            cache_write_values = [u["cache_write_input_tokens"] for u in usage_events if isinstance(u.get("cache_write_input_tokens"), (int, float))]
+            cache_write_values = [u["cache_write_input_tokens"] for u in usage_events if isinstance(u.get("cache_write_input_tokens"), (int, float)) and not isinstance(u.get("cache_write_input_tokens"), bool)]
             tokens["cache_write"] = sum(cache_write_values) if cache_write_values else None
             if calls == 0 and not any(e.get("type") == "item.completed" for e in events): warnings.append("no item.completed events")
     except (ValueError, OSError, TypeError, AttributeError) as exc:
-        warnings.append("parse failed: " + str(exc))
+        warnings.append("raw output missing" if isinstance(exc, FileNotFoundError) else "parse failed: " + type(exc).__name__)
     if tokens["input_total"] is None and tokens["input"] is not None and tokens["cache_read"] is not None and tokens["cache_write"] is not None:
         tokens["input_total"] = tokens["input"] + tokens["cache_read"] + tokens["cache_write"]
     permission_denials = None
@@ -212,14 +238,21 @@ def parse_result(args):
         version = subprocess.check_output([str(osinfo), "-productVersion"], text=True).strip()
     except Exception:
         version = sys.platform
-    tok=terminal_ok(args.tool,events,result)
+    fields={}
+    try:
+        tok=terminal_ok(args.tool,events,result)
+        fields=extract_fields(events,result,args.tool,args.task,args.command)
+        warnings.extend(fields.pop("malformed_warnings",[]))
+    except Exception as exc:
+        tok=False
+        warnings.append("parse failed: " + type(exc).__name__)
     completed = int(args.exit_code)==0 and args.timed_out=="0" and not cli_error and tok
     obj = {"label": args.label, "tool": args.tool, "task": args.task, "trial": int(args.trial), "base_commit": args.base, "runner_commit": args.runner,
            "cli_version": None if args.dry_run == "1" else (args.version or None), "model_requested": args.model, "model_reported": reported,
            "permission_mode": args.permission_mode, "permission_denials": permission_denials,
            "started_at": args.started, "ended_at": args.ended, "elapsed_s": float(args.elapsed), "exit_code": int(args.exit_code), "timed_out": args.timed_out == "1",
            "turns": turns, "tool_calls": calls, "tokens": tokens, "grade": grade, "pass": bool(grade.get("pass", False)), "completed": completed, "terminal_ok":tok, "os": version + " " + __import__("platform").machine(), "parse_warnings": warnings}
-    obj.update(extract_fields(events,result,args.tool,args.task,args.command))
+    obj.update(fields)
     obj["workspace_mode"]=args.workspace_mode
     if cli_error: obj["cli_error"] = True
     if float(args.wall_end) - float(args.wall_start) - float(args.elapsed) >= 60: obj["slept"] = True
@@ -270,6 +303,10 @@ def summarize(label, discarded, directory=None):
         g=r.get("grade",{}); failed=[item.get("id") for item in g.get("items",[]) if isinstance(item,dict) and item.get("ok") is False]
         if g.get("error") is not None: failed.append("error="+str(g["error"]))
         print("| {} | {} | {} | {}/{} | {} | {} | {} | {} |".format(r.get("tool"),r.get("task"),r.get("trial"),fmt(g.get("score")),fmt(g.get("max")),", ".join(map(str,failed or [])),"yes" if r.get("completed") else "no",fmt(r.get("exit_code")),r.get("timed_out",False)))
+    print("\n### MCP ツール別呼び出し回数\n")
+    print("| ツール | 課題 | 試行 | fetch | digest | run_batch |\n|---|---|---:|---:|---:|---:|")
+    for r in rows:
+        m=r.get("mcp_breakdown") or {}; print("| {} | {} | {} | {} | {} | {} |".format(r.get("tool"),r.get("task"),r.get("trial"),*(fmt(m.get(k)) if m else "—" for k in ("fetch","digest","run_batch"))))
     if discarded:
         n=len(pathlib.Path(discarded).read_text().splitlines())
         print("\n捨てて取り直した回: {} 件".format(n))
@@ -282,19 +319,30 @@ def main():
             p.add_argument("--"+name,required=True)
         parse_result(p.parse_args(sys.argv[2:])); return
     if len(sys.argv)>1 and sys.argv[1]=="reparse":
-        p=argparse.ArgumentParser(); p.add_argument("action"); p.add_argument("label"); p.add_argument("--raw-dir",required=True); p.add_argument("--results-dir"); a=p.parse_args(sys.argv[2:])
+        p=argparse.ArgumentParser(); p.add_argument("label"); p.add_argument("--raw-dir",required=True); p.add_argument("--results-dir"); a=p.parse_args(sys.argv[2:])
         root=pathlib.Path(a.results_dir) if a.results_dir else pathlib.Path(__file__).resolve().parent / "results" / a.label
         for path in sorted(root.glob("*.json")):
             raw=pathlib.Path(a.raw_dir)/(path.stem+".jsonl")
             if not raw.exists(): continue
-            obj=json.loads(path.read_text()); events,result=raw_events(raw)
-            fields=extract_fields(events,result,obj.get("tool"),obj.get("task"))
-            obj.update(fields)
-            ok=terminal_ok(obj.get("tool"),events,result)
-            obj["terminal_ok"]=ok
-            obj["completed"]=obj.get("exit_code")==0 and not obj.get("timed_out",False) and not obj.get("cli_error",False) and ok
-            if "workspace_mode" not in obj and a.label=="baseline": obj["workspace_mode"]="clone-with-history"
-            path.write_text(json.dumps(obj,ensure_ascii=False,indent=2)+"\n")
+            obj=None
+            try:
+                obj=json.loads(path.read_text()); events,result=raw_events(raw)
+                fields=extract_fields(events,result,obj.get("tool"),obj.get("task"))
+                for warning in fields.pop("malformed_warnings",[]):
+                    if not isinstance(obj.get("parse_warnings"),list): obj["parse_warnings"]=[]
+                    if warning not in obj["parse_warnings"]: obj["parse_warnings"].append(warning)
+                obj.update(fields)
+                ok=terminal_ok(obj.get("tool"),events,result)
+                obj["terminal_ok"]=ok
+                obj["completed"]=obj.get("exit_code")==0 and not obj.get("timed_out",False) and not obj.get("cli_error",False) and ok
+                if "workspace_mode" not in obj and a.label=="baseline": obj["workspace_mode"]="clone-with-history"
+                path.write_text(json.dumps(obj,ensure_ascii=False,indent=2)+"\n")
+            except Exception as exc:
+                if isinstance(obj, dict):
+                    if not isinstance(obj.get("parse_warnings"), list): obj["parse_warnings"] = []
+                    obj["parse_warnings"].append("reparse failed: " + type(exc).__name__)
+                    path.write_text(json.dumps(obj,ensure_ascii=False,indent=2)+"\n")
+                continue
         return
     p=argparse.ArgumentParser(); p.add_argument("label"); p.add_argument("--discarded"); p.add_argument("--dir"); a=p.parse_args(); summarize(a.label,a.discarded,a.dir)
 
