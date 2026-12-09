@@ -118,11 +118,11 @@ def extract_fields(events, result, tool, task, command=""):
             if name=="run_command":
                 urls=shell(p.get("CommandLine"));
                 for u in urls: add(attempted,u)
-                if ok and re.match(r"^Command exited with code 0\\.",out):
+                if ok and re.match(r"^Command exited with code 0\.",out):
                     for u in urls: add(opened,u)
             elif name=="search_web":
                 actions["search_web"]=actions.get("search_web",0)+1
-                for u in re.findall(r"https?://\\S+",out): add(seen,u)
+                for u in re.findall(r"https?://\S+",out): add(seen,u)
             elif name in ("read_url_content","open_browser_url"):
                 u=p.get("Url") or p.get("url"); add(attempted,u)
                 if ok: add(opened,u)
