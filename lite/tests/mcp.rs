@@ -61,7 +61,7 @@ fn call_with_root_env(tool: &str, args: Value, root: &Path, envs: &[(&str, &str)
     result["result"].clone()
 }
 #[test]
-fn tools_list_has_only_two_flat_tools() {
+fn tools_list_has_three_flat_tools() {
     let root = temp();
     let mut c = Command::new(env!("CARGO_BIN_EXE_fastsh-lite"))
         .arg("--root")
@@ -102,7 +102,7 @@ fn tools_list_has_only_two_flat_tools() {
         .map(|v| v["name"].as_str().unwrap())
         .collect();
     names.sort();
-    assert_eq!(names, vec!["digest", "fetch"]);
+    assert_eq!(names, vec!["digest", "fetch", "run_batch"]);
     assert!(!row.to_string().contains("anyOf"));
     assert!(!row.to_string().contains("oneOf"));
 }
@@ -377,4 +377,120 @@ fn digest_accepts_only_directory_parent_traversal() {
             "{path}"
         );
     }
+}
+
+#[test]
+fn run_batch_runs_in_parallel_and_preserves_order() {
+    let root = temp();
+    let start = std::time::Instant::now();
+    let result = call_with_root(
+        "run_batch",
+        json!({"cmds":["sleep 0.3; echo first", "sleep 0.3; echo second", "sleep 0.3; echo third"]}),
+        &root,
+    );
+    let elapsed = start.elapsed();
+    assert!(!err(result.clone()), "{result}");
+    let text = result["content"][0]["text"].as_str().unwrap();
+    assert!(
+        elapsed < std::time::Duration::from_millis(800),
+        "{elapsed:?}"
+    );
+    assert!(text.find("first").unwrap() < text.find("second").unwrap());
+    assert!(text.find("second").unwrap() < text.find("third").unwrap());
+}
+
+#[test]
+fn run_batch_caps_and_spills_utf8_output() {
+    let root = temp();
+    let result = call_with_root(
+        "run_batch",
+        json!({"cmds":["for i in {1..400}; do echo 日本語テスト行 $i; done"]}),
+        &root,
+    );
+    assert!(!err(result.clone()), "{result}");
+    let text = result["content"][0]["text"].as_str().unwrap();
+    assert!(text.len() <= 8800, "{} bytes", text.len());
+    assert!(text.contains("fastsh-out-"), "{text}");
+    let spill = text
+        .split_whitespace()
+        .find(|part| part.contains("fastsh-out-"))
+        .unwrap();
+    assert!(
+        Path::new(spill.trim_matches(|c: char| !c.is_alphanumeric()
+            && c != '/'
+            && c != '-'
+            && c != '_'
+            && c != '.'))
+        .exists(),
+        "{spill}"
+    );
+}
+
+#[test]
+fn run_batch_timeout_reaps_processes_and_keeps_other_output() {
+    let root = temp();
+    let result = call_with_root(
+        "run_batch",
+        json!({"cmds":["sleep 30 & echo $! > child.pid; echo $$ > parent.pid; wait", "echo ok"], "timeout_ms":500}),
+        &root,
+    );
+    assert!(!err(result.clone()), "{result}");
+    let text = result["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("ok"), "{text}");
+    for file in ["child.pid", "parent.pid"] {
+        let pid: i32 = fs::read_to_string(root.join(file))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        for _ in 0..100 {
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "pid {pid} still exists");
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+    }
+}
+
+#[test]
+fn run_batch_cwd_is_fenced_to_directories() {
+    let root = temp();
+    let outside = temp();
+    fs::create_dir(root.join("sub")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+    for cwd in ["../", "link", "missing", "regular"] {
+        if cwd == "regular" {
+            fs::write(root.join("regular"), "x").unwrap();
+        }
+        assert!(
+            err(call_with_root(
+                "run_batch",
+                json!({"cmds":["pwd"], "cwd":cwd}),
+                &root
+            )),
+            "{cwd}"
+        );
+    }
+    let ok = call_with_root("run_batch", json!({"cmds":["pwd"], "cwd":"sub"}), &root);
+    assert!(!err(ok.clone()), "{ok}");
+    assert!(ok["content"][0]["text"].as_str().unwrap().contains("/sub"));
+}
+
+#[test]
+fn digest_parent_traversal_within_root_succeeds() {
+    let root = temp();
+    fs::create_dir_all(root.join("sub/nested")).unwrap();
+    fs::write(root.join("doc.md"), "inside root").unwrap();
+    let result = call_with_root("digest", json!({"path":"sub/nested/../../doc.md"}), &root);
+    assert!(!err(result.clone()), "{result}");
+    assert!(result["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("inside root"));
 }
