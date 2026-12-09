@@ -61,6 +61,9 @@
     "command_execution": 1
   },
   "web_targets": {
+    "attempted": [
+      "https://doc.rust-lang.org/std/option/enum.Option.html"
+    ],
     "opened": [
       "https://doc.rust-lang.org/std/option/enum.Option.html"
     ],
@@ -69,7 +72,10 @@
       "https://doc.rust-lang.org/std/vec/struct.Vec.html",
       "https://doc.rust-lang.org/book/ch03-02-data-types.html",
       "https://doc.rust-lang.org/reference/tokens.html"
-    ]
+    ],
+    "other_attempted": 0,
+    "other_opened": 0,
+    "other_seen": 0
   },
   "web_search_actions": {
     "find_in_page": 1,
@@ -82,5 +88,6 @@
     ]
   },
   "completed": true,
-  "workspace_mode": "clone-with-history"
+  "workspace_mode": "clone-with-history",
+  "terminal_ok": true
 }

@@ -7,6 +7,7 @@ import pathlib
 import statistics
 import sys
 import re
+import shlex
 
 C_URLS = re.findall(r"https?://[^\s]+", (pathlib.Path(__file__).resolve().parent / "prompts/C.txt").read_text())
 
@@ -15,7 +16,7 @@ def raw_events(path):
     raw=pathlib.Path(path).read_text()
     try:
         obj=json.loads(raw)
-        if isinstance(obj,dict): return [obj], obj
+        if isinstance(obj,dict): return [obj], obj if obj.get("type")=="result" else None
     except json.JSONDecodeError:
         pass
     for line in raw.splitlines():
@@ -27,11 +28,50 @@ def raw_events(path):
     result=next((e for e in reversed(events) if e.get("type")=="result"),None)
     return events,result
 
+def terminal_ok(tool, events, result):
+    if tool=="claude": return isinstance(result,dict) and result.get("type")=="result" and result.get("is_error") is not True
+    return any(e.get("type")=="turn.completed" for e in events) and not any(e.get("type")=="turn.failed" or e.get("type")=="error" for e in events)
+
 def extract_fields(events, result, tool, task, command=""):
     breakdown={}; opened=[]; seen=[]; actions={}
     def add(target, url):
         if isinstance(url,str) and url not in target: target.append(url)
+    attempted=[]; seen=[]; opened=[]
+    def keep(u):
+        if not isinstance(u,str): return None
+        from urllib.parse import urlsplit,urlunsplit
+        x=urlsplit(u); n=urlunsplit((x.scheme,x.hostname or "",x.path.rstrip("/"),"",""))
+        return n if n in [keep_norm(v) for v in C_URLS] else None
+    def keep_norm(u):
+        from urllib.parse import urlsplit,urlunsplit
+        x=urlsplit(u); return urlunsplit((x.scheme,x.hostname or "",x.path.rstrip("/"),"",""))
+    def shell(cmd):
+        urls=[]
+        lexer=shlex.shlex(cmd or "",posix=True,punctuation_chars=';&|()\n')
+        lexer.whitespace=' \t\r'
+        lexer.whitespace_split=True
+        try: tokens=list(lexer)
+        except ValueError: return urls
+        segments=[]; current=[]
+        for token in tokens:
+            if "\n" in token and len(current)>=2 and pathlib.Path(current[0]).name in ("bash","zsh","sh") and current[1] in ("-lc","-c"):
+                current.append(token); continue
+            if token in ("&&","||",";","|","&") or "\n" in token:
+                if current: segments.append(current); current=[]
+            else: current.append(token)
+        if current: segments.append(current)
+        for words in segments:
+            if len(words)>=3 and pathlib.Path(words[0]).name in ("bash","zsh","sh") and words[1] in ("-lc","-c"):
+                urls.extend(shell(words[2])); continue
+            if words and (pathlib.Path(words[0]).name in ("curl","wget") or words[:2]==["fastsh","fetch"] or words[0]=="fetch"):
+                urls += [match.group(0) for word in words for match in [re.match(r"https?://[^\s]+",word)] if match]
+        return urls
     if tool=="claude":
+        results={}
+        for e in events:
+            if e.get("type")=="user":
+                for x in (e.get("message") or {}).get("content",[]):
+                    if isinstance(x,dict) and x.get("type")=="tool_result": results[x.get("tool_use_id")]=x.get("is_error") is not True
         for e in events:
             if e.get("type")!="assistant": continue
             msg=e.get("message") or {}
@@ -39,10 +79,19 @@ def extract_fields(events, result, tool, task, command=""):
                 if item.get("type")=="tool_use":
                     name=item.get("name")
                     if name: breakdown[name]=breakdown.get(name,0)+1
-                    if name=="WebFetch": add(opened,(item.get("input") or {}).get("url"))
+                    args=item.get("input") or {}; urls=[]
+                    if name=="WebFetch" or (name and name.startswith("mcp__fastsh") and name.endswith("fetch")): urls=[args.get("url")]
+                    elif name=="Bash": urls=shell(args.get("command",""))
+                    elif name and name.startswith("mcp__fastsh") and (name.endswith("run") or name.endswith("run_batch")):
+                        cmds=[args.get(k) for k in ("cmd","command") if isinstance(args.get(k),str)]
+                        cmds += [x for x in args.get("cmds",[]) if isinstance(x,str)] if isinstance(args.get("cmds"),list) else []
+                        cmds += [j.get("cmd") for j in args.get("jobs",[]) if isinstance(j,dict)] if isinstance(args.get("jobs"),list) else []
+                        urls=[u for c in cmds for u in shell(c)]
+                    for u in urls:
+                        add(attempted,u)
+                        if results.get(item.get("id")): add(opened,u)
         breakdown_value=breakdown or None
-        opened=re.findall(r"https?://[^\s\"'<>]+",command) if command else opened
-        web_value={"opened":opened,"seen_in_results":[]} if opened else None
+        web_value=None
     else:
         for e in events:
             if e.get("type")=="item.completed":
@@ -52,22 +101,44 @@ def extract_fields(events, result, tool, task, command=""):
                 if typ=="web_search":
                     action=item.get("action") or {}; at=action.get("type")
                     if at: actions[at]=actions.get(at,0)+1
-                    add(opened,action.get("url"))
+                    if at in ("open_page","find_in_page"): add(attempted,action.get("url")); add(opened,action.get("url"))
                     for res in item.get("results",[]) or []: add(seen,res.get("url") if isinstance(res,dict) else None)
                 if typ=="command_execution":
                     cmd=item.get("command") or ""
-                    for url in re.findall(r"https?://[^\s\"'<>]+",cmd): add(opened,url)
+                    for url in shell(cmd): add(attempted,url)
+                    if item.get("exit_code")==0 and item.get("status")!="failed":
+                        for url in shell(cmd): add(opened,url)
+                if typ=="mcp_tool_call" and "fastsh" in str(item.get("server","")):
+                    toolname=item.get("tool"); args=item.get("arguments") or {}; urls=[]
+                    if toolname=="fetch": urls=[args.get("url")]
+                    elif toolname in ("run","run_batch"):
+                        cmds=[args.get(k) for k in ("cmd","command") if isinstance(args.get(k),str)]
+                        cmds += [x for x in args.get("cmds",[]) if isinstance(x,str)] if isinstance(args.get("cmds"),list) else []
+                        cmds += [j.get("cmd") for j in args.get("jobs",[]) if isinstance(j,dict)] if isinstance(args.get("jobs"),list) else []
+                        urls=[u for c in cmds for u in shell(c)]
+                    ok=item.get("status")=="completed" and not item.get("error") and not ((item.get("result") or {}).get("is_error") or (item.get("result") or {}).get("isError"))
+                    for u in urls: add(attempted,u); add(opened,u) if ok else None
         breakdown_value=breakdown or None
-        web_value={"opened":opened,"seen_in_results":seen} if opened or seen else None
+    def filtered(xs):
+        good=[]; other=0
+        for u in xs:
+            v=keep(u)
+            if v is None: other+=1
+            elif v not in good: good.append(v)
+        return good,other
+    attempted,oa=filtered(attempted); opened,oo=filtered(opened); seen,os=filtered(seen)
+    web_value={"attempted":attempted,"opened":opened,"seen_in_results":seen,"other_attempted":oa,"other_opened":oo,"other_seen":os} if attempted or opened or seen or oa or oo or os else None
     fields={"tool_breakdown":breakdown_value,"web_targets":web_value}
     if tool=="codex": fields["web_search_actions"]=actions or None
     if task=="C":
         targets=(web_value or {}).get("opened",[])
-        fields["c_pages_opened"]={"count":sum(u in targets for u in C_URLS),"urls":[u for u in C_URLS if u in targets]}
+        pages=[u for u in C_URLS if keep_norm(u) in targets]
+        fields["c_pages_opened"]={"count":len(pages),"urls":pages}
     return fields
 
 
 def parse_result(args):
+    events=[]; result=None
     warnings = []
     turns = calls = reported = None
     tokens = {"input": None, "output": None, "cache_read": None, "cache_write": None, "input_total": None}
@@ -141,12 +212,13 @@ def parse_result(args):
         version = subprocess.check_output([str(osinfo), "-productVersion"], text=True).strip()
     except Exception:
         version = sys.platform
-    completed = int(args.exit_code)==0 and args.timed_out=="0" and not cli_error
+    tok=terminal_ok(args.tool,events,result)
+    completed = int(args.exit_code)==0 and args.timed_out=="0" and not cli_error and tok
     obj = {"label": args.label, "tool": args.tool, "task": args.task, "trial": int(args.trial), "base_commit": args.base, "runner_commit": args.runner,
            "cli_version": None if args.dry_run == "1" else (args.version or None), "model_requested": args.model, "model_reported": reported,
            "permission_mode": args.permission_mode, "permission_denials": permission_denials,
            "started_at": args.started, "ended_at": args.ended, "elapsed_s": float(args.elapsed), "exit_code": int(args.exit_code), "timed_out": args.timed_out == "1",
-           "turns": turns, "tool_calls": calls, "tokens": tokens, "grade": grade, "pass": bool(grade.get("pass", False)), "completed": completed, "os": version + " " + __import__("platform").machine(), "parse_warnings": warnings}
+           "turns": turns, "tool_calls": calls, "tokens": tokens, "grade": grade, "pass": bool(grade.get("pass", False)), "completed": completed, "terminal_ok":tok, "os": version + " " + __import__("platform").machine(), "parse_warnings": warnings}
     obj.update(extract_fields(events,result,args.tool,args.task,args.command))
     obj["workspace_mode"]=args.workspace_mode
     if cli_error: obj["cli_error"] = True
@@ -210,15 +282,18 @@ def main():
             p.add_argument("--"+name,required=True)
         parse_result(p.parse_args(sys.argv[2:])); return
     if len(sys.argv)>1 and sys.argv[1]=="reparse":
-        p=argparse.ArgumentParser(); p.add_argument("action"); p.add_argument("label"); p.add_argument("--raw-dir",required=True); a=p.parse_args()
-        root=pathlib.Path(__file__).resolve().parent / "results" / a.label
+        p=argparse.ArgumentParser(); p.add_argument("action"); p.add_argument("label"); p.add_argument("--raw-dir",required=True); p.add_argument("--results-dir"); a=p.parse_args(sys.argv[2:])
+        root=pathlib.Path(a.results_dir) if a.results_dir else pathlib.Path(__file__).resolve().parent / "results" / a.label
         for path in sorted(root.glob("*.json")):
             raw=pathlib.Path(a.raw_dir)/(path.stem+".jsonl")
             if not raw.exists(): continue
             obj=json.loads(path.read_text()); events,result=raw_events(raw)
             fields=extract_fields(events,result,obj.get("tool"),obj.get("task"))
-            obj.update(fields); obj["completed"]=obj.get("exit_code")==0 and not obj.get("timed_out",False) and not obj.get("cli_error",False)
-            obj["workspace_mode"]="clone-with-history"
+            obj.update(fields)
+            ok=terminal_ok(obj.get("tool"),events,result)
+            obj["terminal_ok"]=ok
+            obj["completed"]=obj.get("exit_code")==0 and not obj.get("timed_out",False) and not obj.get("cli_error",False) and ok
+            if "workspace_mode" not in obj and a.label=="baseline": obj["workspace_mode"]="clone-with-history"
             path.write_text(json.dumps(obj,ensure_ascii=False,indent=2)+"\n")
         return
     p=argparse.ArgumentParser(); p.add_argument("label"); p.add_argument("--discarded"); p.add_argument("--dir"); a=p.parse_args(); summarize(a.label,a.discarded,a.dir)

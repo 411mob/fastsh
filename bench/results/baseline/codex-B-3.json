@@ -82,5 +82,6 @@
   "web_targets": null,
   "web_search_actions": null,
   "completed": true,
-  "workspace_mode": "clone-with-history"
+  "workspace_mode": "clone-with-history",
+  "terminal_ok": true
 }

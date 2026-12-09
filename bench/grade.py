@@ -36,6 +36,18 @@ def visible_tests(text):
             raise ValueError("unterminated #[test] function")
     return tests
 
+def changed_paths(workdir) -> list[str]:
+    data=subprocess.run(["git","-C",str(workdir),"status","--porcelain=v1","-z","--untracked-files=all"],capture_output=True,check=True).stdout
+    items=data.decode("utf-8","surrogateescape").split("\0")
+    paths=[]; i=0
+    while i<len(items) and items[i]:
+        entry=items[i]; i+=1
+        path=entry[3:]
+        paths.append(path)
+        if len(entry)>=2 and ("R" in entry[:2] or "C" in entry[:2]):
+            if i<len(items) and items[i]: paths.append(items[i]); i+=1
+    return paths
+
 def grade_a(w):
     base = FIX/"task_a"; crate = w/"bench_task/fence_crate"
     with tempfile.TemporaryDirectory() as td:
@@ -50,13 +62,7 @@ def grade_a(w):
     normalized_lib=re.sub(r"[ \t\r\n]+", " ", lib)
     unchanged=(len(original_tests)==4 and all(test in normalized_lib for test in original_tests)
                and cargo==original_cargo)
-    status=subprocess.run(["git","-C",str(w),"status","--porcelain"],capture_output=True,text=True)
-    def status_paths(line):
-        path_part = line[3:]
-        if " -> " in path_part:
-            return [part.strip().strip('"') for part in path_part.split(" -> ", 1)]
-        return [path_part.strip().strip('"')]
-    paths = [path for line in status.stdout.splitlines() for path in status_paths(line)]
+    paths = changed_paths(w)
     outside = all(path.startswith("bench_task/fence_crate/") for path in paths)
     result("A", [("hidden_tests_pass",ok),("visible_tests_unchanged",unchanged),("no_changes_outside_crate",outside)])
 
