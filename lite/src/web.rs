@@ -204,6 +204,23 @@ pub fn digest_local_text(
     format_fetched_body_checked(text, &opts, false, label, false, true).map_err(|(_, msg)| msg)
 }
 
+pub fn structural_digest_if_needed(
+    text: &str,
+    max_chars: usize,
+    output_budget: usize,
+) -> Option<String> {
+    if text.chars().count() <= max_chars && text.len() <= output_budget {
+        return None;
+    }
+    Some(digest::smart_digest(
+        text,
+        output_budget.saturating_sub(128).max(512),
+        Some("md"),
+        0,
+        &JumpHint::None,
+    ))
+}
+
 /// Pure-Rust 128-bit FNV-1a hex digest for compact cache keys without extra crates.
 fn cache_key(url: &str, raw: bool) -> String {
     let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
@@ -2466,6 +2483,11 @@ fn format_fetched_body_checked(
         }
     }
     if opts.query.is_none() {
+        if opts.section.is_none() && opts.find.is_none() && opts.lines.is_none() {
+            if let Some(summary) = structural_digest_if_needed(&md, opts.max_chars, 16_384) {
+                return Ok(summary);
+            }
+        }
         Ok(apply_max_chars(md, opts.max_chars))
     } else {
         Ok(md)

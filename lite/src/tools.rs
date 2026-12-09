@@ -114,13 +114,27 @@ impl super::Lite {
             Ok(v) => v,
             Err(e) => return Ok(user_error(e)),
         };
-        let s = match web::digest_local_text(
-            text,
-            &a.path,
-            a.find,
-            lines,
-            a.max_chars.unwrap_or(web::DEFAULT_FETCH_MAX_CHARS),
-        ) {
+        let structural = if a.find.is_none() && lines.is_none() {
+            web::structural_digest_if_needed(
+                &text,
+                a.max_chars.unwrap_or(web::DEFAULT_FETCH_MAX_CHARS),
+                output::configured_max_output_bytes(output::DEFAULT_RUN_MAX_OUTPUT_BYTES),
+            )
+        } else {
+            None
+        };
+        let s = if let Some(s) = structural {
+            Ok(s)
+        } else {
+            web::digest_local_text(
+                text,
+                &a.path,
+                a.find,
+                lines,
+                a.max_chars.unwrap_or(web::DEFAULT_FETCH_MAX_CHARS),
+            )
+        };
+        let s = match s {
             Ok(s) => s,
             Err(e) => return Ok(user_error(e.to_string())),
         };
