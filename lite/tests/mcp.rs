@@ -5,22 +5,48 @@ use std::{
     net::TcpListener,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
     thread,
+    time::Duration,
 };
 
 fn temp() -> PathBuf {
-    let p = std::env::temp_dir().join(format!(
-        "fastsh-lite-mcp-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir_all(&p).unwrap();
-    p
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!("fastsh-lite-mcp-{}-{seq}", std::process::id()));
+        match fs::create_dir(&p) {
+            Ok(()) => return p,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("create temp directory: {e}"),
+        }
+    }
 }
-use std::time::{SystemTime, UNIX_EPOCH};
+fn accept_bounded(listener: &TcpListener) -> Option<std::net::TcpStream> {
+    listener.set_nonblocking(true).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                stream
+                    .set_write_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                return Some(stream);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if std::time::Instant::now() >= deadline {
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => panic!("accept: {e}"),
+        }
+    }
+}
 fn call_with_root(tool: &str, args: Value, root: &Path) -> Value {
     call_with_root_env(tool, args, root, &[])
 }
@@ -167,7 +193,9 @@ fn fetch_blocks_private_ips_and_allows_loopback() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let t = thread::spawn(move || {
-        let (mut s, _) = listener.accept().unwrap();
+        let Some(mut s) = accept_bounded(&listener) else {
+            return;
+        };
         let mut b = [0; 1024];
         let _ = s.read(&mut b);
         let _=s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello");
@@ -206,7 +234,9 @@ fn fetch_long_unfiltered_document_returns_structural_digest() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let t = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
+        let Some(mut stream) = accept_bounded(&listener) else {
+            return;
+        };
         let mut request = [0; 1024];
         let _ = stream.read(&mut request);
         write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/markdown\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
@@ -229,7 +259,9 @@ fn serve_markdown(body: String) -> (String, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
+        let Some(mut stream) = accept_bounded(&listener) else {
+            return;
+        };
         let mut request = [0; 1024];
         let _ = stream.read(&mut request);
         write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/markdown\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();

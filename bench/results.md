@@ -14,7 +14,9 @@
 | 項目 | baseline（段階 1） | lite（段階 5） |
 | --- | --- | --- |
 | 起点コミット | `0a86c95dd3e59c4781b5206eeb4077822f6051f4` | 同じ |
-| プロンプト・採点 | `bench/prompts/{A,B,C}.txt`、`bench/grade.sh` | 同じ（fastsh-lite を使えという文は足していない） |
+| ランナー（`runner_commit`） | `65c5e3b`（18 回すべて） | `8243ed7`（18 回すべて） |
+| プロンプト | `bench/prompts/{A,B,C}.txt` | 同じ（fastsh-lite を使えという文は足していない） |
+| 採点 | `bench/grade.sh`（`65c5e3b` 時点）。課題 A の「対象外の変更なし」は、`bench_task/` 配下か `answer.json` の変更なら可 | `bench/grade.sh`（`8243ed7` 時点）。課題 A の「対象外の変更なし」は `bench_task/fence_crate/` 配下の変更だけ可（狭い）。課題 B / C の採点は同じ |
 | Claude Code | 2.1.340、`claude-opus-5-5` | 同じ |
 | Codex | codex-cli 0.175.0、`gpt-6.2-sol`、推論量 `medium` | 同じ |
 | 権限 | Claude: `acceptEdits` ＋ Bash サンドボックス ＋ `WebFetch` / `WebSearch` 許可。Codex: `workspace-write` ＋ ネットワーク | 同じ。Claude は `--allowedTools` に `mcp__fastsh-lite__fetch` / `digest` / `run_batch` を追加 |
@@ -25,9 +27,33 @@
 | 実行順 | 試行 1→2→3 × 課題 A→B→C × Claude→Codex、1 回ずつ直列 | 同じ |
 | 実行日時 | 2026-12-09 09:58Z〜11:27Z | 2026-12-09 16:44Z〜16:52Z（JST 12-10 01:44〜01:52） |
 | 取り直し | 環境要因で 4 回 | 0 回 |
-| 再現 | `bench/run.sh … --label baseline` | `bench/run.sh --tool <claude\|codex> --task <A\|B\|C> --trial <1-3> --label lite`、集計は `python3 -I bench/summarize.py lite` |
+| 再現 | `65c5e3b` のランナーで `bench/run.sh … --label baseline`（下記「baseline の再現」） | `bench/run.sh --tool <claude\|codex> --task <A\|B\|C> --trial <1-3> --label lite`、集計は `python3 -I bench/summarize.py lite` |
 
 記録項目（所要時間・ターン数・トークン・完走）の定義は `bench/baseline.md` と同じ。
+
+### ランナーと採点の差（比べるときの注意）
+
+baseline と lite は別のコミットのランナーで測っている。fastsh-lite の登録以外にも、次の 4 点が違う。
+
+1. **作業コピー**: baseline は履歴ありの clone（`clone-with-history`）、lite は起点コミット 1 個だけのアーカイブ（`archive-single-commit`）。
+2. **Claude の出力形式**: baseline は `--output-format json`、lite は `--output-format stream-json --verbose`。このため Claude のツール呼び出し数と取得先は lite にしか記録がない。
+3. **課題 A の採点**: lite のほうが厳しい。baseline は `bench_task/` 配下と `answer.json` の変更を許したが、lite は `bench_task/fence_crate/` 配下しか許さない。今回は両方とも 3/3 正解なので点数には影響していないが、保存済みの baseline の結果を lite の採点で再評価はしていない。
+4. **課題 B / C の採点**は同じ。
+
+ここに載せた baseline の数値は、`65c5e3b` のランナーで測った保存済みの結果（`bench/results/baseline/`）そのままである。
+
+### baseline の再現
+
+今のランナーで `--label baseline` を実行すると、上の 1〜3 が lite の条件になり、baseline と同じ条件にはならない。baseline 当時の条件で測り直すときは、`65c5e3b` のランナーを別の作業ツリーに取り出して、そこで実行する。
+
+```sh
+git worktree add ../fastsh-baseline-runner 65c5e3b
+cd ../fastsh-baseline-runner
+bench/run.sh --tool <claude|codex> --task <A|B|C> --trial <1-3> --label baseline
+# 終わったら: cd - && git worktree remove ../fastsh-baseline-runner
+```
+
+`65c5e3b` のランナーは fastsh-lite を登録しない。CLI のバージョンとモデルは上の表と同じものを使う。
 
 ## 比較表（中央値、括弧内は baseline からの増減）
 

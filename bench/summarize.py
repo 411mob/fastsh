@@ -114,7 +114,7 @@ def extract_fields(events, result, tool, task, command=""):
                     if item.get("exit_code")==0 and item.get("status")!="failed":
                         for url in shell(cmd): add(opened,url)
                 if typ=="mcp_tool_call" and "fastsh" in str(item.get("server","")):
-                    toolname=item.get("tool"); mcp_counts[toolname]=mcp_counts.get(toolname,0)+1; args=item.get("arguments") or {}; urls=[]
+                    toolname=item.get("tool"); mcp_counts[toolname]=mcp_counts.get(toolname,0)+1; args=item.get("arguments"); args=args if isinstance(args,dict) else {}; urls=[]
                     if toolname=="fetch": urls=[args.get("url")]
                     elif toolname in ("run","run_batch"):
                         cmds=[args.get(k) for k in ("cmd","command") if isinstance(args.get(k),str)]
@@ -171,7 +171,7 @@ def parse_result(args):
                 reported = ",".join(usage)
                 vals = [v for v in usage.values() if isinstance(v, dict)]
                 def total(key):
-                    xs = [v[key] for v in vals if isinstance(v.get(key), (int, float))]
+                    xs = [v[key] for v in vals if isinstance(v.get(key), (int, float)) and not isinstance(v.get(key), bool)]
                     return sum(xs) if xs else None
                 tokens["input"] = total("inputTokens")
                 tokens["output"] = total("outputTokens")
@@ -179,7 +179,11 @@ def parse_result(args):
                 tokens["cache_write"] = total("cacheCreationInputTokens")
             else:
                 u = result.get("usage") or {}
-                tokens.update(input=u.get("input_tokens"), output=u.get("output_tokens"), cache_read=u.get("cache_read_input_tokens"), cache_write=u.get("cache_creation_input_tokens"))
+                if not isinstance(u, dict): u = {}
+                for target, key in (("input", "input_tokens"), ("output", "output_tokens"), ("cache_read", "cache_read_input_tokens"), ("cache_write", "cache_creation_input_tokens")):
+                    value = u.get(key)
+                    if isinstance(value, (int, float)) and not isinstance(value, bool): tokens[target] = value
+                    elif value is not None: warnings.append("invalid usage field: " + key)
             calls = None
         else:
             events = []
@@ -203,11 +207,11 @@ def parse_result(args):
             turns = calls + 1 if any(e.get("type") == "turn.completed" for e in events) else None
             if not usage_events: warnings.append("no turn.completed usage events")
             for key, src in (("input_total", "input_tokens"), ("cache_read", "cached_input_tokens"), ("output", "output_tokens")):
-                vals = [u[src] for u in usage_events if isinstance(u.get(src), (int, float))]
+                vals = [u[src] for u in usage_events if isinstance(u.get(src), (int, float)) and not isinstance(u.get(src), bool)]
                 tokens[key] = sum(vals) if vals else None
             if tokens["input_total"] is not None and tokens["cache_read"] is not None:
                 tokens["input"] = tokens["input_total"] - tokens["cache_read"]
-            cache_write_values = [u["cache_write_input_tokens"] for u in usage_events if isinstance(u.get("cache_write_input_tokens"), (int, float))]
+            cache_write_values = [u["cache_write_input_tokens"] for u in usage_events if isinstance(u.get("cache_write_input_tokens"), (int, float)) and not isinstance(u.get("cache_write_input_tokens"), bool)]
             tokens["cache_write"] = sum(cache_write_values) if cache_write_values else None
             if calls == 0 and not any(e.get("type") == "item.completed" for e in events): warnings.append("no item.completed events")
     except (ValueError, OSError, TypeError, AttributeError) as exc:
@@ -311,14 +315,22 @@ def main():
         for path in sorted(root.glob("*.json")):
             raw=pathlib.Path(a.raw_dir)/(path.stem+".jsonl")
             if not raw.exists(): continue
-            obj=json.loads(path.read_text()); events,result=raw_events(raw)
-            fields=extract_fields(events,result,obj.get("tool"),obj.get("task"))
-            obj.update(fields)
-            ok=terminal_ok(obj.get("tool"),events,result)
-            obj["terminal_ok"]=ok
-            obj["completed"]=obj.get("exit_code")==0 and not obj.get("timed_out",False) and not obj.get("cli_error",False) and ok
-            if "workspace_mode" not in obj and a.label=="baseline": obj["workspace_mode"]="clone-with-history"
-            path.write_text(json.dumps(obj,ensure_ascii=False,indent=2)+"\n")
+            obj=None
+            try:
+                obj=json.loads(path.read_text()); events,result=raw_events(raw)
+                fields=extract_fields(events,result,obj.get("tool"),obj.get("task"))
+                obj.update(fields)
+                ok=terminal_ok(obj.get("tool"),events,result)
+                obj["terminal_ok"]=ok
+                obj["completed"]=obj.get("exit_code")==0 and not obj.get("timed_out",False) and not obj.get("cli_error",False) and ok
+                if "workspace_mode" not in obj and a.label=="baseline": obj["workspace_mode"]="clone-with-history"
+                path.write_text(json.dumps(obj,ensure_ascii=False,indent=2)+"\n")
+            except Exception as exc:
+                if isinstance(obj, dict):
+                    if not isinstance(obj.get("parse_warnings"), list): obj["parse_warnings"] = []
+                    obj["parse_warnings"].append("reparse failed: " + type(exc).__name__)
+                    path.write_text(json.dumps(obj,ensure_ascii=False,indent=2)+"\n")
+                continue
         return
     p=argparse.ArgumentParser(); p.add_argument("label"); p.add_argument("--discarded"); p.add_argument("--dir"); a=p.parse_args(); summarize(a.label,a.discarded,a.dir)
 

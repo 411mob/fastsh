@@ -63,7 +63,7 @@ if [[ $LABEL == lite ]]; then
     ARGS+=(mcp__fastsh-lite__fetch mcp__fastsh-lite__digest mcp__fastsh-lite__run_batch)
     ARGS+=(--mcp-config "$TMPROOT/claude-mcp.json" --strict-mcp-config)
   else
-    toml() { python3 -I -c 'import json,sys;print(json.dumps(sys.argv[1]))' "$1"; }
+    toml() { python3 -I "$ROOT/bench/toml_str.py" "$1"; }
     ARGS+=(-c "mcp_servers.fastsh-lite.command=$(toml "$BIN")")
     ARGS+=(-c "mcp_servers.fastsh-lite.args=[\"--root\",$(toml "$WS")]")
     ARGS+=(-c "mcp_servers.fastsh-lite.env={FASTSH_LITE_CACHE_DIR=$(toml "$TMPROOT/web-cache")}")

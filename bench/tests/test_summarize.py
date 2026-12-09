@@ -24,6 +24,21 @@ class ParseTests(unittest.TestCase):
                 out=d/'out'; cmd=["python3","-I",str(ROOT/'bench/summarize.py'),"parse","--raw",str(d/'raw'),"--out",str(out),"--grade",'{"pass":true,"score":5,"max":5}',"--tool",tool,"--task","A","--trial","1","--label","x","--base","x","--runner","x","--model","x","--version","x","--permission-mode","x","--started","x","--ended","x","--elapsed","1","--exit-code","0","--timed-out","0","--dry-run","0","--command","","--wall-start","0","--wall-end","1","--workspace-mode","x"]
                 subprocess.run(cmd,check=True); obj=json.loads(out.read_text()); self.assertEqual(obj['completed'],expected); self.assertEqual(obj['terminal_ok'],expected)
 
+    def test_claude_invalid_usage_value(self):
+        raw=json.dumps({"type":"result","is_error":False,"usage":{"cache_read_input_tokens":"123"}})
+        d,o=self.parse(raw,"claude"); self.addCleanup(d.cleanup)
+        self.assertEqual(o["tokens"]["cache_read"],None); self.assertTrue(o["parse_warnings"])
+
+    def test_reparse_continues_after_bad_arguments(self):
+        with tempfile.TemporaryDirectory() as td:
+            p=pathlib.Path(td); raw=p/"raw"; results=p/"results"; raw.mkdir(); results.mkdir()
+            for stem,events in (("01",[{"type":"item.completed","item":{"type":"mcp_tool_call","server":"fastsh","tool":"fetch","arguments":"x"}},{"type":"turn.completed"}]),("02",[{"type":"item.completed","item":{"type":"command_execution","command":"true","exit_code":0}},{"type":"turn.completed"}])):
+                (raw/(stem+".jsonl")).write_text("".join(json.dumps(e)+"\n" for e in events))
+                (results/(stem+".json")).write_text(json.dumps({"tool":"codex","task":"A","exit_code":0}))
+            cmd=["python3","-I",str(ROOT/"bench/summarize.py"),"reparse","x","--raw-dir",str(raw),"--results-dir",str(results)]
+            result=subprocess.run(cmd,capture_output=True,text=True); self.assertEqual(result.returncode,0,result.stderr)
+            self.assertIn("terminal_ok",json.loads((results/"02.json").read_text()))
+
     def test_missing_raw(self):
         with tempfile.TemporaryDirectory() as td:
             p=pathlib.Path(td); out=p/'out'; cmd=["python3","-I",str(ROOT/'bench/summarize.py'),"parse","--raw",str(p/'missing'),"--out",str(out),"--grade",'{"pass":true}',"--tool","claude","--task","A","--trial","1","--label","x","--base","x","--runner","x","--model","x","--version","x","--permission-mode","x","--started","x","--ended","x","--elapsed","1","--exit-code","0","--timed-out","0","--dry-run","0","--command","","--wall-start","0","--wall-end","1","--workspace-mode","x"]

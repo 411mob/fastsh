@@ -96,7 +96,7 @@ fastsh-lite [--root <dir>]
 
 どの例でも `<path-to-repo>` はこのリポジトリを置いた場所、`<project-dir>` は AI に作業させるディレクトリに置き換えてください。サーバー名は `fastsh-lite` にしています。名前を変えるとツール名も変わります。
 
-ユーザー全体の設定を変えずに試すには、各ツールの「実行時の指定」を使ってください。常用するときだけ、恒久的な登録を使います。
+ユーザー全体の設定を変えずに試すには、Claude Code と Codex では「実行時の指定」、Antigravity では「ワークスペース単位の設定」を使ってください。常用するときだけ、恒久的な登録を使います。
 
 ### Claude Code
 
@@ -161,15 +161,7 @@ args = ["--root", "<project-dir>"]
 
 ### Antigravity（`agy`）
 
-Antigravity が MCP サーバーを読み込むのは、ユーザー全体の設定ファイル `~/.gemini/config/mcp_config.json` か、有効にしたプラグインの `mcp_config.json` だけです。Claude Code や Codex のような実行時だけの指定やプロジェクト単位の設定はないため、登録すると Antigravity の全セッションに効きます。
-
-```sh
-agy mcp add fastsh-lite -- <path-to-repo>/lite/target/release/fastsh-lite --root <project-dir>
-agy mcp list                  # 登録の確認
-agy mcp remove fastsh-lite    # 取り消し
-```
-
-`agy mcp add` は `~/.gemini/config/mcp_config.json` に次の内容を書きます（手で書いても同じです）。
+**ワークスペース単位の設定（推奨）**: プロジェクトのディレクトリに `.agents/mcp_config.json` を置くと、そのディレクトリで起動した `agy` だけが読み込みます。ユーザー全体の設定は変わりません。
 
 ```json
 {
@@ -182,9 +174,34 @@ agy mcp remove fastsh-lite    # 取り消し
 }
 ```
 
-`--root` に特定のディレクトリを書くと、どのプロジェクトで開いても `digest` と `run_batch` はそのディレクトリに限られます。プロジェクトごとに範囲を変えたい場合は、使う前に登録し直すか、`--root` を外して起動時のカレントディレクトリをルートにしてください。
+非対話モード（`agy -p`）では、MCP ツールの利用許可を確認できないため、そのままでは呼び出しが自動で拒否されます。`--settings` で、そのセッションだけの許可を渡してください（`--settings` の内容は保存されません）。
 
-全体設定を変えたくない場合は、`mcp_config.json` を入れたプラグイン（`plugins/<name>/mcp_config.json`）を作り、必要なときだけ `agy plugin enable` / `agy plugin disable` で切り替える方法もあります。
+```sh
+cd <project-dir>
+agy -p "..." --settings '{"permissions":{"allow":["mcp(fastsh-lite/fetch)","mcp(fastsh-lite/digest)","mcp(fastsh-lite/run_batch)"]}}'
+```
+
+- 呼び出しは `--output-format stream-json` の出力で、`tool_name: "call_mcp_tool"`、`ServerName: "fastsh-lite"`、`ToolName: "digest"` などとして記録されます。
+
+**ユーザー全体の登録（任意）**（`~/.gemini/config/mcp_config.json` を書き換えます）: すべてのワークスペースで使いたい場合だけ行います。
+
+```sh
+agy mcp add fastsh-lite -- <path-to-repo>/lite/target/release/fastsh-lite --root <project-dir>
+agy mcp list                  # 登録の確認
+agy mcp remove fastsh-lite    # 取り消し
+```
+
+`agy mcp add` は `~/.gemini/config/mcp_config.json` に上と同じ形の内容を書きます。`--root` に特定のディレクトリを書くと、どのプロジェクトで開いても `digest` と `run_batch` はそのディレクトリに限られます。プロジェクトごとに範囲を変えたい場合は、ワークスペース単位の設定を使うか、`--root` を外して起動時のカレントディレクトリをルートにしてください。
+
+## 実機での確認範囲
+
+2026-12-10 時点で、各ツールについて実際に確認したのは次の範囲です。どれもユーザー全体の設定は変えずに確認しました。
+
+| ツール | 確認した登録方法 | 確認した内容 | 結果 |
+| --- | --- | --- | --- |
+| Claude Code 2.1.340 | 実行時の指定（`--mcp-config` ＋ `--strict-mcp-config`） | 段階 5 の再測定 9 回。`fetch` と `run_batch` の呼び出し | 呼び出し成功（課題 C で `fetch` を 3 回とも使用）。`digest` は測定中に呼ばれていない。プロジェクト単位（`.mcp.json`）とユーザー全体の登録は未確認 |
+| Codex CLI 0.175.0 | 実行時の指定（`-c mcp_servers.fastsh-lite.*`） | `codex mcp list` への表示と、依頼文でツールを指定した `codex exec` | `fetch` と `run_batch` の呼び出し成功。再測定 9 回では自分から呼ぶことはなかった。`digest` の呼び出しとユーザー全体の登録は未確認 |
+| Antigravity `agy` 1.5.27 | ワークスペース単位の設定（一時ディレクトリの `.agents/mcp_config.json` だけ） | `agy -p` で `digest` を 1 回呼ぶ | 許可なしでは `mcp(fastsh-lite/digest)` が自動拒否（設定自体は読み込まれ、呼び出しまで進んだ）。`--settings` でその 1 ツールだけ許可すると、呼び出しが成功してファイルの内容を返した。ユーザー設定ファイルは前後で変化なし。`fetch` / `run_batch`、`agy mcp add` による全体登録は未確認 |
 
 ## 測定での使い方
 
