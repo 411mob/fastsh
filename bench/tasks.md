@@ -11,7 +11,7 @@
 | 答えの隔離 | 取り出したファイルから `bench/` と `.orchestra/` を削除し、課題の `bench/fixtures/task_<X>/input/` の中身だけを `bench_task/` に置いてから、その状態を 1 回だけコミットする（"benchmark setup"）。作業コピーの Git には起点コミットの履歴もオブジェクトも無いので、`git log` / `git show` でも `grading/` や生成スクリプトには届かない。採点時の `git status` はモデルの変更だけを示す |
 | 隔離方式の変更（R001 S-01） | ベースライン 18 回（2026-12-09）は旧方式（起点を `git clone` して削除→コミット）で測った。この方式では作業コピーの Git 履歴に正答・隠しテストが残っていた。測定後に全 22 回（採用 18・破棄 4）の生出力を検査し、正答の参照は **0 件** だった（詳細は `bench/baseline.md`）。そのため 18 回は取り直さず、段階 5 以降は新方式（履歴なし）で測る。結果 JSON の `workspace_mode` が `clone-with-history`（旧）/ `archive-single-commit`（新）を示す |
 | エージェント指示 | リポジトリの `CLAUDE.md` と `AGENTS.md` も削除する。fastsh 本体（MCP 未登録）の使い方を指示する内容で、測定に混ざると不公平になるため。baseline と lite で同じ |
-| セッション | 毎回新規（Claude Code: `claude -p ... --output-format json --no-session-persistence`、Codex: `codex exec --json --ephemeral`）。会話の再開・続きは使わず、測定の会話が手元のログ（1-a の集計対象）に残らないようにする |
+| セッション | 毎回新規。会話の再開・続きは使わず、測定の会話が手元のログ（1-a の集計対象）に残らないようにする。Claude Code: 段階 5 以降は `claude -p ... --output-format stream-json --verbose --no-session-persistence`、ベースライン 18 回は `claude -p ... --output-format json --no-session-persistence`（違いは出力形式だけ。下の「出力形式」行を参照）。Codex: 両方とも `codex exec --json --ephemeral` |
 | モデル | Claude Code: `claude-opus-5-5`。Codex: `gpt-6.2-sol`、推論量 `medium`（手元の設定の既定は `xhigh` だが、18 回の所要時間を抑えるため固定で下げた）。段階 5 でも同じ値を使う（`BENCH_CLAUDE_MODEL` / `BENCH_CODEX_MODEL` / `BENCH_CODEX_EFFORT` で変えられるが、比較では変えない） |
 | 権限 | 権限確認を外す実行はしない。Claude Code: `--permission-mode acceptEdits`、Bash は Claude Code 自身のサンドボックス内で自動許可（`--settings '{"sandbox":{"enabled":true,"autoAllowBashIfSandboxed":true}}'`）、`--allowedTools WebFetch WebSearch`。Codex: `--sandbox workspace-write` とネットワーク許可（`-c sandbox_workspace_write.network_access=true`）。どちらも作業コピーの外には書けない。拒否された権限の件数（Claude の `permission_denials`）を記録する |
 | 環境 | `env -i` で HOME / USER / PATH / SHELL / TERM / LANG / TMPDIR だけを渡し、親セッション（Orca など）の環境変数を渡さない。標準入力は `/dev/null`。ユーザー設定の MCP サーバーはそのまま（「普段の環境」を測るため）。段階 5 の `lite` は、これに実行時の引数で fastsh-lite を足すだけにする |
@@ -19,7 +19,7 @@
 | プロンプト | `bench/prompts/<X>.txt` の全文をそのまま 1 回で渡す。追加の指示・補足はしない |
 | 採点 | 実行後の作業コピーに対して `bench/grade.sh <X> <作業コピー>` を実行。全問正解で `pass`、部分点も記録 |
 | 失敗の扱い | モデルの不正解・途中終了は失敗として記録し、隠さない。ネット断・スリープなど環境要因で落ちた回だけは捨てて同じ試行番号で取り直し、`bench/results/<label>/discarded.log` に記録する |
-| 完走と正解（R001 S-04） | 「完走」＝ `exit_code == 0` かつ時間切れでなく CLI のエラー（`is_error`）でもない回。「正解」＝採点が pass。正解回だけの集計には **完走かつ正解** の回だけを入れる。正解のファイルを書いたあとに異常終了した回は、正解回に入れず失敗一覧に出す |
+| 完走と正解（R001 S-04、R002 S-04） | 「完走」＝ `exit_code == 0` かつ時間切れでなく CLI のエラー（`is_error`）でもなく、**出力に正常な終端イベントがある** 回（Claude: 最後の `type: "result"` があり `is_error` でない。Codex: `turn.completed` があり `turn.failed` / `error` が無い。結果 JSON の `terminal_ok`）。生出力が無い・壊れている回も、警告付きで `completed: false` の結果 JSON を残す。「正解」＝採点が pass。正解回だけの集計には **完走かつ正解** の回だけを入れる。正解のファイルを書いたあとに異常終了した回は、正解回に入れず失敗一覧に出す |
 | 出力形式 | Claude Code は `--output-format stream-json --verbose`（段階 5 以降。最後の `result` 行はベースラインで使った `--output-format json` と同じ内容で、そこに各ツール呼び出しの記録が加わる）。ベースライン 18 回は `--output-format json` で測ったため、Claude のツール呼び出しの内訳と Web の取得先は記録されていない |
 
 ## 課題 A：普段の小修正（コードフェンス判定のバグ）
@@ -70,11 +70,18 @@
 
 - **採点**: 前後の空白とバッククォート、末尾の `()`、`Option::` / `Vec::` などの型名接頭辞を取り除き、小文字にして完全一致。5/5 で pass。
 - **注意**: 答えは学習済みの知識だけでも答えられる可能性がある。この課題で比べたいのは正誤よりも、ページ取得にかかるトークン・時間・ターン数である。正誤は「取り違えた回が混ざっていないか」の確認に使う。
-- **限界（R001 S-03）**:
-  - 5 問に正解しても、4 ページすべてを取得したことは保証されない。ベースラインの Codex 3 回では、開いたことが記録から確認できた指定ページは 3 回とも **Option のページだけ**（`c_pages_opened` = 1）で、ほかは検索結果の要約などから答えていた。Claude の 3 回は出力形式の都合で取得先が記録されていない。
+- **限界（R001 S-03、R002 S-03）**:
+  - 5 問に正解しても、4 ページすべてを取得したことは保証されない。ベースラインの Codex 3 回では、開いたことが記録から確認できた指定ページは 3 回とも **Option のページだけ**（`c_pages_opened` = 1）。残り 3 ページについては、検索結果に 4 ページとも現れていた（`seen_in_results`）ことまでは記録にあるが、答えを何から得たかはログからは確認できない。Claude の 3 回は出力形式の都合で取得先が記録されていない（`c_pages_opened` の 0 は「記録なし」の意味で、「開かなかった」ではない）。
   - 所要時間は CLI 全体の時間で、ページ取得だけにかかった時間ではない。
-  - 段階 5 との比較では、結果 JSON の `web_targets`（`opened` と `seen_in_results`）、`c_pages_opened`、`tool_breakdown` で両条件の取得範囲をそろえて確認してから、時間・トークンを比べる。
+  - 段階 5 との比較では、結果 JSON の `web_targets`、`c_pages_opened`、`tool_breakdown` で両条件の取得範囲をそろえて確認してから、時間・トークンを比べる。
+- **取得の数え方（R002 S-03）**: `bench/summarize.py` が次の呼び出しを「取得の試行」として拾い、成功したものだけを「取得した（`opened`）」とする。
+  - Claude: `WebFetch`、fastsh-lite の MCP `fetch`（`mcp__fastsh…__fetch`）、fastsh の MCP `run` / `run_batch` と `Bash` の中の curl / wget / `fetch`。成功 = 対応する `tool_result` があり `is_error` でない。
+  - Codex: `web_search` の `open_page` / `find_in_page`、fastsh の MCP 呼び出し（`mcp_tool_call`）、`command_execution` の中の curl / wget / `fetch`。成功 = MCP は `status: completed` でエラーなし、シェルは終了コード 0。
+  - シェルは引用符・`bash -lc` / `zsh -lc`・`&&` / `;` / `|` / 改行を解釈し、先頭が curl / wget / `fetch` の区間の URL だけを数える（`printf` や `echo` の引数にある URL は数えない）。
+  - 結果 JSON に残す URL は課題 C の 4 ページだけで、認証情報・クエリ・フラグメントを除いて正規化する。それ以外の URL は残さず件数（`other_attempted` / `other_opened` / `other_seen`）だけを記録する。`web_targets` は `attempted`（試行）、`opened`（成功）、`seen_in_results`（検索結果に現れた）を分けて持つ。
 
 ## 記録する値（1 回ごと）
 
 ツール、課題、試行番号、ラベル（`baseline` / `lite` / `smoke`）、起点コミット、CLI バージョン、モデル、開始・終了時刻、所要時間（秒）、ターン数、入力・出力・キャッシュ読み・キャッシュ書きトークン、終了コード、完走（`completed`）、採点結果（pass と部分点）、ツール呼び出しの内訳（`tool_breakdown`）、Web の取得先（`web_targets`）、課題 C で開いた指定ページ数（`c_pages_opened`）、作業コピーの方式（`workspace_mode`）。詳細は `bench/run.sh`（T003）と `bench/baseline.md`（T004）を参照。
+
+保存済みの結果を生出力から解析し直す `summarize.py reparse` は、解析由来の欄（`tool_breakdown`、`web_targets`、`web_search_actions`、`c_pages_opened`、`terminal_ok`、`completed`）だけを書き換え、測定値と採点値は変えない。`workspace_mode` は既にある値を保持し、値が無い結果にはラベルが `baseline` のときだけ旧方式の `clone-with-history` を補う（R002 S-01）。
