@@ -1,1 +1,1 @@
-段階 5 の `--label lite` で使う MCP 設定（claude.json / codex.args）を置く場所。ユーザー設定には書かない。
+段階 5 の `--label lite` では、ここに設定ファイルを置かない。`bench/run.sh` が試行ごとに一時ディレクトリへ実行時だけの MCP 設定（Claude: `claude-mcp.json`、Codex: `-c mcp_servers.fastsh-lite.*` 引数）を作る。ユーザー設定には書かない。条件は `bench/tasks.md` の「fastsh-lite の登録」を参照。
