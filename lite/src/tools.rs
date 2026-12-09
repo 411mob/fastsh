@@ -9,6 +9,23 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+pub(crate) fn open_root_dir(p: &Path) -> std::io::Result<OwnedFd> {
+    let name = CString::new(p.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    // SAFETY: name is NUL terminated and open returns a newly owned descriptor.
+    let fd = unsafe {
+        libc::open(
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: fd was returned by open and is uniquely owned here.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
 const DIGEST_MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 
 fn open_digest_file(root: &Path, path: &Path) -> std::io::Result<File> {
