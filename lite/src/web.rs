@@ -209,16 +209,22 @@ pub fn structural_digest_if_needed(
     max_chars: usize,
     output_budget: usize,
 ) -> Option<String> {
-    if text.chars().count() <= max_chars && text.len() <= output_budget {
+    let need = (max_chars > 0 && text.chars().count() > max_chars) || text.len() > output_budget;
+    if !need {
         return None;
     }
-    Some(digest::smart_digest(
-        text,
-        output_budget.saturating_sub(128).max(512),
-        Some("md"),
-        0,
-        &JumpHint::None,
-    ))
+    let mut target = output_budget.saturating_sub(512);
+    if max_chars > 0 {
+        target = target.min(max_chars);
+    }
+    if target < 512 {
+        return None;
+    }
+    let mut s = digest::smart_digest(text, target, Some("md"), 0, &JumpHint::None);
+    if max_chars > 0 {
+        s = apply_max_chars(s, max_chars);
+    }
+    Some(s)
 }
 
 /// Pure-Rust 128-bit FNV-1a hex digest for compact cache keys without extra crates.
@@ -2425,6 +2431,7 @@ fn format_fetched_body_checked(
     if is_markdown && !opts.raw {
         md = strip_doc_links_for_display(&md, base_parsed.as_ref(), link_hub, opts.keep_links);
     }
+    let orig_total_lines = md.lines().count();
     let mut section_line_offset = 0usize;
     if let Some(ref sec) = opts.section {
         if is_markdown {
@@ -2466,20 +2473,19 @@ fn format_fetched_body_checked(
     if let Some((start_l, end_l)) = opts.lines {
         if start_l > 0 && end_l >= start_l {
             let all_lines: Vec<&str> = md.lines().collect();
-            let total_lines = all_lines.len() + section_line_offset;
-            let s_idx = start_l.saturating_sub(section_line_offset + 1);
-            if s_idx >= total_lines {
+            let sec_start = section_line_offset + 1;
+            let sec_end = section_line_offset + all_lines.len();
+            let eff_start = start_l.max(sec_start);
+            let eff_end = end_l.min(sec_end);
+            if all_lines.is_empty() || eff_start > eff_end {
                 md = format!(
-                    "[lines {start_l}-{end_l} out of range (document has {total_lines} lines)]"
+                    "[lines {start_l}-{end_l} out of range (document has {orig_total_lines} lines)]"
                 );
             } else {
-                let e_idx = end_l
-                    .saturating_sub(section_line_offset)
-                    .min(all_lines.len());
-                let mut sliced = all_lines[s_idx..e_idx].join("\n");
-                if start_l > 1 || e_idx < total_lines {
+                let mut sliced = all_lines[eff_start - sec_start..=eff_end - sec_start].join("\n");
+                if eff_start > 1 || eff_end < orig_total_lines {
                     sliced.push_str(&format!(
-                        "\n\n[showing lines {start_l}-{e_idx} of {total_lines} — omit --lines for all]"
+                        "\n\n[showing lines {eff_start}-{eff_end} of {orig_total_lines} — omit --lines for all]"
                     ));
                 }
                 md = sliced;
@@ -2488,7 +2494,11 @@ fn format_fetched_body_checked(
     }
     if opts.query.is_none() {
         if opts.section.is_none() && opts.find.is_none() && opts.lines.is_none() {
-            if let Some(summary) = structural_digest_if_needed(&md, opts.max_chars, 16_384) {
+            if let Some(summary) = structural_digest_if_needed(
+                &md,
+                opts.max_chars,
+                output::configured_max_output_bytes(output::DEFAULT_RUN_MAX_OUTPUT_BYTES),
+            ) {
                 return Ok(summary);
             }
         }
@@ -2788,6 +2798,35 @@ mod tests {
         };
         let out = format_fetched_body(md.into(), &opts);
         assert!(out.contains("## Real Section\na\nb\nc"));
+        assert!(out.contains("[showing lines 7-10 of 10"));
+
+        for range in [(12, 13), (1, 3)] {
+            let opts = FetchOptions {
+                lines: Some(range),
+                ..opts.clone()
+            };
+            let out = format_fetched_body(md.into(), &opts);
+            assert!(out.contains("out of range"));
+        }
+        let opts = FetchOptions {
+            lines: Some((5, 8)),
+            ..opts
+        };
+        let out = format_fetched_body(md.into(), &opts);
+        assert!(out.contains("## Real Section\na"));
+        assert!(out.contains("[showing lines 7-8 of 10"));
+    }
+
+    #[test]
+    fn structural_digest_respects_max_chars() {
+        let text = "a".repeat(264);
+        let out = digest_local_text(text.clone(), "local", None, None, 32).unwrap();
+        let body = out.split("\n\n[truncated").next().unwrap_or(&out);
+        assert!(body.chars().count() <= 32);
+        assert_eq!(
+            digest_local_text(text.clone(), "local", None, None, 0).unwrap(),
+            text
+        );
     }
 
     #[tokio::test]
