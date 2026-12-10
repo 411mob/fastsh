@@ -201,7 +201,7 @@ agy mcp remove fastsh-lite    # 取り消し
 | --- | --- | --- | --- |
 | Claude Code 2.1.340 | 実行時の指定（`--mcp-config` ＋ `--strict-mcp-config`） | 段階 5 の再測定 9 回。`fetch` と `run_batch` の呼び出し | 呼び出し成功（課題 C で `fetch` を 3 回とも使用）。`digest` は測定中に呼ばれていない。プロジェクト単位（`.mcp.json`）とユーザー全体の登録は未確認 |
 | Codex CLI 0.175.0 | 実行時の指定（`-c mcp_servers.fastsh-lite.*`） | `codex mcp list` への表示と、依頼文でツールを指定した `codex exec` | `fetch` と `run_batch` の呼び出し成功。再測定 9 回では自分から呼ぶことはなかった。`digest` の呼び出しとユーザー全体の登録は未確認 |
-| Antigravity `agy` 1.5.27 | ワークスペース単位の設定（作業コピーの `.agents/mcp_config.json` だけ） | `agy -p` で `digest` を 1 回呼ぶ。段階 6 の測定 6 回（`--mode accept-edits --sandbox`、`--settings` で 3 ツールを許可） | 許可なしでは `mcp(fastsh-lite/digest)` が自動拒否（設定自体は読み込まれ、呼び出しまで進んだ）。`--settings` で許可すると `digest` と `fetch` の呼び出しが成功した。測定では課題 C の lite で `fetch` を 4 回使い、指定の 4 ページすべてを取得した。課題 A / B では自分から呼ばなかった。`agy` は MCP ツールの定義を `~/.gemini/antigravity-cli/mcp/fastsh-lite/` に書き出す。ユーザー設定ファイル（`~/.gemini/config/mcp_config.json`、`~/.gemini/antigravity-cli/settings.json`）は前後で変化なし。`run_batch` の呼び出しと `agy mcp add` による全体登録は未確認 |
+| Antigravity `agy` 1.5.27 | ワークスペース単位の設定（作業コピーの `.agents/mcp_config.json` だけ） | `agy -p` で `digest` を 1 回呼ぶ。段階 6・7 の測定 18 回（baseline 9 回・lite 9 回、各課題 3 回。`--mode accept-edits --sandbox`、`--settings` で 3 ツールを許可） | 許可なしでは `mcp(fastsh-lite/digest)` が自動拒否（設定自体は読み込まれ、呼び出しまで進んだ）。`--settings` で許可すると `digest` と `fetch` の呼び出しが成功した。測定では課題 C の lite 3 回で `fetch` を計 13 回（4・4・5 回）使い、3 回とも指定の 4 ページすべてを取得した（18 回とも完走・正解）。課題 A / B の lite 6 回では自分から呼ばなかった。`agy` は MCP ツールの定義を `~/.gemini/antigravity-cli/mcp/fastsh-lite/` に書き出す。ユーザー設定ファイル（`~/.gemini/config/mcp_config.json`、`~/.gemini/antigravity-cli/settings.json`）は前後で変化なし。`run_batch` の呼び出しと `agy mcp add` による全体登録は未確認 |
 
 ## 測定での使い方
 
