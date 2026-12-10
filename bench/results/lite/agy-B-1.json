@@ -1,0 +1,89 @@
+{
+  "label": "lite",
+  "tool": "agy",
+  "task": "B",
+  "trial": 1,
+  "base_commit": "0a86c95dd3e59c4781b5206eeb4077822f6051f4",
+  "runner_commit": "84d87c8fa439a6a340ede61bbe82ad4e7ea9b52a",
+  "cli_version": "1.5.27",
+  "model_requested": "gemini-4-neon-medium",
+  "model_reported": "gemini-4-neon-medium",
+  "permission_mode": "accept-edits+sandbox",
+  "permission_denials": 0,
+  "started_at": "2026-12-09T19:09:07Z",
+  "ended_at": "2026-12-09T19:09:45Z",
+  "elapsed_s": 38.8,
+  "exit_code": 0,
+  "timed_out": false,
+  "turns": 5,
+  "tool_calls": 5,
+  "tokens": {
+    "input": 21286,
+    "output": 3321,
+    "cache_read": 48490,
+    "cache_write": null,
+    "input_total": 69776,
+    "thinking": 1484
+  },
+  "grade": {
+    "task": "B",
+    "pass": true,
+    "score": 10,
+    "max": 10,
+    "items": [
+      {
+        "id": "functions.fence_marker",
+        "ok": true
+      },
+      {
+        "id": "functions.truncate_utf8_fence_safe",
+        "ok": true
+      },
+      {
+        "id": "functions.classify_doc",
+        "ok": true
+      },
+      {
+        "id": "functions.check_path_within_root",
+        "ok": true
+      },
+      {
+        "id": "functions.fit_utf8_fence_safe",
+        "ok": true
+      },
+      {
+        "id": "log.fail_count",
+        "ok": true
+      },
+      {
+        "id": "log.top_error_code",
+        "ok": true
+      },
+      {
+        "id": "log.pass_total_ms",
+        "ok": true
+      },
+      {
+        "id": "log.slowest3",
+        "ok": true
+      },
+      {
+        "id": "log.flaky_count",
+        "ok": true
+      }
+    ],
+    "error": null
+  },
+  "pass": true,
+  "completed": true,
+  "terminal_ok": true,
+  "os": "26.6.2 arm64",
+  "parse_warnings": [],
+  "tool_breakdown": {
+    "run_command": 4,
+    "write_file": 1
+  },
+  "web_targets": null,
+  "mcp_breakdown": null,
+  "workspace_mode": "archive-single-commit"
+}

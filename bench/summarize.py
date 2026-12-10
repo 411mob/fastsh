@@ -11,13 +11,18 @@ import shlex
 from urllib.parse import urlsplit, urlunsplit
 
 C_URLS = re.findall(r"https?://[^\s]+", (pathlib.Path(__file__).resolve().parent / "prompts/C.txt").read_text())
+AGY_KNOWN_TOOLS = frozenset("""
+ask_custom_permission ask_permission ask_question browser_click_element browser_drag_pixel_to_pixel browser_get_dom browser_get_network_request browser_input browser_list_network_requests browser_mouse_down browser_mouse_up browser_move_mouse browser_press_key browser_refresh_page browser_resize_window browser_scroll browser_scroll_dom browser_select_option browser_subagent call_mcp_tool capture_browser_console_logs capture_browser_screenshot click_browser_pixel command_status define_subagent delete_knowledge edit_file execute_browser_javascript find_by_name finish generate_image grep_search invoke_subagent list_browser_pages list_dir list_permissions list_plugin_accounts list_resources manage_inbox manage_subagents manage_task multi_replace_file_content notebook_edit notebook_execution open_browser_url read_browser_page read_file read_resource read_url_content replace_file_content run_command run_workflow schedule search_marketplace search_web sed_file send_command_input send_message view_file wait wait_5_seconds write_file write_to_file
+""".split())
 
 def raw_events(path):
     events=[]
     raw=pathlib.Path(path).read_text()
     try:
         obj=json.loads(raw)
-        if isinstance(obj,dict): return [obj], obj if obj.get("type")=="result" else None
+        if isinstance(obj,dict):
+            result=obj.get("result") if obj.get("event")=="result" else obj if obj.get("type")=="result" else None
+            return [obj],result
     except json.JSONDecodeError:
         pass
     for line in raw.splitlines():
@@ -26,16 +31,63 @@ def raw_events(path):
             if isinstance(event,dict): events.append(event)
         except json.JSONDecodeError:
             continue
-    result=next((e for e in reversed(events) if e.get("type")=="result"),None)
+    result=next((e.get("result") for e in reversed(events) if e.get("event")=="result"),None)
+    if result is None: result=next((e for e in reversed(events) if e.get("type")=="result"),None)
     return events,result
+
+def agy_steps(events):
+    agents={}; tools={}; warnings=[]; missing=0
+    def warn(message):
+        if message not in warnings: warnings.append(message)
+    for event in events:
+        step=event.get("step_update") if event.get("event")=="step_update" else None
+        if not isinstance(step,dict): continue
+        if "step_index" not in step:
+            key=("missing",missing); missing+=1
+        else:
+            index=step["step_index"]
+            if isinstance(index,int) and not isinstance(index,bool): key=index
+            else:
+                warn("malformed agy step_index"); continue
+        kind=step.get("step_type")
+        if kind=="agent_response": agents[key]=step
+        elif kind=="tool":
+            name=step.get("tool_name")
+            if not isinstance(name,str) or name not in AGY_KNOWN_TOOLS:
+                warn("malformed agy tool_name"); continue
+            tools[key]=step
+    return list(agents.values()),list(tools.values()),warnings
+
+def agy_usage(result):
+    usage=result.get("usage") if isinstance(result,dict) and isinstance(result.get("usage"),dict) else {}
+    tokens={"input":None,"output":None,"cache_read":None,"cache_write":None,"input_total":None}
+    warnings=[]
+    for target,source in (("input","input_tokens"),("output","output_tokens"),("cache_read","cache_read_tokens"),("thinking","thinking_tokens")):
+        value=usage.get(source)
+        if value is None: continue
+        try: valid=isinstance(value,(int,float)) and not isinstance(value,bool) and math.isfinite(value)
+        except (OverflowError,TypeError): valid=False
+        if valid: tokens[target]=value
+        else:
+            if "invalid agy usage field" not in warnings: warnings.append("invalid agy usage field")
+    if tokens["input"] is not None:
+        total=tokens["input"]+(tokens["cache_read"] or 0)
+        try: valid=math.isfinite(total)
+        except (OverflowError,TypeError): valid=False
+        if valid: tokens["input_total"]=total
+        elif "invalid agy usage field" not in warnings: warnings.append("invalid agy usage field")
+    return tokens,warnings
 
 def terminal_ok(tool, events, result):
     if tool=="claude": return isinstance(result,dict) and result.get("type")=="result" and result.get("is_error") is not True
+    if tool=="agy": return isinstance(result,dict) and result.get("status")=="SUCCESS"
     return any(e.get("type")=="turn.completed" for e in events) and not any(e.get("type")=="turn.failed" or e.get("type")=="error" for e in events)
 
 def extract_fields(events, result, tool, task, command=""):
     breakdown={}; opened=[]; seen=[]; actions={}; mcp_counts={}
     malformed=[]
+    def warn(message):
+        if message not in malformed: malformed.append(message)
     def add(target, url):
         if isinstance(url,str) and url not in target: target.append(url)
     attempted=[]; seen=[]; opened=[]
@@ -99,6 +151,52 @@ def extract_fields(events, result, tool, task, command=""):
                     for u in urls:
                         add(attempted,u)
                         if results.get(item.get("id")): add(opened,u)
+        breakdown_value=breakdown or None
+        web_value=None
+    elif tool == "agy":
+        _, tool_steps, step_warnings=agy_steps(events)
+        malformed.extend(step_warnings)
+        for s in tool_steps:
+            name=s.get("tool_name")
+            if name: breakdown[name]=breakdown.get(name,0)+1
+            ok=s.get("state")=="DONE" and not s.get("error")
+            info=s.get("tool_info")
+            if not isinstance(info,dict): warn("malformed agy tool_info"); continue
+            p=info.get("parameters")
+            if not isinstance(p,dict): warn("malformed agy tool_info"); p={}
+            out=info.get("output","")
+            if "output" in info and not isinstance(out,str): warn("malformed agy tool_info"); out=""
+            if name=="run_command":
+                cmd=p.get("CommandLine","")
+                if "CommandLine" in p and not isinstance(cmd,str): warn("malformed agy tool_info"); cmd=""
+                urls=shell(cmd)
+                for u in urls: add(attempted,u)
+                if ok and re.match(r"^Command exited with code 0\.",out):
+                    for u in urls: add(opened,u)
+            elif name=="search_web":
+                actions["search_web"]=actions.get("search_web",0)+1
+                for u in re.findall(r"https?://\S+",out): add(seen,u)
+            elif name in ("read_url_content","open_browser_url"):
+                u=p.get("Url") or p.get("url"); add(attempted,u)
+                if ok: add(opened,u)
+            elif name=="call_mcp_tool":
+                server=p.get("ServerName")
+                if "ServerName" in p and not isinstance(server,str): warn("malformed agy tool_info"); continue
+                if not isinstance(server,str) or "fastsh" not in server: continue
+                toolname=p.get("ToolName")
+                if not isinstance(toolname,str): warn("malformed mcp_tool_call tool"); continue
+                mcp_counts[toolname]=mcp_counts.get(toolname,0)+1
+                args=p.get("Arguments"); urls=[]
+                if not isinstance(args,dict):
+                    if "malformed mcp_tool_call arguments" not in malformed: malformed.append("malformed mcp_tool_call arguments")
+                    args={}
+                if toolname=="fetch": urls=[args.get("url")]
+                elif toolname in ("run","run_batch"):
+                    cmds=[args.get(k) for k in ("cmd","command") if isinstance(args.get(k),str)]
+                    cmds += [x for x in args.get("cmds",[]) if isinstance(x,str)] if isinstance(args.get("cmds"),list) else []
+                    cmds += [j.get("cmd") for j in args.get("jobs",[]) if isinstance(j,dict)] if isinstance(args.get("jobs"),list) else []
+                    urls=[u for c in cmds for u in shell(c)]
+                for u in urls: add(attempted,u); add(opened,u) if ok else None
         breakdown_value=breakdown or None
         web_value=None
     else:
@@ -193,6 +291,19 @@ def parse_result(args):
                     if isinstance(value, (int, float)) and not isinstance(value, bool): tokens[target] = value
                     elif value is not None: warnings.append("invalid usage field: " + key)
             calls = None
+        elif args.tool == "agy":
+            result = result if isinstance(result, dict) else {}
+            init = next((e.get("init") for e in events if e.get("event") == "init" and isinstance(e.get("init"), dict)), {})
+            reported = init.get("model")
+            if not isinstance(reported,str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}",reported):
+                reported=None
+                warnings.append("invalid agy model")
+            tokens,usage_warnings=agy_usage(result)
+            warnings.extend(usage_warnings)
+            agent_steps, tool_steps, step_warnings=agy_steps(events)
+            turns = sum(s.get("state") == "DONE" for s in agent_steps)
+            calls = len(tool_steps)
+            warnings.extend(w for w in step_warnings if w not in warnings)
         else:
             events = []
             invalid_lines = 0
@@ -227,6 +338,8 @@ def parse_result(args):
     if tokens["input_total"] is None and tokens["input"] is not None and tokens["cache_read"] is not None and tokens["cache_write"] is not None:
         tokens["input_total"] = tokens["input"] + tokens["cache_read"] + tokens["cache_write"]
     permission_denials = None
+    if args.tool == "agy":
+        permission_denials = len(result["denied_actions"]) if isinstance(locals().get("result"), dict) and isinstance(result.get("denied_actions"), list) else 0
     if args.tool == "claude" and isinstance(locals().get("result"), dict):
         denials = result.get("permission_denials")
         if isinstance(denials, list):
@@ -238,11 +351,11 @@ def parse_result(args):
         version = subprocess.check_output([str(osinfo), "-productVersion"], text=True).strip()
     except Exception:
         version = sys.platform
+    tok=terminal_ok(args.tool,events,result)
     fields={}
     try:
-        tok=terminal_ok(args.tool,events,result)
         fields=extract_fields(events,result,args.tool,args.task,args.command)
-        warnings.extend(fields.pop("malformed_warnings",[]))
+        warnings.extend(w for w in fields.pop("malformed_warnings",[]) if w not in warnings)
     except Exception as exc:
         tok=False
         warnings.append("parse failed: " + type(exc).__name__)
@@ -257,7 +370,7 @@ def parse_result(args):
     if cli_error: obj["cli_error"] = True
     if float(args.wall_end) - float(args.wall_start) - float(args.elapsed) >= 60: obj["slept"] = True
     if args.dry_run == "1": obj["command"] = args.command
-    pathlib.Path(args.out).write_text(json.dumps(obj, ensure_ascii=False, indent=2) + "\n")
+    pathlib.Path(args.out).write_text(json.dumps(obj, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
 
 
 def fmt(x):
@@ -286,7 +399,7 @@ def summarize(label, discarded, directory=None):
         print("\n### "+title+"\n")
         print("| ツール | 課題 | n | 正解数 | "+" | ".join(x+"中央値 | "+x+"平均" for x,_ in measures)+" |")
         print("|---|---|---:|---:|"+"---:|"*(len(measures)*2))
-        for tool in ("claude","codex"):
+        for tool in ("claude","codex","agy"):
             for task in "ABC":
                 group=[r for r in subset if r.get("tool")==tool and r.get("task")==task]
                 if not group: continue
@@ -327,21 +440,21 @@ def main():
             obj=None
             try:
                 obj=json.loads(path.read_text()); events,result=raw_events(raw)
+                ok=terminal_ok(obj.get("tool"),events,result)
                 fields=extract_fields(events,result,obj.get("tool"),obj.get("task"))
                 for warning in fields.pop("malformed_warnings",[]):
                     if not isinstance(obj.get("parse_warnings"),list): obj["parse_warnings"]=[]
                     if warning not in obj["parse_warnings"]: obj["parse_warnings"].append(warning)
                 obj.update(fields)
-                ok=terminal_ok(obj.get("tool"),events,result)
                 obj["terminal_ok"]=ok
                 obj["completed"]=obj.get("exit_code")==0 and not obj.get("timed_out",False) and not obj.get("cli_error",False) and ok
                 if "workspace_mode" not in obj and a.label=="baseline": obj["workspace_mode"]="clone-with-history"
-                path.write_text(json.dumps(obj,ensure_ascii=False,indent=2)+"\n")
+                path.write_text(json.dumps(obj,ensure_ascii=False,indent=2,allow_nan=False)+"\n")
             except Exception as exc:
                 if isinstance(obj, dict):
                     if not isinstance(obj.get("parse_warnings"), list): obj["parse_warnings"] = []
                     obj["parse_warnings"].append("reparse failed: " + type(exc).__name__)
-                    path.write_text(json.dumps(obj,ensure_ascii=False,indent=2)+"\n")
+                    path.write_text(json.dumps(obj,ensure_ascii=False,indent=2,allow_nan=False)+"\n")
                 continue
         return
     p=argparse.ArgumentParser(); p.add_argument("label"); p.add_argument("--discarded"); p.add_argument("--dir"); a=p.parse_args(); summarize(a.label,a.discarded,a.dir)
