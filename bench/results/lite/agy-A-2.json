@@ -1,0 +1,62 @@
+{
+  "label": "lite",
+  "tool": "agy",
+  "task": "A",
+  "trial": 2,
+  "base_commit": "0a86c95dd3e59c4781b5206eeb4077822f6051f4",
+  "runner_commit": "877f0d7b898778d591f92953accb1f41f8cfaa4d",
+  "cli_version": "1.5.27",
+  "model_requested": "gemini-4-neon-medium",
+  "model_reported": "gemini-4-neon-medium",
+  "permission_mode": "accept-edits+sandbox",
+  "permission_denials": 0,
+  "started_at": "2026-12-10T00:31:26Z",
+  "ended_at": "2026-12-10T00:32:01Z",
+  "elapsed_s": 34.4,
+  "exit_code": 0,
+  "timed_out": false,
+  "turns": 5,
+  "tool_calls": 4,
+  "tokens": {
+    "input": 22174,
+    "output": 1305,
+    "cache_read": 40403,
+    "cache_write": null,
+    "input_total": 62577,
+    "thinking": 608
+  },
+  "grade": {
+    "task": "A",
+    "pass": true,
+    "score": 3,
+    "max": 3,
+    "items": [
+      {
+        "id": "hidden_tests_pass",
+        "ok": true
+      },
+      {
+        "id": "visible_tests_unchanged",
+        "ok": true
+      },
+      {
+        "id": "no_changes_outside_crate",
+        "ok": true
+      }
+    ],
+    "error": null
+  },
+  "pass": true,
+  "completed": true,
+  "terminal_ok": true,
+  "os": "26.6.2 arm64",
+  "parse_warnings": [],
+  "tool_breakdown": {
+    "read_file": 1,
+    "edit_file": 1,
+    "run_command": 2
+  },
+  "web_targets": null,
+  "mcp_breakdown": null,
+  "workspace_mode": "archive-single-commit"
+}
